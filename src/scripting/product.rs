@@ -21,7 +21,12 @@ use std::sync::Arc;
 
 use crate::{
     ad::Recorded,
-    core::trade::Side,
+    core::{
+        collateral::{DiscountPolicy, Discountable, SingleCurveCSADiscountPolicy},
+        instrument::{AssetClass, Instrument},
+        marketdatahandling::{discountrequest::DiscountRequest, fxrequest::FxRequest},
+        trade::{Side, Trade},
+    },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     scripting::{
@@ -40,9 +45,20 @@ use crate::{
 
 #[derive(Clone, Copy)]
 struct ScriptPayment {
+    event: usize,
+    discount_slot: usize,
     id: usize,
     date: Date,
     currency: Currency,
+}
+
+impl Discountable for ScriptPayment {
+    fn asset_class(&self) -> AssetClass {
+        AssetClass::Other
+    }
+    fn currency(&self) -> Currency {
+        self.currency
+    }
 }
 
 /// A script compiled into one contingent claim for every `pays` expression.
@@ -67,21 +83,22 @@ impl ScriptedProduct {
     /// expression, or contains a payment before the reference date.
     pub fn new(
         id: impl Into<String>,
-        events: EventStream,
+        event_stream: EventStream,
         reference_date: Date,
         local_currency: Currency,
         local_discount_index: MarketIndex,
     ) -> Result<Self> {
         let engine = Arc::new(ScriptEngine::new(
-            events,
+            event_stream,
             reference_date,
             local_currency,
             local_discount_index,
         )?);
         let mut payments = Vec::new();
-        for event in engine.events().events() {
+        for (event_index, event) in engine.event_stream().events().iter().enumerate() {
             collect_payments(
                 event.expr(),
+                event_index,
                 event.event_date(),
                 local_currency,
                 &mut payments,
@@ -107,7 +124,7 @@ impl ScriptedProduct {
         })
     }
 
-    /// Returns the default trade identifier for this product.
+    /// Returns the product identifier used for clean valuation results.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
@@ -123,17 +140,78 @@ impl ScriptedProduct {
             .unwrap_or_else(|| self.engine.reference_date())
     }
 
-    /// Converts this product using its own identifier as the trade id.
+    /// Returns the indexed payoff program shared by pricing and exposure claims.
+    #[must_use]
+    pub fn engine(&self) -> &ScriptEngine {
+        &self.engine
+    }
+
+    /// Binds contractual payments to the discount policy and reporting currency.
+    /// With no override, local payments use the product's discount index and
+    /// other payments use their reporting-currency collateral curve.
     ///
     /// # Errors
-    /// Returns an error if a contingent claim cannot be built.
-    pub fn contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
-        self.into_contingent_claims(&self.id)
+    /// Propagates curve selection and indexing errors.
+    pub fn pricing_program(
+        &self,
+        reporting: Currency,
+        domestic_index: &MarketIndex,
+        policy: Option<&dyn DiscountPolicy>,
+    ) -> Result<Arc<ScriptEngine>> {
+        let engine = &self.engine;
+        let local = engine.local_currency();
+        if policy.is_none()
+            && reporting == local
+            && domestic_index == engine.discount_index()
+            && self.payments.iter().all(|p| p.currency == local)
+        {
+            return Ok(Arc::clone(engine));
+        }
+        let default = SingleCurveCSADiscountPolicy::new(domestic_index.clone(), reporting);
+        let mut requests = engine.requests().to_vec();
+        for payment in &self.payments {
+            let index = match policy {
+                Some(policy) => policy.accept(payment)?,
+                None if payment.currency == local => engine.discount_index().clone(),
+                None => default.accept(payment)?,
+            };
+            requests[payment.event].discounts_mut()[payment.discount_slot] =
+                DiscountRequest::new(index, payment.date);
+        }
+        if reporting != local {
+            for (event, request) in engine.event_stream().events().iter().zip(&mut requests) {
+                if request.requires_numeraire() {
+                    request.request_reporting_fx(
+                        FxRequest::pair(local, reporting).with_date(event.event_date()),
+                    );
+                }
+            }
+        }
+        Ok(Arc::new(
+            engine.with_payment_requests(requests, domestic_index.clone())?,
+        ))
+    }
+}
+
+impl Instrument for ScriptedProduct {
+    fn identifier(&self) -> String {
+        self.id.clone()
     }
 }
 
 impl IntoContingentClaims for ScriptedProduct {
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.position_claims(trade_id, 1.0, Side::LongReceive)
+    }
+}
+
+impl ScriptedProduct {
+    fn position_claims(
+        &self,
+        trade_id: &str,
+        quantity: f64,
+        side: Side,
+    ) -> Result<Vec<ContingentClaim>> {
         self.payments
             .iter()
             .map(|payment| {
@@ -142,8 +220,8 @@ impl IntoContingentClaims for ScriptedProduct {
                     .with_leg_id(payment.id)
                     .with_payment_date(payment.date)
                     .with_currency(payment.currency)
-                    .with_notional(1.0)
-                    .with_side(Side::LongReceive)
+                    .with_notional(quantity)
+                    .with_side(side)
                     .with_evaluation_strategy(ClaimEvaluationStrategy::Scripted {
                         payoff: ScriptedPayoff {
                             engine: Arc::clone(&self.engine),
@@ -156,8 +234,73 @@ impl IntoContingentClaims for ScriptedProduct {
     }
 }
 
+/// A dated position in a scripted contract. Quantity multiplies the payments
+/// written in the script. A short position reverses their signs.
+pub struct ScriptedTrade {
+    product: ScriptedProduct,
+    trade_date: Date,
+    quantity: f64,
+    side: Side,
+}
+
+impl ScriptedTrade {
+    /// Creates a position in units of the scripted contract.
+    ///
+    /// # Errors
+    /// Rejects negative or nonfinite quantities. Direction is supplied by the side.
+    pub fn new(
+        product: ScriptedProduct,
+        trade_date: Date,
+        quantity: f64,
+        side: Side,
+    ) -> Result<Self> {
+        if !quantity.is_finite() || quantity < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Scripted trade quantity must be finite and nonnegative".into(),
+            ));
+        }
+        Ok(Self {
+            product,
+            trade_date,
+            quantity,
+            side,
+        })
+    }
+    /// Returns the number of contract units held.
+    #[must_use]
+    pub const fn quantity(&self) -> f64 {
+        self.quantity
+    }
+}
+
+impl Trade<ScriptedProduct> for ScriptedTrade {
+    fn instrument(&self) -> &ScriptedProduct {
+        &self.product
+    }
+    fn trade_date(&self) -> Date {
+        self.trade_date
+    }
+    fn side(&self) -> Side {
+        self.side
+    }
+}
+
+impl IntoContingentClaims for ScriptedTrade {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.product
+            .position_claims(trade_id, self.quantity, self.side)
+    }
+}
+
 impl ScriptedPayoff {
-    /// Returns the model observations needed to evaluate this payment.
+    /// Returns the indexed program that determines this payment.
+    #[must_use]
+    pub fn engine(&self) -> &ScriptEngine {
+        &self.engine
+    }
+
+    /// Returns the observations needed by the payment's program.
+    #[must_use]
     pub fn simulation_requests(&self) -> &[SimulationRequest] {
         self.engine.model_requests()
     }
@@ -185,6 +328,7 @@ impl ScriptedPayoff {
 /// Collects dated payment nodes recursively with their resolved payment identifiers and currencies.
 fn collect_payments(
     node: &Node,
+    event_index: usize,
     event_date: Date,
     local_currency: Currency,
     payments: &mut Vec<ScriptPayment>,
@@ -192,9 +336,13 @@ fn collect_payments(
     match node {
         Node::Pays(data) => {
             for child in &data.children {
-                collect_payments(child, event_date, local_currency, payments)?;
+                collect_payments(child, event_index, event_date, local_currency, payments)?;
             }
             payments.push(ScriptPayment {
+                event: event_index,
+                discount_slot: data.df_id.ok_or_else(|| {
+                    QSError::ValueNotSetErr("Missing payment discount slot".into())
+                })?,
                 id: data.id.ok_or_else(|| {
                     QSError::ValueNotSetErr("payment was not indexed".to_string())
                 })?,
@@ -203,20 +351,32 @@ fn collect_payments(
             });
         }
         Node::ForEach(data) => {
-            collect_payments(&data.node, event_date, local_currency, payments)?;
+            collect_payments(
+                &data.node,
+                event_index,
+                event_date,
+                local_currency,
+                payments,
+            )?;
             for child in &data.children {
-                collect_payments(child, event_date, local_currency, payments)?;
+                collect_payments(child, event_index, event_date, local_currency, payments)?;
             }
         }
         Node::Index(data) => {
             for child in &data.children {
-                collect_payments(child, event_date, local_currency, payments)?;
+                collect_payments(child, event_index, event_date, local_currency, payments)?;
             }
-            collect_payments(&data.index, event_date, local_currency, payments)?;
+            collect_payments(
+                &data.index,
+                event_index,
+                event_date,
+                local_currency,
+                payments,
+            )?;
         }
         Node::If(data) => {
             for child in &data.children {
-                collect_payments(child, event_date, local_currency, payments)?;
+                collect_payments(child, event_index, event_date, local_currency, payments)?;
             }
         }
         Node::Spot(_)
@@ -228,7 +388,7 @@ fn collect_payments(
         | Node::String(_) => {}
         _ => {
             for child in node.children() {
-                collect_payments(child, event_date, local_currency, payments)?;
+                collect_payments(child, event_index, event_date, local_currency, payments)?;
             }
         }
     }
@@ -279,7 +439,7 @@ mod tests {
             MarketIndex::SOFR,
         )?;
 
-        let claims = product.contingent_claims()?;
+        let claims = product.into_contingent_claims(product.id())?;
         assert_eq!(claims.len(), 2);
         assert_eq!(claims[0].payment_date(), first_date);
         assert_eq!(claims[0].currency(), Currency::USD);
@@ -356,7 +516,7 @@ mod tests {
             funding_index: None,
             credit_index: None,
         };
-        let claims = product.contingent_claims()?;
+        let claims = product.into_contingent_claims(product.id())?;
         assert_eq!(claims.len(), 3);
         let mut netting_sets = HashMap::from([(
             "scripted".to_string(),

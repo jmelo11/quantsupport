@@ -1,8 +1,13 @@
 mod utils;
 
-use std::{collections::HashMap, error::Error, path::PathBuf, result::Result as StdResult};
+use std::{error::Error, path::PathBuf, result::Result as StdResult};
 
-use quantsupport::prelude::*;
+use quantsupport::prelude::{
+    Compounding, CsaTerms, Currency, DayCounter, Evaluator, Frequency, FxStore, LegsProvider,
+    MakeFloatFloatCrossCurrencySwap, MakeInstrument, MakeSwap, MarketIndex, NettingPortfolio,
+    PricingContext, RateDefinition, Recorded, Request, Side, SwapTrade, TimeUnit, XvaEngineConfig,
+    XvaPricer,
+};
 
 use utils::{load_credit_curve_specs, load_curve_specs, load_quotes, load_vol_specs};
 
@@ -70,9 +75,6 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_floating_leg_frequency(Frequency::Semiannual)
         .build()?;
     let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
-    let irs_claims = irs_trade.into_contingent_claims()?;
-    println!("IRS claims: {}", irs_claims.len());
-
     // Cross-currency float/float swap: receive CLP/ICP, pay USD/SOFR
     let fx_clpusd = 900.0_f64; // 900 CLP per 1 USD
     let xccy = MakeFloatFloatCrossCurrencySwap::<f64>::default()
@@ -92,12 +94,6 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_foreign_leg_frequency(Frequency::Semiannual)
         .build()?;
 
-    let xccy_claims = xccy
-        .legs()
-        .to_vec()
-        .into_contingent_claims("CLPUSD_XCCY_5Y")?;
-    println!("XCCY claims: {}", xccy_claims.len());
-
     // ── 3. Configure & run XVA engine ───────────────────────────
     // The LGM models for SOFR and ICP are calibrated against the caplet
     // surface and swaption cube constructed in the pricing context. The
@@ -108,7 +104,8 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     let config: XvaEngineConfig =
         serde_json::from_reader(std::fs::File::open(data_dir.join("xva_config.json"))?)?;
 
-    let mut engine = XvaEngine::new(&ctx, config)?;
+    let mut evaluator = Evaluator::default();
+    evaluator.register(XvaPricer::new(config));
 
     // Both trades share the same CSA → single netting set.
     // The client's CSA terms carry the collateral treatment and the
@@ -126,18 +123,13 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         csa.minimum_transfer_amount,
         csa.collateral_currency
     );
-    let n_claims = irs_claims.len() + xccy_claims.len();
-    let mut all_claims = irs_claims;
-    all_claims.extend(xccy_claims);
-
-    let mut netting_sets = HashMap::new();
-    netting_sets.insert(
-        "portfolio".to_string(),
-        NettingSet::with_csa_terms(all_claims, csa),
-    );
-
-    println!("Running XVA engine with {n_claims} claims...");
-    let result = engine.run(&mut netting_sets)?;
+    let mut portfolio = NettingPortfolio::new("swaps");
+    portfolio.add_netting_set("portfolio", csa)?;
+    portfolio.add_trade("portfolio", "USD_IRS_5Y", &irs_trade)?;
+    portfolio.add_trade("portfolio", "CLPUSD_XCCY_5Y", xccy.legs())?;
+    let valuation =
+        evaluator.evaluate(&portfolio, &[Request::XVA, Request::Sensitivities], &ctx)?;
+    let result = valuation.exposure().ok_or("missing portfolio exposure")?;
 
     // ── 4. Display results ──────────────────────────────────────
     println!("\nXVA Values:");
@@ -151,21 +143,21 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     }
 
     println!("\nCurve pillar sensitivities (dXVA/dquote):");
-    if let Some(ref sensitivities) = result.sensitivities {
-        let mut sens = sensitivities.clone();
-        sens.sort_by(|a, b| a.0.cmp(&b.0));
-        let is_credit = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
-        for (label, value) in &sens {
-            if !is_credit(label) && value.abs() > 1e-10 {
-                println!("  {label:<30} = {value:>12.6}");
-            }
+    let risk = valuation
+        .sensitivities()
+        .ok_or("missing XVA sensitivities")?;
+    let entries = risk.instrument_keys().iter().zip(risk.exposure());
+    let is_credit = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
+    for (label, value) in entries.clone() {
+        if !is_credit(label) && value.abs() > 1e-10 {
+            println!("  {label:<30} = {value:>12.6}");
         }
+    }
 
-        println!("\nCredit & funding sensitivities:");
-        for (label, value) in &sens {
-            if is_credit(label) {
-                println!("  {label:<30} = {value:>12.6}");
-            }
+    println!("\nCredit & funding sensitivities:");
+    for (label, value) in entries {
+        if is_credit(label) {
+            println!("  {label:<30} = {value:>12.6}");
         }
     }
 

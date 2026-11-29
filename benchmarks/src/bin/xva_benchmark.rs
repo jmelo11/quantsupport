@@ -110,7 +110,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_floating_leg_frequency(Frequency::Semiannual)
         .build()?;
     let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
-    let irs_claims = irs_trade.into_contingent_claims()?;
+    let irs_claims = irs_trade.into_contingent_claims(&irs_trade.instrument().identifier())?;
     println!("IRS claims: {}", irs_claims.len());
 
     // Cross-currency float/float swap: receive CLP/ICP, pay USD/SOFR

@@ -9,8 +9,9 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::Result,
     xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim,
-        makecontigentclaim::MakeContingentClaim,
+        claimevaluationstrategy::ClaimEvaluationStrategy,
+        contigentclaim::ContingentClaim,
+        makecontigentclaim::{IntoContingentClaims, MakeContingentClaim},
     },
 };
 
@@ -236,18 +237,10 @@ impl Trade<FxForward> for FxForwardTrade {
     }
 }
 
-impl FxForwardTrade {
-    /// Decomposes the FX forward trade into contingent claims.
-    ///
-    /// A deliverable FX forward produces two deterministic claims:
-    /// - Receive base-currency notional at delivery (converted to domestic via FX).
-    /// - Pay quote-currency notional (= base notional × forward price) at delivery.
-    ///
-    /// # Errors
-    /// Returns an error if the forward price is not set.
-    pub fn into_contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
+/// Represents delivery as opposing claims in the base and quote currencies.
+impl IntoContingentClaims for FxForwardTrade {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let fwd = self.instrument();
-        let trade_id = fwd.identifier();
         let delivery = fwd.delivery_date();
         let fwd_price = fwd
             .forward_price()
@@ -260,7 +253,7 @@ impl FxForwardTrade {
 
         // Base-currency leg: receive notional of base at delivery
         let base_claim = MakeContingentClaim::default()
-            .with_trade_id(trade_id.clone())
+            .with_trade_id(trade_id.to_owned())
             .with_leg_id(0)
             .with_payment_date(delivery)
             .with_currency(fwd.base_currency())
@@ -271,7 +264,7 @@ impl FxForwardTrade {
 
         // Quote-currency leg: pay notional × K of quote at delivery
         let quote_claim = MakeContingentClaim::default()
-            .with_trade_id(trade_id)
+            .with_trade_id(trade_id.to_owned())
             .with_leg_id(1)
             .with_payment_date(delivery)
             .with_currency(fwd.quote_currency())

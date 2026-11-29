@@ -804,27 +804,27 @@ impl PricingContext {
             }
         }
 
-        let calibration_quotes = request
-            .calibration_request()
-            .map(|calibration| {
-                let mut quotes = QuoteStore::new(self.evaluation_date());
-                for identifier in calibration.resolve_instrument_ids(&constructed_elements)? {
-                    let quote = selector.select(&identifier).ok_or_else(|| {
-                        QSError::NotFoundErr(format!("Calibration quote not found: {identifier}"))
-                    })?;
-                    quotes.add_quote(quote);
-                }
-                Ok::<_, QSError>(quotes)
-            })
-            .transpose()?;
+        let mut calibration_quotes = QuoteStore::new(self.evaluation_date());
+        for basket in request.calibration_requests() {
+            for identifier in basket.resolve_instrument_ids(&constructed_elements)? {
+                let quote = selector.select(&identifier).ok_or_else(|| {
+                    QSError::NotFoundErr(format!("Calibration quote not found: {identifier}"))
+                })?;
+                calibration_quotes.add_quote(quote);
+            }
+        }
         let mut md = MarketData::new(fixings, constructed_elements)
             .with_base_currency(self.base_currency)
+            .with_base_index(self.base_index.clone())
             .with_anchor_fixings(self.anchor_fixings)
             .with_quote_level(self.quote_level)
             .with_fx_store(fx_store)
             .with_pricer_configurations(pricer_configurations);
-        if let Some(quotes) = calibration_quotes {
-            md = md.with_calibration_quotes(quotes);
+        if request.fixing_history_requested() {
+            md = md.with_fixing_history(self.fixing_store.clone());
+        }
+        if !request.calibration_requests().is_empty() {
+            md = md.with_calibration_quotes(calibration_quotes);
         }
 
         Ok(md)

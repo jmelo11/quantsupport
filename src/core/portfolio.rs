@@ -317,6 +317,7 @@ fn add_cashflows(
             | CashflowKind::FloatingRateCoupon
             | CashflowKind::OptionEmbeddedCoupon => &mut sums.interest,
             CashflowKind::Redemption | CashflowKind::Disbursement => &mut sums.capital,
+            CashflowKind::ScriptedPayment => &mut sums.other,
         };
         sum.add(flow.amount)?;
     }

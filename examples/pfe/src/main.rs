@@ -108,7 +108,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .build()
         .expect("Failed to build FX option");
     let fxopt_trade = FxEuropeanOptionTrade::new(fx_opt, ref_date, 5_000_000.0, Side::LongReceive);
-    let fx_option_claims = fxopt_trade.into_contingent_claims()?;
 
     // Trade 4 — 3Y USD/EUR cross-currency swap (pay USD fixed, receive EUR ESTR float)
     let xccy = MakeFixFloatCrossCurrencySwap::<f64>::default()
@@ -140,16 +139,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
 
     // ── 3. Decompose all trades into contingent claims ──────────
-    let irs_claims = irs_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose IRS");
-    let fxfwd_claims = fxfwd_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose FX forward");
-    let fxopt_claims = fx_option_claims;
-    let xccy_claims = xccy_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose cross-currency swap");
+    let irs_claims = irs_trade.into_contingent_claims(&irs_trade.instrument().identifier())?;
+    let fxfwd_claims =
+        fxfwd_trade.into_contingent_claims(&fxfwd_trade.instrument().identifier())?;
+    let fxopt_claims =
+        fxopt_trade.into_contingent_claims(&fxopt_trade.instrument().identifier())?;
+    let xccy_claims = xccy_trade.into_contingent_claims(&xccy_trade.instrument().identifier())?;
 
     let irs_n = irs_claims.len();
     let fxfwd_n = fxfwd_claims.len();

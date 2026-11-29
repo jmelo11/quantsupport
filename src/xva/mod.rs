@@ -40,6 +40,8 @@ pub mod engine;
 mod execution;
 /// Builds contingent claims or decomposes supported instruments into claim collections.
 pub mod makecontigentclaim;
+/// Groups trade positions under named netting agreements.
+pub mod nettingportfolio;
 /// Groups client claims under a shared collateral agreement for exposure calculations.
 pub mod nettingset;
 /// Preprocesses claims, simulates market observations and evaluates exposure paths.

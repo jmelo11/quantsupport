@@ -26,6 +26,7 @@ pub struct SimulationData {
     fwds: Vec<NumericType>,
     fxs: Vec<NumericType>,
     spots: Vec<NumericType>,
+    reporting_fx: Option<NumericType>,
 }
 
 impl SimulationData {
@@ -43,7 +44,19 @@ impl SimulationData {
             fwds,
             fxs,
             spots,
+            reporting_fx: None,
         }
+    }
+
+    /// Attaches the event's local-to-reporting conversion to captured payment PVs.
+    pub fn with_reporting_fx(mut self, slot: Option<usize>) -> Result<Self> {
+        self.reporting_fx = slot.map(|index| self.get_fx(index)).transpose()?;
+        Ok(self)
+    }
+
+    /// Converts a local-currency payment PV into reporting currency at this event.
+    pub fn reporting_value(&self, local: NumericType) -> NumericType {
+        self.reporting_fx.map_or(local, |fx| local * fx)
     }
 
     /// Returns the event numeraire.

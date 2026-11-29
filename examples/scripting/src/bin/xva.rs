@@ -1,9 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use quantsupport::prelude::*;
-use scripting_examples::{
-    discount_curve, native_swap, pricing_context, reference_date, scripted_swap_events,
+use quantsupport::{
+    core::evaluator::Evaluator,
+    prelude::{
+        CsaTerms, Currency, EvaluationResults, ExposureResult, Frequency, IntoContingentClaims,
+        MarketIndex, NettingPortfolio, NpvCube, PricingContext, QSError, Request, Result, Side,
+        XvaEngineConfig, XvaPricer,
+    },
 };
+use scripting_examples::{discount_curve, native_swap, pricing_context, scripted_swap, simulation};
 
 fn csa_terms() -> CsaTerms {
     CsaTerms {
@@ -24,14 +29,13 @@ fn csa_terms() -> CsaTerms {
 
 fn run_xva(
     context: &PricingContext,
-    config: XvaEngineConfig,
-    claims: Vec<ContingentClaim>,
-) -> Result<ExposureResult> {
-    let mut netting_sets = HashMap::from([(
-        "swap".to_string(),
-        NettingSet::with_csa_terms(claims, csa_terms()),
-    )]);
-    XvaEngine::new(context, config)?.run(&mut netting_sets)
+    evaluator: &Evaluator,
+    trade: &impl IntoContingentClaims,
+) -> Result<EvaluationResults> {
+    let mut portfolio = NettingPortfolio::new("swap valuation");
+    portfolio.add_netting_set("client", csa_terms())?;
+    portfolio.add_trade("client", "swap", trade)?;
+    evaluator.evaluate(&portfolio, &[Request::XVA, Request::Sensitivities], context)
 }
 
 fn epe(result: &ExposureResult) -> Result<Vec<f64>> {
@@ -43,49 +47,80 @@ fn epe(result: &ExposureResult) -> Result<Vec<f64>> {
         .ok_or_else(|| QSError::NotFoundErr("swap exposure cube".to_string()))
 }
 
-fn sensitivities(result: &ExposureResult) -> Result<BTreeMap<String, f64>> {
-    result
-        .sensitivities
-        .as_ref()
-        .map(|values| values.iter().cloned().collect())
-        .ok_or_else(|| QSError::ValueNotSetErr("XVA sensitivities".to_string()))
+fn sensitivities(result: &EvaluationResults) -> Result<BTreeMap<String, f64>> {
+    let risk = result
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr("XVA sensitivities".into()))?;
+    Ok(risk
+        .instrument_keys()
+        .iter()
+        .cloned()
+        .zip(risk.exposure().iter().copied())
+        .collect())
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let curve = discount_curve()?;
     let context = pricing_context(&curve);
 
-    // Both products enter XVA as ordinary contingent claims. Running them
-    // independently makes both exposure and AAD sensitivity comparisons explicit.
-    let native_claims = native_swap()?.into_contingent_claims()?;
-    let scripted_claims = ScriptedProduct::new(
-        "scripted_swap",
-        scripted_swap_events()?,
-        reference_date(),
-        Currency::USD,
-        MarketIndex::SOFR,
-    )?
-    .contingent_claims()?;
+    let mut evaluator = Evaluator::default();
+    let model = simulation(0.01, 64);
+    let config = XvaEngineConfig::new(model, Frequency::Quarterly);
+    evaluator.register(XvaPricer::new(config));
+    let native = native_swap()?;
+    let scripted = scripted_swap(Side::LongReceive)?;
+    let native_result = run_xva(&context, &evaluator, &native)?;
+    let scripted_result = run_xva(&context, &evaluator, &scripted)?;
+    let native_exposure = native_result.exposure().ok_or("missing native XVA")?;
+    let scripted_exposure = scripted_result.exposure().ok_or("missing scripted XVA")?;
 
-    let config = XvaEngineConfig {
-        model_configs: vec![LgmModelConfig {
-            market_index: MarketIndex::SOFR,
-            lambda: Some(0.05),
-            parameter_source: Some(ParameterSource::Fixed(GaussianRateModelParameters::new(
-                0.01,
-            ))),
-            driver: None,
-        }],
-        fx_configs: Vec::new(),
-        n_paths: 1_000,
-        seed: 42,
-        frequency: Frequency::Quarterly,
-    };
+    let mut hedged = NettingPortfolio::new("offsetting swaps");
+    hedged.add_netting_set("client", csa_terms())?;
+    hedged.add_trade("client", "native", &native)?;
+    hedged.add_trade("client", "short script", &scripted_swap(Side::PayShort)?)?;
+    let result = evaluator.evaluate(&hedged, &[Request::XVA, Request::Sensitivities], &context)?;
+    let exposure = result.exposure().ok_or("missing hedged exposure")?;
+    if exposure.cubes.len() != 2
+        || exposure
+            .cubes
+            .iter()
+            .any(|cube| cube.npvs.iter().flatten().all(|value| value.abs() <= 1e-8))
+    {
+        return Err("expected two nonzero trade exposure cubes".into());
+    }
+    for (left, right) in exposure.cubes[0]
+        .npvs
+        .iter()
+        .flatten()
+        .zip(exposure.cubes[1].npvs.iter().flatten())
+    {
+        if (left + right).abs() > 1e-8 {
+            return Err("offsetting trades must net on every path and date".into());
+        }
+    }
+    if exposure
+        .xva_values
+        .as_ref()
+        .ok_or("missing hedged XVA")?
+        .iter()
+        .any(|measure| measure.value.abs() > 1e-8)
+    {
+        return Err("offsetting swaps must have zero net valuation adjustments".into());
+    }
 
-    let native_result = run_xva(&context, config.clone(), native_claims)?;
-    let scripted_result = run_xva(&context, config, scripted_claims)?;
-    let native_epe = epe(&native_result)?;
-    let scripted_epe = epe(&scripted_result)?;
+    let hedged_risk = result
+        .sensitivities()
+        .ok_or("missing hedged sensitivities")?;
+    if hedged_risk
+        .exposure()
+        .iter()
+        .any(|derivative| derivative.abs() > 1e-8)
+    {
+        return Err("offsetting swaps must have zero net adjustment sensitivities".into());
+    }
+
+    let native_epe = epe(native_exposure)?;
+    let scripted_epe = epe(scripted_exposure)?;
     let maximum_epe_difference = native_epe
         .iter()
         .zip(&scripted_epe)

@@ -4,6 +4,7 @@ use crate::{
     rates::interestrate::{InterestRate, RateDefinition},
     time::date::Date,
     utils::errors::{QSError, Result},
+    xva::visitors::exposureevaluator::ExposureResult,
 };
 use std::collections::HashMap;
 
@@ -20,6 +21,8 @@ pub enum CashflowKind {
     Redemption,
     /// Principal advanced at origination.
     Disbursement,
+    /// An expected payment emitted by a scripted product.
+    ScriptedPayment,
 }
 
 impl CashflowKind {
@@ -31,6 +34,7 @@ impl CashflowKind {
             Self::FloatingRateCoupon => "FloatingRateCoupon",
             Self::OptionEmbeddedCoupon => "OptionEmbeddedCoupon",
             Self::Redemption => "Redemption",
+            Self::ScriptedPayment => "ScriptedPayment",
             Self::Disbursement => "Disbursement",
         }
     }
@@ -45,6 +49,7 @@ impl TryFrom<&str> for CashflowKind {
             "FloatingRateCoupon" => Ok(Self::FloatingRateCoupon),
             "OptionEmbeddedCoupon" => Ok(Self::OptionEmbeddedCoupon),
             "Redemption" => Ok(Self::Redemption),
+            "ScriptedPayment" => Ok(Self::ScriptedPayment),
             "Disbursement" => Ok(Self::Disbursement),
             _ => Err(QSError::InvalidValueErr(format!(
                 "Invalid cashflow kind: {label}"
@@ -330,6 +335,16 @@ pub struct SensitivityMap {
     exposure: Vec<f64>,
 }
 
+impl FromIterator<(String, f64)> for SensitivityMap {
+    fn from_iter<I: IntoIterator<Item = (String, f64)>>(entries: I) -> Self {
+        let (instrument_key, exposure) = entries.into_iter().unzip();
+        Self {
+            instrument_key,
+            exposure,
+        }
+    }
+}
+
 impl SensitivityMap {
     /// Returns instrument keys.
     #[must_use]
@@ -401,6 +416,7 @@ pub struct EvaluationResults {
     identifier: String,
     /// Price or present value.
     price: Option<f64>,
+    exposure: Option<Box<ExposureResult>>,
     /// Yield to maturity.
     ytm: Option<f64>,
     /// Modified duration with respect to the bond's yield convention.
@@ -427,6 +443,7 @@ impl EvaluationResults {
             evaluation_date,
             identifier,
             price: None,
+            exposure: None,
             ytm: None,
             modified_duration: None,
             z_spread: None,
@@ -436,6 +453,19 @@ impl EvaluationResults {
             fair_rate: None,
             accrued_amount: None,
         }
+    }
+
+    /// Returns the requested exposure cubes and netting-set adjustments.
+    #[must_use]
+    pub fn exposure(&self) -> Option<&ExposureResult> {
+        self.exposure.as_deref()
+    }
+
+    /// Attaches the completed portfolio exposure calculation.
+    #[must_use]
+    pub fn with_exposure(mut self, exposure: ExposureResult) -> Self {
+        self.exposure = Some(Box::new(exposure));
+        self
     }
 
     /// Returns the reference or as-of date of the evaluation.

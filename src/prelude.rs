@@ -28,6 +28,7 @@ pub use crate::{
         evaluationresults::{
             CashflowKind, CashflowRow, CashflowsTable, EvaluationResults, SensitivityMap,
         },
+        evaluator::Evaluator,
         forwardmarket::{
             advanceintime::AdvanceInTime,
             configuration::{
@@ -168,6 +169,7 @@ pub use crate::{
             },
             hullwhitemodel::HullWhite,
         },
+        lgm::simulation::LgmSimulationConfig,
         lgm::{
             lgmcomponents::{LgmEquityModel, LgmFxModel, LgmRateModel},
             lgmmarketmodel::LgmMarketModel,
@@ -201,6 +203,8 @@ pub use crate::{
             closedformhullwhiteswaptionpricer::ClosedFormHullWhiteSwaptionPricer,
             ratefuturespricer::RateFuturesPricer,
         },
+        scriptedproductpricer::ScriptedProductPricer,
+        xvapricer::XvaPricer,
     },
     quotes::{
         fixingstore::FixingStore,
@@ -233,7 +237,7 @@ pub use crate::{
     scripting::{
         makescriptedproduct::MakeScriptedProduct,
         nodes::event::{CodedEvent, Event, EventStream},
-        product::ScriptedProduct,
+        product::{ScriptedProduct, ScriptedTrade},
         request::SimulationDataRequest,
         runtime::{
             ExpectedCashflow, ParallelScriptEvaluation, ScriptEngine, ScriptModelCallback,
@@ -287,6 +291,7 @@ pub use crate::{
         csa::CsaTerms,
         engine::{FxModelConfig, LgmModelConfig, XvaEngine, XvaEngineConfig},
         makecontigentclaim::IntoContingentClaims,
+        nettingportfolio::NettingPortfolio,
         nettingset::NettingSet,
         visitors::{
             claimcompressionpreprocessor::ClaimCompressionPreprocessor,

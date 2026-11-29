@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use crate::utils::errors::QSError;
 use crate::{
     core::{
-        evaluationresults::EvaluationResults, marketdatahandling::marketdata::MarketDataProvider,
-        pricer::ErasedPricer, request::Request,
+        evaluationresults::EvaluationResults,
+        marketdatahandling::marketdata::MarketDataProvider,
+        pricer::{ErasedPricer, Pricer},
+        request::Request,
     },
     utils::errors::Result,
 };
@@ -25,6 +27,15 @@ impl Evaluator {
     #[must_use]
     pub fn new(pricers: HashMap<TypeId, Box<dyn ErasedPricer>>) -> Self {
         Self { pricers }
+    }
+
+    /// Registers a pricer for its position type, replacing any previous registration.
+    pub fn register<P: Pricer + 'static>(&mut self, pricer: P)
+    where
+        P::Item: Any,
+    {
+        self.pricers
+            .insert(TypeId::of::<P::Item>(), Box::new(pricer));
     }
 
     /// Dispatches a position to its registered pricer using the supplied market.

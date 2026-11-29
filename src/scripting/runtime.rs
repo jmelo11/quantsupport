@@ -29,6 +29,7 @@ use crate::{
     core::marketdatahandling::discountrequest::DiscountRequest,
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
+    models::lgm::simulation::LgmSimulation,
     scripting::{
         data::simulationdata::{SimulationData, SimulationPath},
         nodes::{event::EventStream, traits::NodeVisitor},
@@ -105,7 +106,7 @@ impl EventResponseMap {
 /// the request types shared by the rest of QuantSupport.
 pub struct ScriptEngine {
     native_code: Mutex<Option<CompiledProgram>>,
-    events: EventStream,
+    event_stream: EventStream,
     reference_date: Date,
     local_currency: Currency,
     local_discount_index: MarketIndex,
@@ -143,6 +144,15 @@ pub trait ScriptModelSetup: Send + Sync {
     fn with_model<R>(&self, callback: &mut ScriptModelCallback<'_, R>) -> Result<R>;
 }
 
+impl ScriptModelSetup for LgmSimulation {
+    fn n_paths(&self) -> usize {
+        self.n_paths()
+    }
+    fn with_model<R>(&self, callback: &mut ScriptModelCallback<'_, R>) -> Result<R> {
+        self.with_model(&mut |model, leaves| callback(model, leaves))
+    }
+}
+
 /// Values and first-order sensitivities produced by parallel script pricing.
 #[derive(Debug)]
 pub struct ParallelScriptEvaluation {
@@ -169,10 +179,8 @@ pub struct ExpectedCashflow {
     pub currency: Currency,
     /// Path-averaged undiscounted amount in the payment currency.
     pub amount: f64,
-    /// Unadjusted path-averaged discounted, numeraire-deflated value in the
-    /// local currency. Summing this field estimates all emitted payments;
-    /// it need not equal an arbitrary selected result variable or its
-    /// control-variate-adjusted estimate.
+    /// Path-averaged discounted value in the program's reporting currency.
+    /// An unbound program reports in its local currency.
     pub present_value: f64,
 }
 
@@ -223,12 +231,12 @@ impl ScriptEngine {
     /// date, decreasing event dates, or a financial expression that cannot
     /// be indexed. Events on the same date are permitted.
     pub fn new(
-        mut events: EventStream,
+        mut event_stream: EventStream,
         reference_date: Date,
         local_currency: Currency,
         local_discount_index: MarketIndex,
     ) -> Result<Self> {
-        let event_dates = events.event_dates();
+        let event_dates = event_stream.event_dates();
         if event_dates.is_empty() {
             return Err(QSError::InvalidValueErr(
                 "a script must contain at least one event".to_string(),
@@ -248,29 +256,29 @@ impl ScriptEngine {
         let indexer = VarIndexer::new()
             .with_local_currency(local_currency)
             .with_local_market_index(local_discount_index.clone());
-        indexer.visit_events(&mut events)?;
+        indexer.visit_events(&mut event_stream)?;
         let requests = indexer.get_request();
         let (model_requests, model_request_dates, response_maps) =
             flatten_requests(&requests, &event_dates, &local_discount_index);
         let n_variables = indexer.get_variables_size();
 
         let condition_transform = IfConditionTransform::new();
-        for event in events.mut_events() {
+        for event in event_stream.mut_events() {
             condition_transform.visit(event.mut_expr());
         }
 
         let if_processor = IfProcessor::new();
-        if_processor.visit_events(&mut events)?;
+        if_processor.visit_events(&mut event_stream)?;
         let max_nested_ifs = if_processor.max_nested_ifs();
 
         let domain_processor = DomainProcessor::new(n_variables);
-        for event in events.mut_events() {
+        for event in event_stream.mut_events() {
             domain_processor.visit(event.mut_expr())?;
         }
 
         Ok(Self {
             native_code: Mutex::new(None),
-            events,
+            event_stream,
             reference_date,
             local_currency,
             local_discount_index,
@@ -286,8 +294,8 @@ impl ScriptEngine {
 
     /// Returns the indexed event stream.
     #[must_use]
-    pub const fn events(&self) -> &EventStream {
-        &self.events
+    pub const fn event_stream(&self) -> &EventStream {
+        &self.event_stream
     }
 
     /// Returns the per-event scripting requests.
@@ -302,6 +310,45 @@ impl ScriptEngine {
         &self.model_requests
     }
 
+    /// Returns the default discount index named in the script terms.
+    #[must_use]
+    pub const fn discount_index(&self) -> &MarketIndex {
+        &self.local_discount_index
+    }
+
+    /// Binds indexed event requests to payment curves and reporting-currency FX.
+    /// The event program and variable slots retain their contractual meaning.
+    pub fn with_payment_requests(
+        &self,
+        requests: Vec<SimulationDataRequest>,
+        numeraire_index: MarketIndex,
+    ) -> Result<Self> {
+        if requests.len() != self.event_stream.events().len() {
+            return Err(QSError::InvalidValueErr(
+                "Payment requests must cover all script events".into(),
+            ));
+        }
+        let (model_requests, model_request_dates, response_maps) = flatten_requests(
+            &requests,
+            &self.event_stream.event_dates(),
+            &numeraire_index,
+        );
+        Ok(Self {
+            native_code: Mutex::default(),
+            event_stream: self.event_stream.clone(),
+            reference_date: self.reference_date,
+            local_currency: self.local_currency,
+            local_discount_index: numeraire_index,
+            requests,
+            model_requests,
+            model_request_dates,
+            response_maps,
+            variable_indexes: self.variable_indexes.clone(),
+            n_variables: self.n_variables,
+            max_nested_ifs: self.max_nested_ifs,
+        })
+    }
+
     /// Returns the script reference date.
     #[must_use]
     pub const fn reference_date(&self) -> Date {
@@ -311,7 +358,7 @@ impl ScriptEngine {
     /// Returns the last event or requested cashflow date.
     #[must_use]
     pub fn maturity(&self) -> Date {
-        let event_dates = self.events.event_dates();
+        let event_dates = self.event_stream.event_dates();
         let request_dates = self.requests.iter().flat_map(|request| {
             request
                 .dfs()
@@ -395,7 +442,7 @@ impl ScriptEngine {
                 "market model exposes no paths".to_string(),
             ));
         }
-        model.set_evaluation_dates(self.events.event_dates());
+        model.set_evaluation_dates(self.event_stream.event_dates());
         model.set_requests(self.model_requests.clone());
         model.set_request_dates(self.model_request_dates.clone());
         let compact_responses = model.uses_compact_dated_requests();
@@ -452,8 +499,13 @@ impl ScriptEngine {
                 .generate_path(path_index)
                 .map_err(|error| error.context(format!("generating script path {path_index}")))?;
             let scenario = self.scenario_from_path(&path, &numeraires, compact_responses)?;
-            let values =
-                self.evaluate_path_collecting(&scenario, &mut cashflows, 1.0 / n_scenarios)?;
+            let (values, captured) = self.evaluate_path_collecting(&scenario)?;
+            accumulate_cashflows(
+                &mut cashflows,
+                &captured,
+                self.local_currency,
+                1.0 / n_scenarios,
+            );
             let adjusted_result: Option<Recorded> = if use_controls {
                 let controls = self.path_controls(&path, &numeraires, compact_responses)?;
                 result_variable
@@ -524,6 +576,57 @@ impl ScriptEngine {
         setup: &S,
         result_variable: Option<&str>,
     ) -> Result<ParallelScriptEvaluation> {
+        self.evaluate_parallel_output(setup, result_variable, None, self.reference_date)
+    }
+
+    /// Evaluates dated payments and optionally differentiates the PV of payments
+    /// strictly after the supplied valuation date.
+    ///
+    /// # Errors
+    /// Propagates unsupported historical events, model or script errors.
+    pub fn evaluate_payments<S: ScriptModelSetup>(
+        &self,
+        setup: &S,
+        date: Date,
+        risk: bool,
+    ) -> Result<ParallelScriptEvaluation> {
+        self.validate_market_date(date)?;
+        self.evaluate_parallel_output(setup, None, risk.then_some(date), date)
+    }
+
+    /// Checks whether a fresh simulation can evaluate this program from the market date.
+    ///
+    /// # Errors
+    /// An earlier event or market observation requires realized script state.
+    pub fn validate_market_date(&self, date: Date) -> Result<()> {
+        let past_event = self
+            .event_stream
+            .events()
+            .first()
+            .is_some_and(|event| event.event_date() < date);
+        let past_observation = self.requests.iter().any(|request| {
+            request.fwds().iter().any(|rate| rate.fixing_date() < date)
+                || request.spots().iter().any(|spot| spot.date() < date)
+                || request
+                    .fxs()
+                    .iter()
+                    .any(|fx| fx.date().is_some_and(|observation| observation < date))
+        });
+        if past_event || past_observation {
+            return Err(QSError::NotImplementedErr(format!(
+                "Script events or observations before {date} require realized state"
+            )));
+        }
+        Ok(())
+    }
+
+    fn evaluate_parallel_output<S: ScriptModelSetup>(
+        &self,
+        setup: &S,
+        result_variable: Option<&str>,
+        payment_risk_after: Option<Date>,
+        date: Date,
+    ) -> Result<ParallelScriptEvaluation> {
         if let Some(name) = result_variable {
             if !self.variable_indexes.contains_key(name) {
                 return Err(QSError::NotFoundErr(format!(
@@ -544,9 +647,14 @@ impl ScriptEngine {
             [0.0; 2]
         };
 
-        if let Some(execution) =
-            self.prepare_native(setup, result_variable, use_controls, control_betas)?
-        {
+        if let Some(execution) = self.prepare_native(
+            setup,
+            result_variable,
+            payment_risk_after,
+            date,
+            use_controls,
+            control_betas,
+        )? {
             return execution.run();
         }
 
@@ -563,11 +671,11 @@ impl ScriptEngine {
         let chunk_results: Vec<ScriptChunkResult> = chunks
             .into_par_iter()
             .map(|range| -> Result<ScriptChunkResult> {
-                Recording::clear();
+                let _scope = RecordingScope::new();
                 Recording::start();
                 let result = setup.with_model(&mut |model, leaves| {
                     self.configure_model(model, n_paths)?;
-                    let numeraires = self.event_numeraires(model)?;
+                    let numeraires = self.event_numeraires_on(model, date)?;
                     let control_expectations = if use_controls {
                         self.control_expectations(model)?
                     } else {
@@ -577,6 +685,7 @@ impl ScriptEngine {
                     let (values, cashflows) = self.evaluate_path_range(
                         model,
                         result_variable,
+                        payment_risk_after,
                         range.clone(),
                         n_paths,
                         &numeraires,
@@ -584,14 +693,15 @@ impl ScriptEngine {
                         control_expectations,
                         control_betas,
                     )?;
-                    let sensitivities = leaves
-                        .iter()
-                        .filter_map(|(label, leaf)| {
-                            leaf.derivative()
-                                .ok()
-                                .map(|derivative| (label.clone(), derivative.value()))
-                        })
-                        .collect();
+                    let sensitivities = if result_variable.is_some() || payment_risk_after.is_some()
+                    {
+                        leaves
+                            .iter()
+                            .map(|(label, leaf)| Ok((label.clone(), leaf.derivative()?.value())))
+                            .collect::<Result<_>>()?
+                    } else {
+                        Vec::new()
+                    };
                     Ok(ScriptChunkResult {
                         values,
                         sensitivities,
@@ -633,6 +743,8 @@ impl ScriptEngine {
         &self,
         setup: &S,
         result_variable: Option<&str>,
+        payment_risk_after: Option<Date>,
+        date: Date,
         use_controls: bool,
         control_betas: [f64; 2],
     ) -> Result<Option<ScriptExecution>> {
@@ -648,14 +760,14 @@ impl ScriptEngine {
             };
             let market_count = market.parameters().len();
             let mut coefficients = market.parameters().to_vec();
-            let numeraires = self.event_numeraires(model)?;
+            let numeraires = self.event_numeraires_on(model, date)?;
             coefficients.extend_from_slice(&numeraires);
             let numeraire_end = coefficients.len();
             if use_controls {
                 coefficients.extend(self.control_expectations(model)?);
             }
             let risk_inputs: Vec<_> = leaves.iter().map(|(_, value)| *value).collect();
-            let jacobian = if result_variable.is_some() {
+            let jacobian = if result_variable.is_some() || payment_risk_after.is_some() {
                 Recorded::jacobian(&risk_inputs, &coefficients)?
             } else {
                 Vec::new()
@@ -678,7 +790,7 @@ impl ScriptEngine {
                 .clone();
             let program = CompiledProgram::trace_reusing(
                 &samples,
-                if result_variable.is_some() {
+                if result_variable.is_some() || payment_risk_after.is_some() {
                     values.len()
                 } else {
                     0
@@ -698,7 +810,7 @@ impl ScriptEngine {
                         .with_simulation_path(&scenario)
                         .with_cashflow_capture();
                     let mut numeric: Vec<_> = evaluator
-                        .visit_events(&self.events, &self.variable_indexes)?
+                        .visit_events(&self.event_stream, &self.variable_indexes)?
                         .into_iter()
                         .filter_map(|(name, value)| match value {
                             Value::Number(value) => Some((name, value)),
@@ -720,7 +832,7 @@ impl ScriptEngine {
                             }
                         }
                     }
-                    let root = result_variable
+                    let mut root = result_variable
                         .and_then(|name| {
                             numeric
                                 .iter()
@@ -731,6 +843,9 @@ impl ScriptEngine {
                     variables = numeric.iter().map(|(name, _)| name.clone()).collect();
                     let mut outputs: Vec<_> = numeric.into_iter().map(|(_, value)| value).collect();
                     for (date, currency, amount, present_value) in evaluator.captured_cashflows() {
+                        if payment_risk_after.is_some_and(|cutoff| date > cutoff) {
+                            root += present_value;
+                        }
                         flows.push((date, currency.unwrap_or(self.local_currency)));
                         outputs.extend([amount, present_value]);
                     }
@@ -780,7 +895,7 @@ impl ScriptEngine {
                 model.n_paths()
             )));
         }
-        model.set_evaluation_dates(self.events.event_dates());
+        model.set_evaluation_dates(self.event_stream.event_dates());
         model.set_requests(self.model_requests.clone());
         model.set_request_dates(self.model_request_dates.clone());
         Ok(())
@@ -837,6 +952,7 @@ impl ScriptEngine {
         &self,
         model: &dyn MarketModel<Recorded>,
         result_variable: Option<&str>,
+        payment_risk_after: Option<Date>,
         path_range: Range<usize>,
         n_paths: usize,
         numeraires: &[Recorded],
@@ -856,8 +972,19 @@ impl ScriptEngine {
                     error.context(format!("generating script path {path_index}"))
                 })?;
                 let scenario = self.scenario_from_path(&path, numeraires, compact_responses)?;
-                let values =
-                    self.evaluate_path_collecting(&scenario, &mut cashflows, 1.0 / n_scenarios)?;
+                let (values, captured) = self.evaluate_path_collecting(&scenario)?;
+                accumulate_cashflows(
+                    &mut cashflows,
+                    &captured,
+                    self.local_currency,
+                    1.0 / n_scenarios,
+                );
+                let payment_pv = payment_risk_after.map(|date| {
+                    captured
+                        .iter()
+                        .filter(|payment| payment.0 > date)
+                        .fold(Recorded::zero(), |pv, payment| pv + payment.3)
+                });
                 let adjusted_result = if use_controls {
                     let controls = self.path_controls(&path, numeraires, compact_responses)?;
                     result_variable
@@ -889,7 +1016,7 @@ impl ScriptEngine {
                             path_value.value() / n_scenarios;
                     }
                 }
-                if let Some(number) = adjusted_result.or_else(|| {
+                if let Some(number) = payment_pv.or(adjusted_result).or_else(|| {
                     result_variable.and_then(|name| values.get(name)).and_then(
                         |value| match value {
                             Value::Number(number) => Some(*number),
@@ -916,47 +1043,32 @@ impl ScriptEngine {
             SingleScenarioEvaluator::new()
                 .with_variables(self.n_variables)
                 .with_simulation_path(scenario)
-                .visit_events(&self.events, &self.variable_indexes)
+                .visit_events(&self.event_stream, &self.variable_indexes)
         } else {
             FuzzyEvaluator::new(self.n_variables, self.max_nested_ifs)
                 .with_simulation_path(scenario)
-                .visit_events(&self.events, &self.variable_indexes)
+                .visit_events(&self.event_stream, &self.variable_indexes)
         }
     }
 
-    /// Evaluates one scenario while accumulating its payments into `sink`,
-    /// each weighted by `weight` (one over the total path count).
+    /// Returns script variables and recorded payments from a single path.
     fn evaluate_path_collecting(
         &self,
         scenario: &SimulationPath,
-        sink: &mut Vec<ExpectedCashflow>,
-        weight: f64,
-    ) -> Result<HashMap<String, Value>> {
+    ) -> Result<(HashMap<String, Value>, Vec<CapturedCashflow>)> {
         if self.max_nested_ifs == 0 {
             let evaluator = SingleScenarioEvaluator::new()
                 .with_variables(self.n_variables)
                 .with_simulation_path(scenario)
                 .with_cashflow_capture();
-            let values = evaluator.visit_events(&self.events, &self.variable_indexes)?;
-            accumulate_cashflows(
-                sink,
-                &evaluator.captured_cashflows(),
-                self.local_currency,
-                weight,
-            );
-            Ok(values)
+            let values = evaluator.visit_events(&self.event_stream, &self.variable_indexes)?;
+            Ok((values, evaluator.captured_cashflows()))
         } else {
             let evaluator = FuzzyEvaluator::new(self.n_variables, self.max_nested_ifs)
                 .with_simulation_path(scenario)
                 .with_cashflow_capture();
-            let values = evaluator.visit_events(&self.events, &self.variable_indexes)?;
-            accumulate_cashflows(
-                sink,
-                &evaluator.captured_cashflows(),
-                self.local_currency,
-                weight,
-            );
-            Ok(values)
+            let values = evaluator.visit_events(&self.event_stream, &self.variable_indexes)?;
+            Ok((values, evaluator.captured_cashflows()))
         }
     }
 
@@ -1054,7 +1166,7 @@ impl ScriptEngine {
                 "market model exposes no paths".to_string(),
             ));
         }
-        model.set_evaluation_dates(self.events.event_dates());
+        model.set_evaluation_dates(self.event_stream.event_dates());
         model.set_requests(self.model_requests.clone());
         model.set_request_dates(self.model_request_dates.clone());
         let compact_responses = model.uses_compact_dated_requests();
@@ -1084,7 +1196,7 @@ impl ScriptEngine {
                 .with_simulation_path(&scenario)
                 .with_valuation_date(valuation_date)
                 .with_payment_capture(payment_id);
-            evaluator.visit_events(&self.events, &self.variable_indexes)?;
+            evaluator.visit_events(&self.event_stream, &self.variable_indexes)?;
             Ok(evaluator
                 .captured_payment_value()
                 .unwrap_or_else(Recorded::zero))
@@ -1093,7 +1205,7 @@ impl ScriptEngine {
                 .with_simulation_path(&scenario)
                 .with_valuation_date(valuation_date)
                 .with_payment_capture(payment_id);
-            evaluator.visit_events(&self.events, &self.variable_indexes)?;
+            evaluator.visit_events(&self.event_stream, &self.variable_indexes)?;
             Ok(evaluator
                 .captured_payment_value()
                 .unwrap_or_else(Recorded::zero))
@@ -1102,17 +1214,25 @@ impl ScriptEngine {
 
     /// Resolves event numeraires, using one where a numeraire is not required.
     fn event_numeraires(&self, model: &dyn MarketModel<Recorded>) -> Result<Vec<Recorded>> {
-        self.events
+        self.event_numeraires_on(model, self.reference_date)
+    }
+
+    fn event_numeraires_on(
+        &self,
+        model: &dyn MarketModel<Recorded>,
+        date: Date,
+    ) -> Result<Vec<Recorded>> {
+        self.event_stream
             .event_dates()
             .into_iter()
             .zip(&self.requests)
             .map(|(event_date, request)| {
-                if !request.requires_numeraire() || event_date <= self.reference_date {
+                if !request.requires_numeraire() || event_date <= date {
                     return Ok(Recorded::one());
                 }
                 let request = DiscountRequest::new(self.local_discount_index.clone(), event_date);
                 let discount = model
-                    .resolve_discount_request(self.reference_date, &request)
+                    .resolve_discount_request(date, &request)
                     .map_err(|error| {
                         error.context(format!(
                             "resolving numeraire for script event dated {event_date}"
@@ -1148,7 +1268,7 @@ impl ScriptEngine {
                     .iter()
                     .find_map(|response| response.numeraire)
                     .unwrap_or(*numeraire);
-                Ok(SimulationData::new(
+                SimulationData::new(
                     path_numeraire,
                     collect_responses(
                         responses,
@@ -1170,7 +1290,8 @@ impl ScriptEngine {
                     collect_responses(responses, mapping.spots, event_index, "spot", |response| {
                         response.spots
                     })?,
-                ))
+                )
+                .with_reporting_fx(self.requests[event_index].reporting_fx_index())
             })
             .collect()
     }
@@ -1400,6 +1521,23 @@ mod tests {
         scripting::nodes::event::CodedEvent,
         time::{daycounter::DayCounter, enums::TimeUnit},
     };
+
+    #[test]
+    fn live_payments_require_state_for_observations_before_the_market_date() -> Result<()> {
+        let fixing = Date::new(2026, 1, 1);
+        let event = Date::new(2026, 1, 15);
+        let events = EventStream::try_from(vec![CodedEvent::new(
+            event,
+            r#"p = 0; p pays RateIndex("SOFR", "2026-01-01", "2026-02-01");"#.into(),
+        )])?;
+        let script = ScriptEngine::new(events, fixing, Currency::USD, MarketIndex::SOFR)?;
+        script.validate_market_date(fixing)?;
+        assert!(matches!(
+            script.validate_market_date(event),
+            Err(QSError::NotImplementedErr(_))
+        ));
+        Ok(())
+    }
 
     struct FailingPathModel(usize);
 
@@ -1718,7 +1856,7 @@ mod tests {
         assert!(
             (value - 107.0 * payment_df).abs() < 1.0e-8,
             "ordinary if should produce the high redemption, got {value}; values: {values:?}; events: {:?}",
-            engine.events()
+            engine.event_stream()
         );
 
         Recording::stop();

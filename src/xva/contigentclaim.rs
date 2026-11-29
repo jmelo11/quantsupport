@@ -44,6 +44,7 @@ use crate::{
 /// * **Fixing info** — if the fixing is fully or partially realized at the
 ///   reference date, the resolved values are stored here so the simulation
 ///   does not need to recompute them.
+#[derive(Clone)]
 pub struct ContingentClaim {
     trade_id: String,
     leg_id: usize,
@@ -75,6 +76,7 @@ pub struct ContingentClaim {
 
 /// Information for an in-arrears coupon whose accrual period straddles the
 /// reference date: the realized portion is locked in, the rest is forecast.
+#[derive(Clone)]
 pub struct PartialFixing {
     /// Compound accrual factor for the realized portion: `P₀(start)/P₀(ref_date)`.
     pub realized_accrual_factor: f64,

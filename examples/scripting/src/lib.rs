@@ -2,7 +2,17 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use quantsupport::{prelude::*, time::calendars::nullcalendar::NullCalendar};
+use quantsupport::{
+    prelude::{
+        BusinessDayConvention, Calendar, CodedEvent, Compounding, ConstructedElementStore,
+        Currency, Date, DayCounter, DiscountCurveElement, DiscountTermStructure, EventStream,
+        FixingStore, Frequency, GaussianRateModelParameters, Interpolator, LgmModelConfig,
+        LgmSimulationConfig, MakeInstrument, MakeSwap, MarketIndex, ParameterSource,
+        PricingContext, QSError, QuoteStore, RateDefinition, Recorded, Result, ScriptedProduct,
+        ScriptedTrade, Side, SwapTrade,
+    },
+    time::calendars::nullcalendar::NullCalendar,
+};
 
 /// Principal shared by the native swap and the scripted payments.
 pub const NOTIONAL: f64 = 10_000_000.0;
@@ -139,4 +149,41 @@ pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContex
         .with_constructed_elements(elements)
         .with_base_currency(Currency::USD)
         .with_base_index(MarketIndex::SOFR)
+}
+
+/// Rates model shared by all positions in a clean or collateralized valuation.
+#[must_use]
+pub fn simulation(volatility: f64, n_paths: usize) -> LgmSimulationConfig {
+    LgmSimulationConfig {
+        model_configs: vec![LgmModelConfig {
+            market_index: MarketIndex::SOFR,
+            lambda: Some(0.05),
+            parameter_source: Some(ParameterSource::Fixed(GaussianRateModelParameters::new(
+                volatility,
+            ))),
+            driver: None,
+        }],
+        fx_configs: Vec::new(),
+        n_paths,
+        seed: 42,
+    }
+}
+
+/// Creates a unit position in the scripted swap.
+///
+/// # Errors
+/// Propagates script parsing, indexing and position errors.
+pub fn scripted_swap(side: Side) -> Result<ScriptedTrade> {
+    ScriptedTrade::new(
+        ScriptedProduct::new(
+            "scripted swap",
+            scripted_swap_events()?,
+            reference_date(),
+            Currency::USD,
+            MarketIndex::SOFR,
+        )?,
+        reference_date(),
+        1.0,
+        side,
+    )
 }

@@ -539,7 +539,7 @@ where
             }
             Request::OAS => callable,
             Request::ZSpread => !callable,
-            Request::FairRate(_) => false,
+            Request::FairRate(_) | Request::XVA => false,
         })
         .collect();
     let requests = supported.as_slice();
@@ -738,7 +738,7 @@ where
                     engine.handle_accrued_amount(trade, &mut state, *start, *end)?,
                 );
             }
-            Request::FairRate(_) => {}
+            Request::FairRate(_) | Request::XVA => {}
         }
     }
     Ok(results)
