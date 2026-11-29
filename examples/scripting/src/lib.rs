@@ -42,7 +42,8 @@ pub fn accrual_periods() -> [(Date, Date); 4] {
     ]
 }
 
-/// Curve shared by both valuation routes.
+/// Supplies the SOFR discount factors used to discount USD payments and project
+/// the floating coupons. The pillar labels identify those inputs in the risk report.
 pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
     DiscountTermStructure::<Recorded>::new(
         vec![
@@ -74,9 +75,8 @@ pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
 
 /// Builds the native receive-fixed, pay-SOFR swap on the script's schedule.
 ///
-/// The comparison deliberately uses unadjusted dates in both representations.
-/// Index-default holiday adjustments would change the native contract and its
-/// exposure timeline relative to the explicit dates in the script.
+/// The null calendar keeps the native swap's accrual and payment dates aligned
+/// with the dates written into the script, including dates that fall on holidays.
 pub fn native_swap() -> Result<SwapTrade<f64>> {
     let rate_definition = RateDefinition::new(
         DayCounter::Actual360,
@@ -108,7 +108,9 @@ pub fn native_swap() -> Result<SwapTrade<f64>> {
     ))
 }
 
-/// The same swap expressed as four scripted net coupon payments.
+/// At each quarter's start, the script reads the SOFR forward for that period.
+/// At quarter end it pays the fixed coupon less floating interest, using the
+/// actual number of accrual days divided by 360.
 pub fn scripted_swap_events() -> std::result::Result<EventStream, QSError> {
     let events: Vec<CodedEvent> = accrual_periods()
         .into_iter()
@@ -134,7 +136,8 @@ pub fn scripted_swap_events() -> std::result::Result<EventStream, QSError> {
     EventStream::try_from(events)
 }
 
-/// Supplies the shared discount curve and empty fixing store to the native pricer.
+/// Supplies the same USD market to both pricers. The swap starts on the valuation
+/// date, so all four floating coupons can be projected from the curve.
 #[must_use]
 pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContext {
     let mut elements = ConstructedElementStore::default();
@@ -151,7 +154,8 @@ pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContex
         .with_base_index(MarketIndex::SOFR)
 }
 
-/// Rates model shared by all positions in a clean or collateralized valuation.
+/// Configures one Gaussian SOFR rate factor. Volatility is an annualized absolute
+/// rate volatility. The fixed seed lets separate valuations reuse the same paths.
 #[must_use]
 pub fn simulation(volatility: f64, n_paths: usize) -> LgmSimulationConfig {
     LgmSimulationConfig {
@@ -169,7 +173,8 @@ pub fn simulation(volatility: f64, n_paths: usize) -> LgmSimulationConfig {
     }
 }
 
-/// Creates a unit position in the scripted swap.
+/// Creates a unit position because each scripted coupon already includes the
+/// USD 10 million principal. Changing the side reverses all four payments.
 ///
 /// # Errors
 /// Propagates script parsing, indexing and position errors.

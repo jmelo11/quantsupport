@@ -1,3 +1,7 @@
+//! Compares the credit valuation adjustment (CVA) and funding valuation adjustment
+//! (FVA) for native and scripted versions of a swap. It then reverses one position
+//! and places both under one agreement to check that their exposures offset.
+
 use std::collections::BTreeMap;
 
 use quantsupport::{
@@ -10,6 +14,8 @@ use quantsupport::{
 };
 use scripting_examples::{discount_curve, native_swap, pricing_context, scripted_swap, simulation};
 
+/// Uses USD discounting on SOFR and disables variation margin. The flat credit
+/// and funding spreads and the recovery rate apply to the agreement's net exposure.
 fn csa_terms() -> CsaTerms {
     CsaTerms {
         collateral_index: MarketIndex::SOFR,
@@ -35,9 +41,12 @@ fn run_xva(
     let mut portfolio = NettingPortfolio::new("swap valuation");
     portfolio.add_netting_set("client", csa_terms())?;
     portfolio.add_trade("client", "swap", trade)?;
+    // XVA returns the trade's exposure cube and the agreement's CVA and FVA.
+    // Sensitivities returns the raw derivatives of CVA + FVA for this portfolio.
     evaluator.evaluate(&portfolio, &[Request::XVA, Request::Sensitivities], context)
 }
 
+/// Expected positive exposure at each date is the path average of max(trade NPV, 0).
 fn epe(result: &ExposureResult) -> Result<Vec<f64>> {
     result
         .cubes
@@ -64,6 +73,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let context = pricing_context(&curve);
 
     let mut evaluator = Evaluator::default();
+    // Nonzero rate volatility makes future swap values vary across paths. Reusing
+    // the model's seed and quarterly grid gives both trades the same rate scenarios.
     let model = simulation(0.01, 64);
     let config = XvaEngineConfig::new(model, Frequency::Quarterly);
     evaluator.register(XvaPricer::new(config));
@@ -74,6 +85,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let native_exposure = native_result.exposure().ok_or("missing native XVA")?;
     let scripted_exposure = scripted_result.exposure().ok_or("missing scripted XVA")?;
 
+    // The short script pays exactly what the native swap receives. Each trade
+    // still has a nonzero raw cube. Under one agreement their values must sum to
+    // zero at every date on every path, before CVA and FVA are calculated.
     let mut hedged = NettingPortfolio::new("offsetting swaps");
     hedged.add_netting_set("client", csa_terms())?;
     hedged.add_trade("client", "native", &native)?;
@@ -119,6 +133,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("offsetting swaps must have zero net adjustment sensitivities".into());
     }
 
+    // Return to the standalone positions to compare the holder's expected
+    // positive exposure and adjustment sensitivities for each trade.
     let native_epe = epe(native_exposure)?;
     let scripted_epe = epe(scripted_exposure)?;
     let maximum_epe_difference = native_epe

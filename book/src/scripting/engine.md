@@ -1,13 +1,29 @@
-# Script engine and exposure claims
+# Pricing a scripted trade
 
-`ScriptEngine` prepares a payoff script and evaluates it on market paths. It
-parses the script once and works out which observations the model must supply.
-On each path, the model supplies those observations, the script updates its
-variables, and payments are added up.
+Build the dated product with `MakeScriptedProduct::build_using(&market)`, then
+give the position a quantity and direction. The fragment below uses a resolved
+product and an `LgmSimulationConfig` to request value, cashflows and risk together.
 
-For the result variable you choose, the engine also computes derivatives with
-respect to the registered market and model inputs. Memory used for derivatives
-is freed after each path.
+```rust,ignore
+let trade = ScriptedTrade::new(product, trade_date, 2.0, Side::PayShort)?;
+let mut evaluator = Evaluator::default();
+evaluator.register(ScriptedProductPricer::new(simulation));
+let measures = [Request::Value, Request::Cashflows(true), Request::Sensitivities];
+let result = evaluator.evaluate(&trade, &measures, &market)?;
+```
+
+The pricer discounts every outstanding `pays` statement and reports their
+total in the market's base currency. Sensitivities are raw derivatives of that
+total. Cashflows retain their original currencies and their signed,
+undiscounted amounts. A payment on the valuation date appears in
+`Cashflows(false)` and is excluded from PV and `Cashflows(true)`.
+
+The provider-backed model supports configured Gaussian rates and lognormal FX
+spots. The script's default discount index applies to local payments. Other
+payments use the reporting currency's collateral policy. Use
+`set_discount_policy` to override curve selection. For a live program, supply a market dated on or
+before its first event and first observation. Earlier events or observations
+require realized script state in both clean pricing and exposure calculations.
 
 ## Preparing the program
 
@@ -102,10 +118,10 @@ deterministic comparison needs a tighter tolerance.
 
 ## From payments to exposure claims
 
-`ScriptedProduct::contingent_claims` creates one claim per payment identifier.
-Each claim has unit notional and `LongReceive`, because the script expression
-already contains the amount and direction. All claims share one compiled
-engine.
+Call `trade.into_contingent_claims(trade_id)?` with `IntoContingentClaims` in
+scope to obtain one claim per scripted payment. Each claim carries that trade
+ID, the position quantity and side, and the shared payoff program. A bare
+`ScriptedProduct` uses unit quantity and `LongReceive`.
 
 At an exposure date, a scripted claim reruns the script on the market data for
 that date and returns its payment's value. The live-claim schedule decides

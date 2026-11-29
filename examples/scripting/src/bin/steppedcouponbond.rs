@@ -38,7 +38,8 @@ fn curve() -> FlatForwardTermStructure<Recorded> {
     .with_pillar_label("SOFR.flat".into())
 }
 
-/// Builds the ordinary trade used to compare scripted and native valuations.
+/// Builds the bond held by the investor. It starts with USD 100 of principal,
+/// pays a fixed first coupon, then pays capped and floored floating coupons.
 fn native_trade() -> Result<SteppedCouponBondTrade<Recorded>> {
     let instrument = MakeSteppedCouponBond::<Recorded>::default()
         .with_identifier("SCRIPT-CHECK-STEP-CALL".into())
@@ -92,8 +93,11 @@ fn native_context() -> PricingContext {
         .with_base_index(MarketIndex::SOFR)
 }
 
+/// Expresses the same contract as dated decisions and payments.
 fn scripted_events() -> std::result::Result<EventStream, QSError> {
     EventStream::try_from(vec![
+        // The first payment date brings USD 4 of interest and USD 20 of principal.
+        // That leaves USD 80 outstanding for all subsequent coupons.
         CodedEvent::new(
             Date::new(2025, 1, 1),
             r#"
@@ -104,6 +108,8 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
             "#
             .into(),
         ),
+        // Set the next coupon to SOFR plus 50 basis points, floored at zero and
+        // capped at 6%. This coupon is due even if the issuer calls on its payment date.
         CodedEvent::new(
             Date::new(2026, 1, 1),
             r#"
@@ -113,6 +119,9 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
             "#
             .into(),
         ),
+        // On the call date, compare the discounted remaining payments with the
+        // cost of redemption. A call price of 70 per 100 on USD 80 outstanding
+        // costs USD 56. The coupon due today is already scheduled.
         CodedEvent::new(
             Date::new(2027, 1, 1),
             r#"
@@ -132,6 +141,7 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
             "#
             .into(),
         ),
+        // Only a surviving bond pays the final floating coupon and returns the USD 80.
         CodedEvent::new(
             Date::new(2028, 1, 1),
             r#"
@@ -154,6 +164,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     ));
     let context = native_context();
     let mut evaluator = Evaluator::default();
+    // The native tree applies the issuer's call during backward valuation. At
+    // zero volatility the script can price continuation directly on a single path.
     evaluator.register(pricer);
     evaluator.register(ScriptedProductPricer::new(simulation(0.0, 1)));
     let native = evaluator

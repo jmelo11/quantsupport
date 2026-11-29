@@ -1,3 +1,7 @@
+//! Simulates four USD and EUR positions and reports a separate exposure profile
+//! for each. On every monthly date the remaining payments are valued in USD along
+//! each market path. The resulting trade values are used for the tables and plots.
+
 mod utils;
 use quantsupport::prelude::*;
 use std::collections::HashMap;
@@ -9,7 +13,6 @@ use utils::{
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dc = DayCounter::Actual365;
 
-    // ── 1. Load market data and bootstrap curves ────────────────
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data_dir = manifest_dir.join("data");
 
@@ -19,6 +22,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     println!("Reference date : {ref_date}");
 
+    // SOFR and ESTR quotes determine today's USD and EUR discount curves.
+    // The simulation starts from those curves on the quotes' reference date.
     let curves = bootstrap_curves(&quote_store, curve_specs)?;
 
     let sofr_elem = curves
@@ -32,20 +37,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let eur_curve = extract_f64_curve(estr_elem, ref_date, 35)?;
     println!("SOFR and ESTR curves bootstrapped.");
 
-    // ── 1b. Load historical fixings ─────────────────────────────
     let fixing_store = load_fixings(&data_dir.join("fixings.json"))?;
     println!("Loaded SOFR fixings for fixing resolution.");
 
-    // ── 1c. Load LGM model parameters from JSON ─────────────────
     let model_config = load_model_config(&data_dir.join("models.json"))?;
     println!("Loaded LGM model configuration from models.json.");
 
-    // ── 1d. Build the SOFR caplet vol surface for model calibration
+    // SOFR caplet quotes determine the USD rate volatility used on future paths.
     let vol_specs = load_vol_specs(&data_dir.join("vol_specs.json"))?;
     let surfaces = VolatilitySurfaceBuilder::new(vol_specs.volatility_surfaces)
         .build(&quote_store, Level::Mid)?;
 
-    // Constructed element store shared by model calibration.
     let mut store = ConstructedElementStore::default();
     for (index, element) in &curves {
         store
@@ -57,10 +59,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     println!("Built SOFR caplet vol surface for LGM calibration.");
 
-    // ── 2. Build trades ─────────────────────────────────────────
-
-    // Trade 1 — 5Y USD IRS started 6 months ago (receive fixed @ 3.78%, pay SOFR)
-    //           Some coupons are already in the past and need fixings.
+    // The five-year USD swap receives 3.78% fixed and pays SOFR. It started
+    // six months ago, so some SOFR observations are known at the valuation date.
     let irs_start = ref_date.advance(-6, TimeUnit::Months)?;
     let swap = MakeSwap::<f64>::default()
         .with_identifier("USD_IRS_5Y".to_string())
@@ -82,7 +82,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .expect("Failed to build swap");
     let irs_trade = SwapTrade::new(swap, irs_start, 10_000_000.0, Side::LongReceive);
 
-    // Trade 2 — 1Y EUR/USD FX Forward (buy EUR / sell USD at 1.10)
+    // The forward commits the holder to buy EUR 5 million at USD 1.10 per euro.
     let fx_fwd = MakeFxForward::default()
         .with_identifier("FX_FWD_EURUSD_1Y".to_string())
         .with_delivery_date(ref_date.advance(1, TimeUnit::Years)?)
@@ -94,7 +94,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .expect("Failed to build FX forward");
     let fxfwd_trade = FxForwardTrade::new(fx_fwd, ref_date, 5_000_000.0, Side::LongReceive);
 
-    // Trade 3 — 1Y EUR/USD FX call option (buy EUR call, strike 1.12)
+    // The call gives the holder the right to buy EUR 5 million at USD 1.12 per euro.
     let fx_pair = FxPair::new(Currency::EUR, Currency::USD)?;
     let fx_spot_index: MarketIndex = MarketIndex::FxPair(fx_pair);
     let fx_opt = MakeFxEuropeanOption::default()
@@ -109,7 +109,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .expect("Failed to build FX option");
     let fxopt_trade = FxEuropeanOptionTrade::new(fx_opt, ref_date, 5_000_000.0, Side::LongReceive);
 
-    // Trade 4 — 3Y USD/EUR cross-currency swap (pay USD fixed, receive EUR ESTR float)
+    // The cross-currency swap receives USD fixed and pays EUR floating at ESTR.
     let xccy = MakeFixFloatCrossCurrencySwap::<f64>::default()
         .with_identifier("XCCY_USDEUR_3Y".to_string())
         .with_start_date(ref_date)
@@ -138,7 +138,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Side::LongReceive,
     );
 
-    // ── 3. Decompose all trades into contingent claims ──────────
+    // Each claim describes one payment and how to value it on a path. The trade
+    // ID keeps coupons, redemptions and FX payments together in the output.
     let irs_claims = irs_trade.into_contingent_claims(&irs_trade.instrument().identifier())?;
     let fxfwd_claims =
         fxfwd_trade.into_contingent_claims(&fxfwd_trade.instrument().identifier())?;
@@ -153,7 +154,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     println!("Claims: IRS={irs_n}, FxFwd={fxfwd_n}, FxOpt={fxopt_n}, Xccy={xccy_n}",);
 
-    // ── 4. Wrap each trade in its own NettingSet ────────────────
+    // Give each trade its own netting set so its exposure can be read separately.
+    // All four use the same USD collateral discounting convention.
     let make_policy = || {
         Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::SOFR,
@@ -179,17 +181,16 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         NettingSet::new(xccy_claims, make_policy()),
     );
 
-    // ── 5. Inspector: assign indices & collect simulation requests
+    // The running swap has past SOFR observations. Resolve available fixings
+    // before collecting the discount, rate and FX observations needed on each path.
     let fixing_pp = FixingPreprocessor::new(ref_date, DayCounter::Actual360, fixing_store);
     let mut inspector = PreprocessorExecutor::new().with_preprocessor(Box::new(fixing_pp));
     inspector.visit(netting_sets.values_mut());
 
     let requests: Vec<_> = inspector.requests().to_vec();
 
-    // ── 5. Build LGM market model (USD domestic + EUR foreign) ──
-    // The SOFR model's sigma schedule is calibrated to the caplet vol surface
-    // SOFR parameters are calibrated from the market configured in
-    // models.json. ESTR uses fixed model parameters.
+    // Calibrate SOFR rate volatility to the caplet surface. ESTR uses fixed
+    // model parameters. EUR/USD converts euro cashflows into the reporting currency.
     let n_paths: usize = model_config.n_paths;
     let sofr_model = model_config.rate_model(&MarketIndex::SOFR)?;
     let estr_model = model_config.rate_model(&MarketIndex::ESTR)?;
@@ -241,7 +242,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Register EUR/USD FX spot index for the FX option
     model.register_fx_spot_index(fx_spot_index, Currency::EUR);
 
-    // ── 6. Set evaluation dates and requests ────────────────────
+    // A common monthly grid covers all four maturities. Settled trades have
+    // zero remaining value on later dates.
     let max_maturity = ref_date.advance(5, TimeUnit::Years)?;
     let schedule = MakeSchedule::new(ref_date, max_maturity)
         .with_frequency(Frequency::Monthly)
@@ -252,7 +254,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     model.set_evaluation_dates(dates.clone());
     model.set_requests(requests);
 
-    // ── 7. Run ExposureEvaluator ────────────────────────────────
     println!(
         "Running ExposureEvaluator with {n_paths} paths over {} monthly dates...",
         dates.len()
@@ -260,7 +261,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     let evaluator = ExposureEvaluator::<f64>::new(dates.clone(), &model);
 
-    // Build evaluator map from netting sets.
+    // Value each trade's remaining claims on the same simulated market paths.
+    // Each output cube holds USD values for one trade by date and path.
     let trades_map: HashMap<String, &[_]> = netting_sets
         .iter()
         .map(|(id, ns)| (id.clone(), ns.claims()))
@@ -269,7 +271,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let result = evaluator.evaluate(&trades_map)?;
     println!("Evaluation complete.");
 
-    // ── 8. Extract and print results ────────────────────────────
+    // At each date, EPE averages max(value, 0) across all paths and ENE averages
+    // min(value, 0). ENE retains its negative sign, so EPE + ENE gives mean value (EE).
     let times: Vec<f64> = dates
         .iter()
         .map(|d| dc.year_fraction(ref_date, *d))
@@ -289,7 +292,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // ── 9. Plot exposure profiles ───────────────────────────────
+    // Each chart shows the three exposure averages through the trade's expiry.
     let example_dir = &manifest_dir;
     for cube in &result.cubes {
         let filename = format!("exposure_{}.png", cube.trade_id.to_lowercase());

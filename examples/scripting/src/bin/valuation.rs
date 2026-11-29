@@ -1,3 +1,7 @@
+//! Prices a USD 10 million receive-fixed, pay-SOFR swap in two forms. The native
+//! swap has two legs. The script emits their net coupon each quarter. Both use
+//! the same market so their payments, present values and curve sensitivities can be compared.
+
 use std::collections::BTreeMap;
 
 use quantsupport::{
@@ -9,6 +13,8 @@ use quantsupport::{
 };
 use scripting_examples::{discount_curve, native_swap, pricing_context, scripted_swap, simulation};
 
+/// Sums signed, undiscounted USD cashflows by payment date so both trade formats
+/// can be compared coupon by coupon.
 fn net_payments(result: &EvaluationResults) -> Result<BTreeMap<Date, f64>> {
     let mut amounts = BTreeMap::new();
     for row in result
@@ -24,12 +30,16 @@ fn net_payments(result: &EvaluationResults) -> Result<BTreeMap<Date, f64>> {
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let context = pricing_context(&discount_curve()?);
     let mut evaluator = Evaluator::default();
+    // The evaluator selects the pricer by trade type. Zero rate volatility makes
+    // the scripted coupons deterministic, so one path suffices for this comparison.
     evaluator.register(DiscountedCashflowPricer::<
         Swap<Recorded>,
         SwapTrade<Recorded>,
     >::new());
     evaluator.register(ScriptedProductPricer::new(simulation(0.0, 1)));
     let native_trade: SwapTrade<Recorded> = native_swap()?.into();
+    // Value discounts the outstanding coupons to today. Cashflows(true) reports
+    // their signed future amounts in USD. Sensitivities differentiates the PV.
     let requests = [
         Request::Value,
         Request::Sensitivities,
@@ -48,6 +58,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let script_risk = scripted_results
         .sensitivities()
         .ok_or("missing scripted swap risk")?;
+    // Each label identifies one SOFR discount factor. Match by label so both
+    // sides of a comparison always refer to the same curve input.
     let scripted_sensitivities: BTreeMap<_, _> = script_risk
         .instrument_keys()
         .iter()
