@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{
+        collateral::SingleCurveCSADiscountPolicy,
         forwardmarket::configuration::MarketAdvancementDetails,
         pricerconfiguration::PricerConfiguration, pricingcontext::PricingContext,
     },
@@ -58,6 +59,9 @@ pub struct MarketSnapshot {
     pricers: Vec<PricerConfiguration>,
     base_currency: Currency,
     base_index: MarketIndex,
+    /// Per-currency discount curves of the CSA policy, e.g. `[["EUR", "ESTR"]]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collateral_curves: Vec<(Currency, MarketIndex)>,
 }
 
 impl MarketSnapshot {
@@ -88,6 +92,7 @@ impl MarketSnapshot {
             pricers: context.pricer_configurations().clone(),
             base_currency: context.base_currency(),
             base_index: context.base_index().clone(),
+            collateral_curves: context.csa_policy().collateral_curves().to_vec(),
         })
     }
 
@@ -95,6 +100,17 @@ impl MarketSnapshot {
     #[must_use]
     pub const fn timestamp(&self) -> DateTime {
         self.timestamp
+    }
+
+    /// Returns the CSA policy recorded with the snapshot.
+    #[must_use]
+    pub fn csa_policy(&self) -> SingleCurveCSADiscountPolicy {
+        let mut policy =
+            SingleCurveCSADiscountPolicy::new(self.base_index.clone(), self.base_currency);
+        for (currency, index) in &self.collateral_curves {
+            policy = policy.with_collateral_curve(*currency, index.clone());
+        }
+        policy
     }
 
     /// Returns the observations and their business reference date.
@@ -122,8 +138,7 @@ impl MarketSnapshot {
             .with_volatility_cube_configurations(self.volatility_cubes.clone())
             .with_simulation_configurations(self.simulations.clone())
             .with_pricer_configurations(self.pricers.clone())
-            .with_base_currency(self.base_currency)
-            .with_base_index(self.base_index.clone())
+            .with_csa_policy(&self.csa_policy())
             .with_snapshot_timestamp(self.timestamp);
         match &self.market_advancement_details {
             Some(details) => context.with_market_advancement_details(details.clone()),
