@@ -16,8 +16,12 @@
 //! The adapter applies `K → 1/K` when the pair orientation is inverted with
 //! respect to storage. Callers (instruments, pricers) never see the inversion.
 //!
-//! This parity applies to Black absolute-strike surfaces. The adapter does not
-//! validate volatility/smile metadata or convert normal-volatility, delta, or
+//! For a model smile such as SABR the forward is inverted too: the request
+//! `(K, F)` on the reversed pair reads the stored surface at `(1/K, 1/F)`.
+//!
+//! This parity applies to unshifted Black absolute-strike surfaces.
+//! [`OrientedFxVolSurface::volatility_with_forward`] rejects inverted queries
+//! on normal or shifted surfaces. The adapter does not convert delta or
 //! log-moneyness grids; those conventions require separate treatment.
 
 use std::cell::Ref;
@@ -27,7 +31,9 @@ use crate::{
     core::elements::volatilitysurfaceelement::{
         ADVolatilitySurfaceElement, VolatilitySurfaceElement,
     },
-    utils::errors::Result,
+    time::date::Date,
+    utils::errors::{QSError, Result},
+    volatility::volatilityindexing::VolatilityType,
 };
 
 /// An oriented view of an FX volatility surface.
@@ -74,12 +80,46 @@ impl<'a> OrientedFxVolSurface<'a> {
     ///
     /// # Errors
     /// Propagates errors from the underlying surface.
-    pub fn volatility_from_date(
-        &self,
-        expiry: crate::time::date::Date,
-        strike: f64,
-    ) -> Result<Recorded> {
+    pub fn volatility_from_date(&self, expiry: Date, strike: f64) -> Result<Recorded> {
         let key = if self.inverted { 1.0 / strike } else { strike };
         self.element.surface().volatility_from_date(expiry, key)
+    }
+
+    /// Returns the volatility at `strike` for the requested pair, whose
+    /// forward is `forward` at `expiry`, applying the parity transform to
+    /// both strike and forward when inverted.
+    ///
+    /// # Errors
+    /// Propagates errors from the underlying surface, and rejects inverted
+    /// queries on surfaces that are not unshifted Black surfaces.
+    pub fn volatility_with_forward(
+        &self,
+        expiry: Date,
+        strike: f64,
+        forward: Recorded,
+    ) -> Result<Recorded> {
+        let surface = self.element.surface();
+        if !self.inverted {
+            return surface.volatility_with_forward(expiry, strike, forward);
+        }
+        if surface.volatility_type() != VolatilityType::Black || surface.volatility_shift() != 0.0 {
+            return Err(QSError::InvalidValueErr(format!(
+                "FX volatility surface {} can be read for the inverted pair only when it holds unshifted Black volatilities",
+                surface.market_index()
+            )));
+        }
+        surface.volatility_with_forward(expiry, 1.0 / strike, 1.0 / forward)
+    }
+
+    /// Returns the volatility convention of the stored surface.
+    #[must_use]
+    pub fn volatility_type(&self) -> VolatilityType {
+        self.element.surface().volatility_type()
+    }
+
+    /// Returns the Black displacement of the stored surface.
+    #[must_use]
+    pub fn volatility_shift(&self) -> f64 {
+        self.element.surface().volatility_shift()
     }
 }

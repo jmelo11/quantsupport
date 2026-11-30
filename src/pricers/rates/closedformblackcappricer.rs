@@ -16,18 +16,23 @@ use crate::{
         trade::Trade,
     },
     instruments::rates::{capfloor::CapFloorTrade, capletfloorlet::CapletFloorletType},
-    models::utils::{black_call_ad, black_put_ad},
+    models::utils::forward_option_price,
     utils::errors::{QSError, Result},
-    volatility::volatilityindexing::Strike,
+    volatility::volatilityindexing::{Strike, VolatilityType},
 };
 use std::collections::HashSet;
 
-/// Prices a cap/floor strip by summing Black caplet/floorlet values.
+/// Prices a cap/floor strip by summing Black or Bachelier caplet/floorlet values.
 ///
 /// The forward rate for the period is derived from the discount curve using
 /// the rate conventions in the market index metadata, not an instrument-level
-/// rate definition. Accrual uses that index's day count. Black expiry is measured
+/// rate definition. Accrual uses that index's day count. Option expiry is measured
 /// from evaluation to fixing; historical fixings determine fixed-but-unpaid payoffs.
+///
+/// The surface's volatility type selects the formula: Black-76 (on forwards
+/// and strikes displaced by the surface's shift) for Black surfaces and
+/// Bachelier for Normal surfaces. Each caplet queries the surface with its
+/// projected forward, so SABR smiles move with the curve.
 ///
 /// The effective strike is resolved from the instrument's [`Strike`] before
 /// querying the volatility surface.
@@ -170,27 +175,28 @@ impl HandleValue<CapFloorTrade, BlackCapState> for ClosedFormBlackCapPricer {
                 .curve()
                 .discount_factor(payment_date)?;
 
-            let vol = if tau <= 0.0 {
-                Recorded::zero()
+            // The surface's convention selects Black (optionally shifted) or Bachelier.
+            let (vol, volatility_type, shift) = if tau <= 0.0 {
+                (Recorded::zero(), VolatilityType::Black, 0.0)
             } else {
-                state
-                    .get_volatility_surface_element(&index)?
-                    .surface()
-                    .volatility_from_date(fixing_date, effective_strike)?
+                let element = state.get_volatility_surface_element(&index)?;
+                let surface = element.surface();
+                (
+                    surface.volatility_with_forward(fixing_date, effective_strike, fwd)?,
+                    surface.volatility_type(),
+                    surface.volatility_shift(),
+                )
             };
 
-            let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-                let payoff: Recorded = match c.payoff_type() {
-                    CapletFloorletType::Caplet => fwd - effective_strike,
-                    CapletFloorletType::Floorlet => Recorded::from(effective_strike) - fwd,
-                };
-                payoff.max(Recorded::zero())
-            } else {
-                match c.payoff_type() {
-                    CapletFloorletType::Caplet => black_call_ad(fwd, effective_strike, vol, tau)?,
-                    CapletFloorletType::Floorlet => black_put_ad(fwd, effective_strike, vol, tau)?,
-                }
-            };
+            let undiscounted = forward_option_price(
+                matches!(c.payoff_type(), CapletFloorletType::Caplet),
+                fwd,
+                effective_strike,
+                vol,
+                tau,
+                &volatility_type,
+                shift,
+            )?;
 
             let value = df_pay * undiscounted * yf * trade.notional();
             npv += value;

@@ -79,6 +79,11 @@ Option examples:
 - `CapletFloorlet_USD_SOFR_3M_1Y_Absolute_0.045_Straddle_Black` is an option
   on a three-month index with a one-year expiry and a 4.5% absolute strike.
 
+- `SabrNu_Swaption_USD_SOFR_1Y_5Y` is the SABR volatility of volatility of
+  that swaption node. `SabrRho_...` quotes the correlation, and SABR markets
+  quote their ATM volatility with an `ATM` strike, such as
+  `FxCall_EURUSD_1Y_ATM`.
+
 Black volatility is lognormal (relative). Normal volatility is in absolute rate
 units per square-root year.
 
