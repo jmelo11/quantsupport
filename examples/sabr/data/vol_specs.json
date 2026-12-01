@@ -1,0 +1,25 @@
+{
+    "volatility_cubes": [
+        {
+            "market_index": "SOFR",
+            "volatility_type": "Normal",
+            "smile_type": "Strike",
+            "smile_model": { "Sabr": { "beta": 0.5, "shift": 0.0 } },
+            "extrapolation_policy": "Flat",
+            "quotes": [
+                "Swaption_USD_SOFR_1Y_5Y_ATM_Normal",
+                "SabrRho_Swaption_USD_SOFR_1Y_5Y",
+                "SabrNu_Swaption_USD_SOFR_1Y_5Y",
+                "Swaption_USD_SOFR_1Y_10Y_ATM_Normal",
+                "SabrRho_Swaption_USD_SOFR_1Y_10Y",
+                "SabrNu_Swaption_USD_SOFR_1Y_10Y",
+                "Swaption_USD_SOFR_5Y_5Y_ATM_Normal",
+                "SabrRho_Swaption_USD_SOFR_5Y_5Y",
+                "SabrNu_Swaption_USD_SOFR_5Y_5Y",
+                "Swaption_USD_SOFR_5Y_10Y_ATM_Normal",
+                "SabrRho_Swaption_USD_SOFR_5Y_10Y",
+                "SabrNu_Swaption_USD_SOFR_5Y_10Y"
+            ]
+        }
+    ]
+}

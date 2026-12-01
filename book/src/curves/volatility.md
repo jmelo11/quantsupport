@@ -132,6 +132,11 @@ Hull–White calibration and forward-market rolling read volatilities without a
 forward, so they report an error for a SABR market. Use a quoted grid for
 those workflows.
 
+The [`examples/sabr`](https://github.com/jmelo11/quantsupport/tree/main/examples/sabr)
+program builds a SABR swaption cube from these quotes, prints the smile of one
+node, and reports the risk of a swaption to every ATM volatility, \\(\rho\\),
+and \\(\nu\\) quote.
+
 ## Source instruments and risk pillars
 
 Each built volatility object keeps the identifiers of the options it was built
