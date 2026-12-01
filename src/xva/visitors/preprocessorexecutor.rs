@@ -192,6 +192,7 @@ mod tests {
         xva::{
             claimevaluationstrategy::ClaimEvaluationStrategy,
             contigentclaim::ContingentClaim,
+            makecontigentclaim::IntoContingentClaims,
             visitors::{
                 exposureevaluator::{ExposureEvaluator, ExposureResult},
                 marketmodel::MarketModel,
@@ -375,7 +376,7 @@ mod tests {
             )])?;
             claims.extend(
                 ScriptedProduct::new(id, events, reference, Currency::USD, MarketIndex::SOFR)?
-                    .contingent_claims()?,
+                    .into_contingent_claims(id)?,
             );
         }
         let width = claims[0].simulation_requests().len();

@@ -2,7 +2,17 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use quantsupport::{prelude::*, time::calendars::nullcalendar::NullCalendar};
+use quantsupport::{
+    prelude::{
+        BusinessDayConvention, Calendar, CodedEvent, Compounding, ConstructedElementStore,
+        Currency, Date, DayCounter, DiscountCurveElement, DiscountTermStructure, EventStream,
+        FixingStore, Frequency, GaussianRateModelParameters, Interpolator, LgmModelConfig,
+        LgmSimulationConfig, MakeInstrument, MakeSwap, MarketIndex, ParameterSource,
+        PricingContext, QSError, QuoteStore, RateDefinition, Recorded, Result, ScriptedProduct,
+        ScriptedTrade, Side, SwapTrade,
+    },
+    time::calendars::nullcalendar::NullCalendar,
+};
 
 /// Principal shared by the native swap and the scripted payments.
 pub const NOTIONAL: f64 = 10_000_000.0;
@@ -32,7 +42,8 @@ pub fn accrual_periods() -> [(Date, Date); 4] {
     ]
 }
 
-/// Curve shared by both valuation routes.
+/// Supplies the SOFR discount factors used to discount USD payments and project
+/// the floating coupons. The pillar labels identify those inputs in the risk report.
 pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
     DiscountTermStructure::<Recorded>::new(
         vec![
@@ -64,9 +75,8 @@ pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
 
 /// Builds the native receive-fixed, pay-SOFR swap on the script's schedule.
 ///
-/// The comparison deliberately uses unadjusted dates in both representations.
-/// Index-default holiday adjustments would change the native contract and its
-/// exposure timeline relative to the explicit dates in the script.
+/// The null calendar keeps the native swap's accrual and payment dates aligned
+/// with the dates written into the script, including dates that fall on holidays.
 pub fn native_swap() -> Result<SwapTrade<f64>> {
     let rate_definition = RateDefinition::new(
         DayCounter::Actual360,
@@ -98,7 +108,9 @@ pub fn native_swap() -> Result<SwapTrade<f64>> {
     ))
 }
 
-/// The same swap expressed as four scripted net coupon payments.
+/// At each quarter's start, the script reads the SOFR forward for that period.
+/// At quarter end it pays the fixed coupon less floating interest, using the
+/// actual number of accrual days divided by 360.
 pub fn scripted_swap_events() -> std::result::Result<EventStream, QSError> {
     let events: Vec<CodedEvent> = accrual_periods()
         .into_iter()
@@ -124,7 +136,8 @@ pub fn scripted_swap_events() -> std::result::Result<EventStream, QSError> {
     EventStream::try_from(events)
 }
 
-/// Supplies the shared discount curve and empty fixing store to the native pricer.
+/// Supplies the same USD market to both pricers. The swap starts on the valuation
+/// date, so all four floating coupons can be projected from the curve.
 #[must_use]
 pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContext {
     let mut elements = ConstructedElementStore::default();
@@ -139,4 +152,43 @@ pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContex
         .with_constructed_elements(elements)
         .with_base_currency(Currency::USD)
         .with_base_index(MarketIndex::SOFR)
+}
+
+/// Configures one Gaussian SOFR rate factor. Volatility is an annualized absolute
+/// rate volatility. The fixed seed lets separate valuations reuse the same paths.
+#[must_use]
+pub fn simulation(volatility: f64, n_paths: usize) -> LgmSimulationConfig {
+    LgmSimulationConfig {
+        model_configs: vec![LgmModelConfig {
+            market_index: MarketIndex::SOFR,
+            lambda: Some(0.05),
+            parameter_source: Some(ParameterSource::Fixed(GaussianRateModelParameters::new(
+                volatility,
+            ))),
+            driver: None,
+        }],
+        fx_configs: Vec::new(),
+        n_paths,
+        seed: 42,
+    }
+}
+
+/// Creates a unit position because each scripted coupon already includes the
+/// USD 10 million principal. Changing the side reverses all four payments.
+///
+/// # Errors
+/// Propagates script parsing, indexing and position errors.
+pub fn scripted_swap(side: Side) -> Result<ScriptedTrade> {
+    ScriptedTrade::new(
+        ScriptedProduct::new(
+            "scripted swap",
+            scripted_swap_events()?,
+            reference_date(),
+            Currency::USD,
+            MarketIndex::SOFR,
+        )?,
+        reference_date(),
+        1.0,
+        side,
+    )
 }

@@ -11,8 +11,9 @@ use crate::{
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::Strike,
     xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim,
-        makecontigentclaim::MakeContingentClaim,
+        claimevaluationstrategy::ClaimEvaluationStrategy,
+        contigentclaim::ContingentClaim,
+        makecontigentclaim::{IntoContingentClaims, MakeContingentClaim},
     },
 };
 
@@ -162,18 +163,12 @@ impl FxEuropeanOptionTrade {
     pub const fn notional(&self) -> f64 {
         self.notional
     }
+}
 
-    /// Decomposes the FX option trade into contingent claims.
-    ///
-    /// Produces a single [`ContingentClaim`] with a [`SpotPayoff`](crate::xva::claimevaluationstrategy::ClaimEvaluationStrategy::SpotPayoff) strategy:
-    /// - Call: `max(S − K, 0)`
-    /// - Put:  `max(K − S, 0)`
-    ///
-    /// # Errors
-    /// Returns an error if claim construction fails.
-    pub fn into_contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
+/// Converts the option into one spot-payoff claim in the quote currency.
+impl IntoContingentClaims for FxEuropeanOptionTrade {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let opt = self.instrument();
-        let trade_id = opt.identifier();
         let expiry = opt.expiry_date();
         let strike = opt.strike().resolve(0.0);
 
@@ -195,7 +190,7 @@ impl FxEuropeanOptionTrade {
         };
 
         let claim = MakeContingentClaim::default()
-            .with_trade_id(trade_id)
+            .with_trade_id(trade_id.to_owned())
             .with_leg_id(0)
             .with_payment_date(expiry)
             .with_currency(opt.quote_currency())

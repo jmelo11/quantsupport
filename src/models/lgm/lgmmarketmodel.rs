@@ -389,7 +389,8 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     }
 
     /// Finds the configured rate-factor index associated with a currency.
-    fn rate_index_for_currency(&self, ccy: Currency) -> Option<MarketIndex> {
+    #[must_use]
+    pub fn rate_index_for_currency(&self, ccy: Currency) -> Option<MarketIndex> {
         self.currency_to_index.get(&ccy).cloned()
     }
 
@@ -778,12 +779,13 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
             }
 
             if let Some(fx_request) = &request.fx_request {
-                let base = fx_request.base();
-                response.fx_rates = if base == self.model.domestic_currency {
-                    Some(T::one())
-                } else {
-                    Some(fx_spots.get(&base).copied().unwrap_or_else(T::one))
-                };
+                let (base, quote) = fx_legs(
+                    fx_request,
+                    self.model.domestic_currency,
+                    T::one(),
+                    |currency| fx_spots.get(&currency).copied(),
+                )?;
+                response.fx_rates = Some(base.div_val(quote));
             }
 
             if let Some(discount_request) = &request.discount_request {
@@ -1121,10 +1123,14 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                     }
                 }
                 if let Some(request) = &request.fx_request {
-                    response.set_fx_rates(Some(if request.base() == self.domestic_currency {
-                        one
+                    let (base, quote) =
+                        fx_legs(request, self.domestic_currency, one, |currency| {
+                            fx.get(&currency).copied()
+                        })?;
+                    response.set_fx_rates(Some(if quote == one {
+                        base
                     } else {
-                        fx.get(&request.base()).copied().unwrap_or(one)
+                        plan.operation(Op::Div(base, quote))
                     }));
                 }
                 if let Some(request) = &request.discount_request {
@@ -1298,13 +1304,10 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
     }
 
     fn resolve_fx_request(&self, eval_date: Date, request: &FxRequest) -> Result<T> {
-        let base = request.base();
-        if base == self.domestic_currency {
-            return Ok(T::one());
-        }
-        self.state_fx(base, eval_date)
-            .map(|v| T::scalar(v))
-            .ok_or_else(|| QSError::NotFoundErr(format!("FX state for {base} at {eval_date}")))
+        let (base, quote) = fx_legs(request, self.domestic_currency, T::one(), |currency| {
+            self.state_fx(currency, eval_date).map(T::scalar)
+        })?;
+        Ok(base.div_val(quote))
     }
 
     fn resolve_spot_request(&self, eval_date: Date, request: &SpotRequest) -> Result<T> {
@@ -1353,6 +1356,30 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
     fn state_fx(&self, currency: Currency, date: Date) -> Option<f64> {
         self.state.fx.get(&currency)?.get(&date).copied()
     }
+}
+
+/// Resolves the two domestic-currency prices whose ratio gives the requested FX pair.
+fn fx_legs<T: Copy>(
+    request: &FxRequest,
+    domestic: Currency,
+    one: T,
+    spot: impl Fn(Currency) -> Option<T>,
+) -> Result<(T, T)> {
+    let lookup = |currency| {
+        if currency == domestic {
+            Ok(one)
+        } else {
+            spot(currency).ok_or_else(|| {
+                QSError::NotFoundErr(format!(
+                    "Missing simulated FX rate for {currency}/{domestic}"
+                ))
+            })
+        }
+    };
+    Ok((
+        lookup(request.base())?,
+        lookup(request.quote().unwrap_or(domestic))?,
+    ))
 }
 
 #[cfg(test)]

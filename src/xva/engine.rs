@@ -1,35 +1,28 @@
-use std::collections::HashMap;
+//! Resolves netting agreements, runs joint exposure paths, and computes valuation adjustments.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
     core::{
+        elements::curveelement::ADCurveElement,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            constructedelementstore::ConstructedElementStore,
             discountrequest::DiscountRequest,
             fxrequest::FxRequest,
-            marketdata::{MarketDataProvider, MarketDataRequest},
+            marketdata::{MarketData, MarketDataProvider},
         },
-        pillars::Pillars,
         pricingcontext::PricingContext,
     },
-    currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    math::interpolation::interpolator::Interpolator,
-    models::{
-        hullwhite::hullwhitemodel::HullWhite,
-        lgm::{
-            lgmcomponents::{LgmFxModel, LgmRateModel},
-            lgmmarketmodel::LgmMarketModel,
-        },
-        modelconfiguration::{GaussianRateParameterSource, ParameterSource},
+    models::lgm::simulation::{LgmSimulation, LgmSimulationConfig},
+    quotes::fixingstore::FixingStore,
+    rates::bootstrapping::{
+        creditcurveconfiguration::CreditCurveConfiguration, curveconfiguration::CurveConfiguration,
     },
-    quotes::{fixingstore::FixingStore, quote::Level, quoteselector::QuoteSelector},
     rates::yieldtermstructure::{
-        discounttermstructure::DiscountTermStructure,
-        interestratestermstructure::InterestRatesTermStructure,
+        interestratestermstructure::InterestRatesTermStructure, primalcurve::PrimalCurve,
     },
     time::{
         date::Date,
@@ -38,92 +31,28 @@ use crate::{
         schedule::MakeSchedule,
     },
     utils::errors::{QSError, Result},
-    volatility::modelcalibration::CalibrationSource,
     xva::{
         aggregator::{
             CreditCurveCvaFactory, CvaFactory, FundingCurveFvaFactory, FvaFactory,
             XvaAggregatorFactory,
         },
+        claimevaluationstrategy::ClaimEvaluationStrategy,
         contigentclaim::ContingentClaim,
         csa::CsaTerms,
         execution::{binding_key, XvaExecution},
         nettingset::NettingSet,
         visitors::{
             exposureevaluator::{
-                evaluate_with_margin, ExposureResult, ModelCallback, VariationMarginSimulation,
-                XvaModelSetup,
+                evaluate_grouped_exposure, CubeGrouping, ExposureOutputs, ExposureResult,
+                ModelCallback, VariationMarginSimulation, XvaModelSetup,
             },
             fixingpreprocessor::FixingPreprocessor,
-            marketmodel::MarketModel,
             preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
         },
     },
 };
 
-/// LGM parameters for one rate curve in the XVA simulation.
-///
-/// `lambda` is measured in inverse years and controls the decay of
-/// long-maturity factor loadings. `sigma` is an annualized absolute rate
-/// volatility. A value of `0.01` means 100 bp per square-root year.
-///
-/// Parameters are either `Fixed { sigma }` or `Calibrated` against a
-/// volatility surface (caplets) or cube (swaptions) constructed in the
-/// pricing context.
-///
-/// FX-implied collateral curves such as `Collateral(CLP, USD)` set
-/// [`Self::driver`] to reuse another curve's stochastic factor.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LgmModelConfig {
-    /// Curve or rate index represented by this model configuration.
-    pub market_index: MarketIndex,
-    /// Mean-reversion speed in inverse years. Larger positive values reduce
-    /// distant-maturity exposure to the current factor. Zero selects the
-    /// continuous non-mean-reverting limit. Required unless [`Self::driver`]
-    /// is set.
-    #[serde(default)]
-    pub lambda: Option<f64>,
-    /// Source of the Gaussian parameters. Required unless [`Self::driver`] is
-    /// set.
-    #[serde(default)]
-    pub parameter_source: Option<GaussianRateParameterSource>,
-    /// Rate model that drives this curve's dynamics.
-    ///
-    /// An FX-implied collateral curve can reuse a risk-free curve's Gaussian
-    /// factor. For example, `Collateral(CLP, USD)` can use `ICP` as its driver.
-    /// The driver supplies `lambda`, sigma, and the simulated state.
-    ///
-    /// The derived curve supplies its own initial term structure. Its discount
-    /// factors combine that term structure with the driver's state, preserving
-    /// the time-zero cross-currency basis. A driver configuration leaves
-    /// `lambda` and `parameter_source` empty.
-    ///
-    /// ```json
-    /// { "market_index": { "Collateral": ["CLP", "USD"] }, "driver": "ICP" }
-    /// ```
-    #[serde(default)]
-    pub driver: Option<MarketIndex>,
-}
-
-/// FX model parameters for a foreign currency against the engine base currency.
-///
-/// The simulated spot is quoted as base-currency units per one unit of
-/// `foreign_currency` and follows a flat-volatility lognormal process coupled
-/// to the domestic and foreign LGM rate factors.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FxModelConfig {
-    /// Foreign currency (domestic is always the engine's base currency).
-    pub foreign_currency: Currency,
-    /// Annualized lognormal FX volatility as a decimal. A value of `0.12`
-    /// means 12% per square-root year.
-    pub fx_vol: f64,
-    /// Correlation between domestic-rate and FX-spot Brownian shocks, in
-    /// `[-1, 1]`. This is used both to correlate path shocks and in the
-    /// domestic-measure quanto drift.
-    #[serde(default)]
-    pub rho: f64,
-}
+pub use crate::models::lgm::simulation::{FxModelConfig, LgmModelConfig};
 
 /// Configuration for the XVA engine.
 ///
@@ -149,6 +78,31 @@ pub struct XvaEngineConfig {
     pub frequency: Frequency,
 }
 
+impl XvaEngineConfig {
+    /// Combines shared Monte Carlo settings with a netting portfolio's exposure frequency.
+    #[must_use]
+    pub fn new(simulation: LgmSimulationConfig, frequency: Frequency) -> Self {
+        Self {
+            model_configs: simulation.model_configs,
+            fx_configs: simulation.fx_configs,
+            n_paths: simulation.n_paths,
+            seed: simulation.seed,
+            frequency,
+        }
+    }
+
+    /// Returns the joint model and sampling settings shared with clean pricing.
+    #[must_use]
+    pub fn simulation(&self) -> LgmSimulationConfig {
+        LgmSimulationConfig {
+            model_configs: self.model_configs.clone(),
+            fx_configs: self.fx_configs.clone(),
+            n_paths: self.n_paths,
+            seed: self.seed,
+        }
+    }
+}
+
 /// High-level XVA engine.
 ///
 /// Takes a fully initialised [`PricingContext`] (with bootstrapped curves)
@@ -158,24 +112,34 @@ pub struct XvaEngineConfig {
 ///
 /// [`Self::run`] accepts a mutable map of netting-set identifiers to
 /// [`NettingSet`] values, each constructed with CSA terms; it does not accept
-/// raw trades. Curves are rebuilt from node snapshots with `LogLinear`
-/// interpolation. Deterministic system-curve discount factors applied to XVA
+/// raw trades. Each worker uses independent copies of the provider’s curves.
+/// Deterministic system-curve discount factors applied to XVA
 /// aggregators are frozen `f64` inputs and contribute no AD discounting risk.
 pub struct XvaEngine {
-    setup: InternalModelSetup,
+    setup: ExposureSetup,
+    fixing_store: FixingStore,
     frequency: Frequency,
+    portfolio_maturity: Option<Date>,
     /// Snapshots of the bootstrapped credit (survival) curves, keyed by
     /// [`MarketIndex::Credit`]. Used to build per-counterparty CVA
     /// aggregators when a netting set's CSA references a credit curve.
     credit_curves: HashMap<MarketIndex, CreditCurveSnapshot>,
-    /// Snapshots of every bootstrapped discount curve in the context, keyed
+    /// Discount curves available for funding adjustments, keyed
     /// by index. Used to derive per-counterparty funding spreads when a
     /// netting set's CSA references a funding curve.
-    funding_curves: HashMap<MarketIndex, CurveSnapshot>,
+    funding_curves: HashMap<MarketIndex, Box<dyn ADCurveElement>>,
     configuration: XvaEngineConfig,
     execution: Option<XvaExecution>,
     execution_key: Option<String>,
     code_reused: bool,
+    outputs: ExposureOutputs,
+}
+
+fn maximum_payment_date(sets: &HashMap<String, NettingSet>) -> Option<Date> {
+    sets.values()
+        .flat_map(NettingSet::claims)
+        .map(ContingentClaim::payment_date)
+        .max()
 }
 
 struct XvaRunInputs {
@@ -187,7 +151,7 @@ struct XvaRunInputs {
 impl XvaEngine {
     /// Creates a new engine from an initialised [`PricingContext`].
     ///
-    /// Snapshots the f64 curve data from every discount curve referenced in
+    /// Obtains the curves for the market factors referenced in
     /// `config.model_configs`. The initialized context supplies the
     /// bootstrapped curves and constructed volatility surfaces or cubes.
     /// `Calibrated` model configurations are calibrated during construction.
@@ -196,106 +160,69 @@ impl XvaEngine {
     /// Returns an error if a required discount curve, volatility surface or
     /// cube is missing, if the curve has no nodes, or if calibration fails.
     pub fn new(context: &PricingContext, config: XvaEngineConfig) -> Result<Self> {
-        Self::from_market(
-            context,
-            context.constructed_elements(),
-            context.quote_store(),
-            config,
-        )
+        Self::with_market_provider(context, context, config)
     }
 
-    /// Creates an XVA engine using an independent market-data provider.
-    ///
-    /// Model curves, credit and funding curves are requested without generating
-    /// preconfigured Monte Carlo simulations. Volatility markets are requested
-    /// only when a model calibrates to them.
+    /// Resolves the market from a provider. The context enumerates the possible
+    /// credit and funding curves for subsequent calls to `run`.
     ///
     /// # Errors
-    /// Returns an error when market construction or model calibration fails.
+    /// Propagates missing market data, invalid settings and calibration errors.
     pub fn with_market_provider(
         context: &PricingContext,
-        provider: &(impl MarketDataProvider + QuoteSelector),
+        provider: &impl MarketDataProvider,
         config: XvaEngineConfig,
     ) -> Result<Self> {
-        let mut requests: Vec<_> = context
-            .curve_configurations()
-            .iter()
-            .map(|configuration| ConstructedElementRequest::DiscountCurve {
-                market_index: configuration.market_index().clone(),
-            })
+        let store = context.constructed_elements();
+        let funding: HashSet<_> = store
+            .discount_curves()
+            .keys()
+            .chain(
+                context
+                    .curve_configurations()
+                    .iter()
+                    .map(CurveConfiguration::market_index),
+            )
+            .cloned()
+            .collect();
+        let credit: HashSet<_> = store
+            .credit_curves()
+            .keys()
             .chain(
                 context
                     .credit_curve_configurations()
                     .iter()
-                    .map(|configuration| ConstructedElementRequest::CreditCurve {
-                        market_index: configuration.market_index().clone(),
-                    }),
+                    .map(CreditCurveConfiguration::market_index),
+            )
+            .cloned()
+            .collect();
+        let elements = funding
+            .into_iter()
+            .map(|market_index| ConstructedElementRequest::DiscountCurve { market_index })
+            .chain(
+                credit
+                    .into_iter()
+                    .map(|market_index| ConstructedElementRequest::CreditCurve { market_index }),
             )
             .collect();
-        for model in &config.model_configs {
-            if let Some(ParameterSource::Calibrated(calibration)) = &model.parameter_source {
-                requests.push(match calibration.source() {
-                    CalibrationSource::Surface { market_index } => {
-                        ConstructedElementRequest::VolatilitySurface {
-                            market_index: market_index.clone(),
-                        }
-                    }
-                    CalibrationSource::Cube { market_index } => {
-                        ConstructedElementRequest::VolatilityCube {
-                            market_index: market_index.clone(),
-                        }
-                    }
-                });
-            }
-        }
-        let market = provider.handle_request(
-            &MarketDataRequest::default().with_constructed_elements_request(requests),
-        )?;
-        Self::from_market(context, market.constructed_elements(), provider, config)
+        let request = config
+            .simulation()
+            .market_data_request(elements)
+            .with_fixing_history();
+        Self::from_market(
+            provider.evaluation_date(),
+            &provider.handle_request(&request)?,
+            config,
+        )
     }
 
-    /// Builds the XVA market setup from resolved curves and configured model parameters.
-    fn from_market(
-        context: &PricingContext,
-        store: &ConstructedElementStore,
-        selector: &impl QuoteSelector,
-        config: XvaEngineConfig,
-    ) -> Result<Self> {
-        let configuration = config.clone();
-        let mut curves = HashMap::new();
-        let mut model_params = HashMap::new();
-
-        // Resolve base models first; derived configs (with a `driver`)
-        // inherit the driver's resolved parameters in a second pass.
-        for mc in config.model_configs.iter().filter(|mc| mc.driver.is_none()) {
-            let (snapshot, params) =
-                Self::snapshot_model_curve(store, selector, context.quote_level(), mc)?;
-            curves.insert(mc.market_index.clone(), snapshot);
-            model_params.insert(mc.market_index.clone(), params);
-        }
-        for mc in config.model_configs.iter().filter(|mc| mc.driver.is_some()) {
-            let (snapshot, params) = Self::snapshot_derived_curve(store, mc, &model_params)?;
-            curves.insert(mc.market_index.clone(), snapshot);
-            model_params.insert(mc.market_index.clone(), params);
-        }
-
-        // Snapshot FX spots from the FxStore.
-        let mut fx_spots = HashMap::new();
-        let fx_store = context.fx_store();
-        let domestic = context.base_currency();
-        for fx_cfg in &config.fx_configs {
-            // Get rate as: 1 foreign = X domestic (e.g. 1 CLP = 0.00111 USD)
-            let rate = fx_store
-                .get_fx_rate(fx_cfg.foreign_currency, domestic)
-                .map_err(|_| {
-                    QSError::NotFoundErr(format!(
-                        "FX spot not found for {}/{}",
-                        fx_cfg.foreign_currency, domestic
-                    ))
-                })?;
-            fx_spots.insert(fx_cfg.foreign_currency, rate.value());
-        }
-
+    /// Builds an exposure engine from the requested model, credit and funding markets.
+    ///
+    /// # Errors
+    /// Propagates missing data and calibration errors.
+    pub fn from_market(date: Date, market: &MarketData, config: XvaEngineConfig) -> Result<Self> {
+        let model = LgmSimulation::new(date, market, &config.simulation())?;
+        let store = market.constructed_elements();
         // Snapshot bootstrapped credit (survival) curves for per-counterparty CVA.
         let mut credit_curves = HashMap::new();
         for (index, element) in store.credit_curves() {
@@ -324,31 +251,95 @@ impl XvaEngine {
             );
         }
 
-        // Snapshot every bootstrapped discount curve for funding-curve FVA.
-        let funding_curves = Self::snapshot_discount_curves(store);
-
+        // Funding spreads use the provider’s original interpolation conventions.
+        let funding_curves = store
+            .discount_curves()
+            .iter()
+            .map(|(index, element)| Ok((index.clone(), element.curve().clone_curve()?)))
+            .collect::<Result<_>>()?;
+        let fixing_store = if market.anchor_fixings() {
+            market
+                .fixing_history()
+                .ok_or_else(|| QSError::NotFoundErr("Missing XVA fixing history".into()))?
+                .clone()
+        } else {
+            FixingStore::default()
+        };
         Ok(Self {
-            setup: InternalModelSetup {
-                curves,
-                model_params,
-                fx_configs: config.fx_configs,
-                fx_spots,
-                domestic_currency: domestic,
-                domestic_index: context.base_index().clone(),
-                reference_date: context.evaluation_date(),
-                day_counter: DayCounter::Actual365,
-                n_paths: config.n_paths,
-                seed: config.seed,
-                requests: Vec::new(), // filled in run()
-                fixing_store: context.fixing_store().clone(),
+            setup: ExposureSetup {
+                model,
+                requests: Vec::new(),
             },
-            configuration,
+            fixing_store,
+            frequency: config.frequency,
+            portfolio_maturity: None,
+            configuration: config,
             execution: None,
             execution_key: None,
             code_reused: false,
-            frequency: config.frequency,
+            outputs: CubeGrouping::NettingSet.into(),
             credit_curves,
             funding_curves,
+        })
+    }
+
+    /// Selects the outputs of subsequent runs and invalidates any prepared execution.
+    /// Portfolio valuation groups requested cubes by trade.
+    #[must_use]
+    pub fn with_outputs(mut self, outputs: ExposureOutputs) -> Self {
+        self.outputs = outputs;
+        self.execution_key = None;
+        self
+    }
+
+    /// Values a portfolio on a common grid and reports first-order risk by agreement.
+    ///
+    /// Each agreement uses the same resolved model, path indices, seed and dates.
+    /// Separating the adjustment roots preserves the attribution of shared market
+    /// quotes while keeping trades under a single CSA on the same path.
+    ///
+    /// # Errors
+    /// Propagates claim, simulation and adjustment errors from any agreement.
+    pub fn evaluate_portfolio(
+        mut self,
+        netting_sets: HashMap<String, NettingSet>,
+    ) -> Result<ExposureResult> {
+        self.outputs.cubes = self.outputs.cubes.map(|_| CubeGrouping::Trade);
+        self.execution_key = None;
+        let maturity = maximum_payment_date(&netting_sets)
+            .ok_or_else(|| QSError::InvalidValueErr("XVA requires at least one trade".into()))?;
+        self.portfolio_maturity = Some(maturity);
+        let mut cubes = Vec::new();
+        let mut adjustments = Vec::new();
+        let mut total_risk = BTreeMap::new();
+        let mut agreement_risk = BTreeMap::new();
+        for (id, agreement) in BTreeMap::from_iter(netting_sets) {
+            let mut set = HashMap::from([(id.clone(), agreement)]);
+            let result = self.run(&mut set)?;
+            let values = result
+                .xva_values
+                .ok_or_else(|| QSError::EvaluationErr(format!("Missing adjustments for {id}")))?;
+            if self.outputs.sensitivities {
+                let risk = result.sensitivities.ok_or_else(|| {
+                    QSError::EvaluationErr(format!("Missing adjustment sensitivities for {id}"))
+                })?;
+                for (label, derivative) in &risk {
+                    *total_risk.entry(label.clone()).or_insert(0.0) += derivative;
+                }
+                agreement_risk.insert(id, risk.into_iter().collect());
+            }
+            adjustments.extend(values);
+            cubes.extend(result.cubes);
+        }
+        cubes.sort_by(|left, right| left.trade_id.cmp(&right.trade_id));
+        Ok(ExposureResult {
+            cubes,
+            xva_values: Some(adjustments),
+            sensitivities: self
+                .outputs
+                .sensitivities
+                .then(|| total_risk.into_iter().collect()),
+            agreement_sensitivities: self.outputs.sensitivities.then_some(agreement_risk),
         })
     }
 
@@ -388,12 +379,13 @@ impl XvaEngine {
             .iter()
             .map(|(id, set)| (id.clone(), set.claims()))
             .collect::<HashMap<_, _>>();
-        evaluate_with_margin(
+        evaluate_grouped_exposure(
             &inputs.dates,
             &trades,
             &inputs.factories,
             &inputs.margins,
             &self.setup,
+            self.outputs,
         )
     }
 
@@ -424,6 +416,7 @@ impl XvaEngine {
             &inputs.margins,
             &self.setup,
             self.execution.as_ref(),
+            self.outputs,
         )?;
         self.code_reused = self
             .execution
@@ -443,6 +436,7 @@ impl XvaEngine {
     /// Propagates construction and calibration errors from the current context.
     pub fn update_market(&mut self, context: &PricingContext) -> Result<()> {
         let mut refreshed = Self::new(context, self.configuration.clone())?;
+        refreshed.outputs = self.outputs;
         refreshed.execution = self.execution.take();
         *self = refreshed;
         Ok(())
@@ -460,16 +454,26 @@ impl XvaEngine {
         &mut self,
         netting_sets: &mut HashMap<String, NettingSet>,
     ) -> Result<XvaRunInputs> {
+        let reference_date = self.setup.model.reference_date();
         for ns in netting_sets.values() {
             if let Some(csa) = ns.csa_terms() {
                 csa.validate()?;
             }
+            for claim in ns
+                .claims()
+                .iter()
+                .filter(|claim| claim.payment_date() > reference_date)
+            {
+                if let ClaimEvaluationStrategy::Scripted { payoff } = claim.evaluation_strategy() {
+                    payoff.engine().validate_market_date(reference_date)?;
+                }
+            }
         }
         // 1. Build preprocessor pipeline.
         let fixing_pp = FixingPreprocessor::new(
-            self.setup.reference_date,
-            self.setup.day_counter,
-            self.setup.fixing_store.clone(),
+            self.setup.model.reference_date(),
+            self.setup.model.day_counter(),
+            self.fixing_store.clone(),
         );
 
         let mut inspector = PreprocessorExecutor::new().with_preprocessor(Box::new(fixing_pp));
@@ -480,35 +484,23 @@ impl XvaEngine {
         inspector.visit(ordered_sets.into_iter().map(|(_, set)| set));
         self.setup.requests = inspector.requests().to_vec();
 
-        // 2b. Validate that every resolved discount index has a simulated
-        // curve. The LGM model silently skips unknown curves, which would
-        // otherwise produce missing discounts downstream.
-        for req in &self.setup.requests {
-            if let Some(discount_request) = &req.discount_request {
-                let index = discount_request.market_index();
-                if !self.setup.curves.contains_key(&index) {
-                    return Err(QSError::NotFoundErr(format!(
-                        "Discount curve {index} resolved by a CSA discount policy is not \
-                         configured in the XVA engine; add an LgmModelConfig (and bootstrap \
-                         the curve) for it"
-                    )));
-                }
-            }
-        }
-
         // 3. Build simulation dates.
-        let max_maturity = netting_sets
-            .values()
-            .flat_map(|ns| ns.claims().iter())
-            .map(ContingentClaim::payment_date)
-            .max()
-            .map_or_else(|| self.setup.reference_date.advance(1, TimeUnit::Years), Ok)?;
+        let max_maturity = self
+            .portfolio_maturity
+            .or_else(|| maximum_payment_date(netting_sets))
+            .map_or_else(|| reference_date.advance(1, TimeUnit::Years), Ok)?;
 
-        let schedule = MakeSchedule::new(self.setup.reference_date, max_maturity)
-            .with_frequency(self.frequency)
-            .build()?;
-        let sim_dates = schedule.dates().clone();
+        let sim_dates = if max_maturity <= reference_date {
+            vec![reference_date]
+        } else {
+            MakeSchedule::new(reference_date, max_maturity)
+                .with_frequency(self.frequency)
+                .build()?
+                .dates()
+                .clone()
+        };
         let margins = self.build_variation_margin_requests(netting_sets, &sim_dates)?;
+        self.setup.model.validate_requests(&self.setup.requests)?;
 
         // 3b. System-curve discount factors DF(0, t_d) at the simulation
         // dates, taken from the engine's base (domestic) curve. Exposures at
@@ -516,23 +508,11 @@ impl XvaEngine {
         // deterministic DFs expresses every XVA in present-value terms on the
         // system curve. (Deterministic approximation: no rate sensitivity is
         // propagated through this discounting term.)
-        let system_curve = self
-            .setup
-            .curves
-            .get(&self.setup.domestic_index)
-            .ok_or_else(|| {
-                QSError::NotFoundErr(format!(
-                    "System (base) discount curve {} not configured in the XVA engine",
-                    self.setup.domestic_index
-                ))
-            })?;
-        let system_ts = DiscountTermStructure::<f64>::new(
-            system_curve.dates.clone(),
-            system_curve.discount_factors.clone(),
-            system_curve.day_counter,
-            system_curve.interpolator,
-            true,
-        )?;
+        let base_index = self.setup.model.domestic_index();
+        let system_curve = self.setup.model.curve(base_index).ok_or_else(|| {
+            QSError::NotFoundErr(format!("Missing system discount curve {base_index}"))
+        })?;
+        let system_ts = PrimalCurve::new(system_curve);
         let system_dfs: Vec<f64> = sim_dates
             .iter()
             .map(|d| system_ts.discount_factor(*d))
@@ -561,7 +541,7 @@ impl XvaEngine {
                         pillar_survivals: snapshot.survivals.clone(),
                         pillar_labels: snapshot.labels.clone(),
                         recovery: csa.recovery,
-                        n_paths: self.setup.n_paths,
+                        n_paths: self.setup.model.n_paths(),
                         day_counter: snapshot.day_counter,
                         system_dfs: Some(system_dfs.clone()),
                     })
@@ -569,7 +549,7 @@ impl XvaEngine {
                     Box::new(CvaFactory {
                         credit_spread: csa.credit_spread,
                         recovery: csa.recovery,
-                        n_paths: self.setup.n_paths,
+                        n_paths: self.setup.model.n_paths(),
                         system_dfs: Some(system_dfs.clone()),
                     })
                 };
@@ -600,28 +580,29 @@ impl XvaEngine {
             let Some(csa) = ns.csa_terms().filter(|terms| terms.variation_margin) else {
                 continue;
             };
-            if !self.setup.curves.contains_key(&csa.collateral_index) {
+            if self.setup.model.curve(&csa.collateral_index).is_none() {
                 return Err(QSError::NotFoundErr(format!(
                     "Netting set '{id}' requires simulated CSA remuneration curve {}",
                     csa.collateral_index
                 )));
             }
-            let fx_request_index = if csa.collateral_currency == self.setup.domestic_currency {
-                None
-            } else {
-                if !self.setup.fx_spots.contains_key(&csa.collateral_currency) {
-                    return Err(QSError::NotFoundErr(format!(
-                        "Netting set '{id}' requires an FX model for collateral currency {}",
-                        csa.collateral_currency
-                    )));
-                }
-                let slot = self.setup.requests.len();
-                self.setup.requests.push(SimulationRequest {
-                    fx_request: Some(FxRequest::single(csa.collateral_currency)),
-                    ..SimulationRequest::default()
-                });
-                Some(slot)
-            };
+            let fx_request_index =
+                if csa.collateral_currency == self.setup.model.domestic_currency() {
+                    None
+                } else {
+                    if !self.setup.model.has_fx_model(csa.collateral_currency) {
+                        return Err(QSError::NotFoundErr(format!(
+                            "Netting set '{id}' requires an FX model for collateral currency {}",
+                            csa.collateral_currency
+                        )));
+                    }
+                    let slot = self.setup.requests.len();
+                    self.setup.requests.push(SimulationRequest {
+                        fx_request: Some(FxRequest::single(csa.collateral_currency)),
+                        ..SimulationRequest::default()
+                    });
+                    Some(slot)
+                };
             let accrual_request_indices = dates
                 .iter()
                 .skip(1)
@@ -650,236 +631,6 @@ impl XvaEngine {
         Ok(margins)
     }
 
-    /// Snapshots the f64 data of a model's bootstrapped discount curve and
-    /// resolves its LGM parameters (calibrating the sigma schedule when
-    /// calibrated parameters are configured).
-    ///
-    /// # Errors
-    /// Returns an error if the curve is missing or empty, or if sigma
-    /// resolution fails.
-    fn snapshot_model_curve(
-        store: &ConstructedElementStore,
-        selector: &impl QuoteSelector,
-        level: Level,
-        mc: &LgmModelConfig,
-    ) -> Result<(CurveSnapshot, LgmResolvedParams)> {
-        let snapshot = Self::snapshot_curve_data(store, &mc.market_index)?;
-
-        // Resolve the short-rate sigma schedule: calibrate against the
-        // constructed vol surface/cube when calibrated parameters are
-        // configured, otherwise use the fixed sigma. Calibrated models
-        // also retain the vol-quote pillars and the IFT sensitivities
-        // `d(sigma_i)/d(vol_i)` so the AAD pass can report XVA
-        // sensitivities to the market vol quotes.
-        let (sigma_schedule, vol_pillars) = Self::resolve_sigma_schedule(
-            store,
-            selector,
-            level,
-            mc,
-            &snapshot.dates,
-            &snapshot.discount_factors,
-            snapshot.day_counter,
-        )?;
-        let lambda = mc.lambda.ok_or_else(|| {
-            QSError::InvalidValueErr(format!(
-                "LgmModelConfig for {} must set `lambda` (or use `driver`)",
-                mc.market_index
-            ))
-        })?;
-
-        Ok((
-            snapshot,
-            LgmResolvedParams {
-                lambda,
-                sigma_schedule,
-                vol_pillars,
-                driver: None,
-            },
-        ))
-    }
-
-    /// Resolves a derived-curve config: the curve has no dynamics of its
-    /// own and is reconstructed from its driver's simulated factor and
-    /// parameters (deterministic basis), with its own initial term
-    /// structure.
-    ///
-    /// # Errors
-    /// Returns an error if the config also sets `lambda` or
-    /// `parameter_source`. An error is also returned when the driver is
-    /// missing or is itself derived.
-    fn snapshot_derived_curve(
-        store: &ConstructedElementStore,
-        mc: &LgmModelConfig,
-        resolved: &HashMap<MarketIndex, LgmResolvedParams>,
-    ) -> Result<(CurveSnapshot, LgmResolvedParams)> {
-        if mc.lambda.is_some() || mc.parameter_source.is_some() {
-            return Err(QSError::InvalidValueErr(format!(
-                "LgmModelConfig for {}: `driver` is mutually exclusive with `lambda` and \
-                 `parameter_source` because the curve inherits its driver's dynamics",
-                mc.market_index
-            )));
-        }
-        let driver = mc.driver.clone().ok_or_else(|| {
-            QSError::UnexpectedErr("snapshot_derived_curve called without driver".into())
-        })?;
-        let driver_params = resolved.get(&driver).ok_or_else(|| {
-            QSError::NotFoundErr(format!(
-                "Driver model {driver} for {} must be configured as a non-derived \
-                 LgmModelConfig",
-                mc.market_index
-            ))
-        })?;
-        let snapshot = Self::snapshot_curve_data(store, &mc.market_index)?;
-        Ok((
-            snapshot,
-            LgmResolvedParams {
-                lambda: driver_params.lambda,
-                sigma_schedule: driver_params.sigma_schedule.clone(),
-                vol_pillars: None,
-                driver: Some(driver),
-            },
-        ))
-    }
-
-    /// Snapshots the f64 data of a bootstrapped discount curve.
-    ///
-    /// # Errors
-    /// Returns an error if the curve is missing or empty.
-    fn snapshot_curve_data(
-        store: &ConstructedElementStore,
-        index: &MarketIndex,
-    ) -> Result<CurveSnapshot> {
-        let elem = store.discount_curve(index).ok_or_else(|| {
-            QSError::NotFoundErr(format!("Discount curve not found for index {index:?}"))
-        })?;
-
-        // Snapshot f64 data from the already-bootstrapped curve.
-        let borrowed = elem.curve();
-        let nodes = borrowed
-            .nodes()
-            .ok_or_else(|| QSError::NotFoundErr("Curve has no nodes".into()))?;
-        let dates: Vec<Date> = nodes.iter().map(|(d, _)| *d).collect();
-        let dfs: Vec<f64> = nodes.iter().map(|(_, v)| v.value()).collect();
-        let pillar_labels = borrowed.pillar_labels().unwrap_or_default();
-        let pillar_values: Vec<f64> = borrowed
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, v)| v.value())
-            .collect();
-        let dc = borrowed.day_counter().unwrap_or(DayCounter::Actual365);
-        let ift_sensitivities = borrowed.ift_sensitivities().map(<[Vec<f64>]>::to_vec);
-
-        Ok(CurveSnapshot {
-            dates,
-            discount_factors: dfs,
-            day_counter: dc,
-            interpolator: Interpolator::LogLinear,
-            pillar_labels,
-            pillar_values,
-            ift_sensitivities,
-        })
-    }
-
-    /// Resolves an LGM model config into a piecewise-constant sigma schedule
-    /// plus, for calibrated models, the vol-quote pillars carrying the
-    /// calibration IFT sensitivities `d(sigma_i)/d(vol_i)`.
-    ///
-    /// # Errors
-    /// Returns an error if `parameter_source` is missing or calibration
-    /// fails.
-    fn resolve_sigma_schedule(
-        store: &ConstructedElementStore,
-        selector: &impl QuoteSelector,
-        level: Level,
-        mc: &LgmModelConfig,
-        dates: &[Date],
-        dfs: &[f64],
-        dc: DayCounter,
-    ) -> Result<SigmaResolution> {
-        let Some(parameter_source) = &mc.parameter_source else {
-            return Err(QSError::InvalidValueErr(format!(
-                "LgmModelConfig for {} must set `parameter_source`",
-                mc.market_index
-            )));
-        };
-        let curve_f64 = DiscountTermStructure::<f64>::new(
-            dates.to_vec(),
-            dfs.to_vec(),
-            dc,
-            Interpolator::LogLinear,
-            true,
-        )?;
-        match parameter_source {
-            ParameterSource::Fixed(fixed) => {
-                fixed.validate()?;
-                Ok((vec![(0.0, fixed.sigma)], None))
-            }
-            ParameterSource::Calibrated(calibration) => {
-                let lambda = mc.lambda.ok_or_else(|| {
-                    QSError::InvalidValueErr(format!(
-                        "LgmModelConfig for {} must set `lambda` to calibrate",
-                        mc.market_index
-                    ))
-                })?;
-                let mut hw = HullWhite::new(lambda, &curve_f64);
-                hw.calibrate_with_configuration(calibration, store, selector, &curve_f64, level)?;
-                let vol_func = hw.vol_func().ok_or_else(|| {
-                    QSError::UnexpectedErr("Calibration produced no vol function".into())
-                })?;
-                let schedule: Vec<(f64, f64)> = vol_func.iter().copied().collect();
-                let vol_pillars = match (vol_func.ift_sensitivities(), hw.calibration_quality()) {
-                    (Some(ift), Some(quality)) => Some(
-                        quality
-                            .records
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| VolPillar {
-                                label: r.identifier.clone(),
-                                market_vol: r.market_vol,
-                                dsigma_dvol: ift[i][i],
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                };
-                Ok((schedule, vol_pillars))
-            }
-        }
-    }
-
-    /// Snapshots the f64 data of every bootstrapped discount curve in the
-    /// store (used for funding-curve FVA lookups).
-    fn snapshot_discount_curves(
-        store: &ConstructedElementStore,
-    ) -> HashMap<MarketIndex, CurveSnapshot> {
-        let mut snapshots = HashMap::new();
-        for (index, element) in store.discount_curves() {
-            let borrowed = element.curve();
-            let Some(nodes) = borrowed.nodes() else {
-                continue;
-            };
-            snapshots.insert(
-                index.clone(),
-                CurveSnapshot {
-                    dates: nodes.iter().map(|(d, _)| *d).collect(),
-                    discount_factors: nodes.iter().map(|(_, v)| v.value()).collect(),
-                    day_counter: borrowed.day_counter().unwrap_or(DayCounter::Actual365),
-                    interpolator: Interpolator::LogLinear,
-                    pillar_labels: borrowed.pillar_labels().unwrap_or_default(),
-                    pillar_values: borrowed
-                        .pillars()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|(_, v)| v.value())
-                        .collect(),
-                    ift_sensitivities: borrowed.ift_sensitivities().map(<[Vec<f64>]>::to_vec),
-                },
-            );
-        }
-        snapshots
-    }
-
     /// Builds the FVA aggregator factory for one netting set from its CSA
     /// terms: funding curve when assigned (with any explicit spread curve
     /// applied as an additive overlay on top), explicit spread term
@@ -888,7 +639,7 @@ impl XvaEngine {
         &self,
         id: &str,
         csa: &CsaTerms,
-        system_ts: &DiscountTermStructure<f64>,
+        system_ts: &PrimalCurve<'_>,
         system_dfs: &[f64],
         sim_dates: &[Date],
     ) -> Result<Box<dyn XvaAggregatorFactory>> {
@@ -910,22 +661,21 @@ impl XvaEngine {
                      not bootstrapped in the pricing context"
                 ))
             })?;
-            let funding_ts = DiscountTermStructure::<f64>::new(
-                snapshot.dates.clone(),
-                snapshot.discount_factors.clone(),
-                snapshot.day_counter,
-                snapshot.interpolator,
-                true,
-            )?;
+            let funding_ts = PrimalCurve::new(snapshot.as_ref());
+            let nodes = funding_ts.nodes().ok_or_else(|| {
+                QSError::NotFoundErr(format!("Funding curve {funding_index} has no nodes"))
+            })?;
             // Forward funding spreads over the system curve, one per
             // funding-curve node bucket (assigned to the bucket's right
             // endpoint).
-            let dc = snapshot.day_counter;
-            let ref_date = self.setup.reference_date;
+            let dc = funding_ts
+                .day_counter()
+                .ok_or_else(|| QSError::ValueNotSetErr("Funding curve day count".into()))?;
+            let ref_date = self.setup.model.reference_date();
             let mut pillar_dates = Vec::new();
             let mut pillar_spreads = Vec::new();
             let mut prev = ref_date;
-            for date in snapshot.dates.iter().filter(|d| **d > ref_date) {
+            for (date, _) in nodes.iter().filter(|(date, _)| *date > ref_date) {
                 let dt = dc.year_fraction(prev, *date);
                 if dt <= 0.0 {
                     continue;
@@ -938,7 +688,7 @@ impl XvaEngine {
                 pillar_dates.push(*date);
                 prev = *date;
             }
-            let mut labels = snapshot.pillar_labels.clone();
+            let mut labels = snapshot.pillar_labels().unwrap_or_default();
             if labels.len() != pillar_dates.len() {
                 labels = pillar_dates
                     .iter()
@@ -950,7 +700,7 @@ impl XvaEngine {
                 pillar_spreads,
                 pillar_labels: labels,
                 spread_curve: csa.funding_spread_curve.clone(),
-                n_paths: self.setup.n_paths,
+                n_paths: self.setup.model.n_paths(),
                 day_counter: dc,
                 system_dfs: Some(system_dfs.to_vec()),
             }))
@@ -960,34 +710,18 @@ impl XvaEngine {
                 pillar_spreads: Vec::new(),
                 pillar_labels: Vec::new(),
                 spread_curve: csa.funding_spread_curve.clone(),
-                n_paths: self.setup.n_paths,
+                n_paths: self.setup.model.n_paths(),
                 day_counter: DayCounter::Actual365,
                 system_dfs: Some(system_dfs.to_vec()),
             }))
         } else {
             Ok(Box::new(FvaFactory {
                 funding_spread: csa.funding_spread,
-                n_paths: self.setup.n_paths,
+                n_paths: self.setup.model.n_paths(),
                 system_dfs: Some(system_dfs.to_vec()),
             }))
         }
     }
-}
-
-/// Snapshot of f64 curve data extracted from the `PricingContext`.
-/// Each rayon thread uses this to build a thread-local `Recorded` curve.
-#[derive(Clone)]
-struct CurveSnapshot {
-    dates: Vec<Date>,
-    discount_factors: Vec<f64>,
-    day_counter: DayCounter,
-    interpolator: Interpolator,
-    pillar_labels: Vec<String>,
-    pillar_values: Vec<f64>,
-    /// Bootstrap IFT matrix `d(DF_i)/d(quote_j)`. When present, the rebuilt
-    /// per-thread curve connects its discount factors to the quote pillar
-    /// leaves so the AAD pass yields dXVA/dquote sensitivities.
-    ift_sensitivities: Option<Vec<Vec<f64>>>,
 }
 
 /// Snapshot of a bootstrapped credit (survival) curve. The reference-date
@@ -1000,281 +734,22 @@ struct CreditCurveSnapshot {
     day_counter: DayCounter,
 }
 
-/// Resolved sigma schedule plus optional calibrated vol-quote pillars.
-type SigmaResolution = (Vec<(f64, f64)>, Option<Vec<VolPillar>>);
-
-/// Resolved LGM parameters: mean reversion plus a (possibly calibrated)
-/// piecewise-constant sigma schedule.
-#[derive(Clone)]
-struct LgmResolvedParams {
-    lambda: f64,
-    sigma_schedule: Vec<(f64, f64)>,
-    /// Vol-quote pillars aligned with `sigma_schedule` (calibrated models
-    /// only): quote label, market vol, and IFT sensitivity `d(sigma)/d(vol)`.
-    vol_pillars: Option<Vec<VolPillar>>,
-    /// Set for derived curves: the rate model whose simulated factor and
-    /// parameters drive this curve (deterministic-basis reconstruction).
-    driver: Option<MarketIndex>,
-}
-
-impl LgmResolvedParams {
-    /// Builds the per-thread `Recorded` sigma schedule. Calibrated sigmas are
-    /// rebuilt as capture expressions connected to vol-quote leaves via the
-    /// calibration IFT sensitivities:
-    ///   `sigma_i = sigma_i0 + (dsigma/dvol)_i * (v_i - v_i0)`
-    /// so the differentiate pass yields dXVA/dvol. The vol leaves are appended to
-    /// `all_leaves` under their quote labels.
-    fn recorded_schedule(&self, all_leaves: &mut Vec<(String, Recorded)>) -> Vec<(f64, Recorded)> {
-        self.vol_pillars.as_ref().map_or_else(
-            || {
-                self.sigma_schedule
-                    .iter()
-                    .map(|&(t, s)| (t, Recorded::scalar(s)))
-                    .collect()
-            },
-            |pillars| {
-                self.sigma_schedule
-                    .iter()
-                    .zip(pillars)
-                    .map(|(&(t, s), vp)| {
-                        let leaf = Recorded::new(vp.market_vol);
-                        all_leaves.push((vp.label.clone(), leaf));
-                        let delta: Recorded = leaf - Recorded::scalar(vp.market_vol);
-                        let sigma: Recorded =
-                            Recorded::scalar(s) + Recorded::scalar(vp.dsigma_dvol) * delta;
-                        (t, sigma)
-                    })
-                    .collect()
-            },
-        )
-    }
-}
-
-/// One calibrated sigma pillar traced back to its market vol quote.
-#[derive(Clone)]
-struct VolPillar {
-    label: String,
-    market_vol: f64,
-    dsigma_dvol: f64,
-}
-
-impl CurveSnapshot {
-    /// Build a `DiscountTermStructure<Recorded>` on the current thread's capture.
-    ///
-    /// # Errors
-    /// Returns an error if curve construction or pillar assignment fails.
-    fn build_recorded_curve(&self) -> Result<DiscountTermStructure<Recorded>> {
-        let dfs: Vec<Recorded> = self
-            .discount_factors
-            .iter()
-            .map(|&v| Recorded::scalar(v))
-            .collect();
-        let pvs: Vec<Recorded> = self
-            .pillar_values
-            .iter()
-            .map(|&v| Recorded::scalar(v))
-            .collect();
-
-        let mut curve = DiscountTermStructure::<Recorded>::new(
-            self.dates.clone(),
-            dfs,
-            self.day_counter,
-            self.interpolator,
-            true,
-        )?
-        .with_pillar_values(pvs)?
-        .with_pillar_labels(self.pillar_labels.clone())?;
-
-        if let Some(ift) = &self.ift_sensitivities {
-            curve = curve.with_ift_sensitivities(ift.clone());
-        }
-
-        curve.register_pillars();
-        Ok(curve)
-    }
-}
-
-/// Internal model setup implementing `XvaModelSetup`.
-struct InternalModelSetup {
-    curves: HashMap<MarketIndex, CurveSnapshot>,
-    model_params: HashMap<MarketIndex, LgmResolvedParams>,
-    fx_configs: Vec<FxModelConfig>,
-    fx_spots: HashMap<Currency, f64>,
-    domestic_currency: Currency,
-    domestic_index: MarketIndex,
-    reference_date: Date,
-    day_counter: DayCounter,
-    n_paths: usize,
-    seed: u64,
+struct ExposureSetup {
+    model: LgmSimulation,
     requests: Vec<SimulationRequest>,
-    fixing_store: FixingStore,
 }
 
-// Safety: all fields are owned plain data (Vec, HashMap, f64, etc.). No Rc/RefCell.
-unsafe impl Send for InternalModelSetup {}
-unsafe impl Sync for InternalModelSetup {}
-
-impl InternalModelSetup {
-    /// Builds the LGM rate models on top of the rebuilt `Recorded` curves and
-    /// registers them (plus any derived-curve driver links) on `model`.
-    /// Returns separate rate-model instances for FX models to borrow.
-    ///
-    /// Sigma schedules are built once per base model; derived curves share
-    /// their driver's schedule (same capture leaves) so both curves respond to
-    /// the same vol quotes.
-    fn add_rate_models<'c>(
-        &self,
-        built_curves: &'c [(MarketIndex, DiscountTermStructure<Recorded>)],
-        all_leaves: &mut Vec<(String, Recorded)>,
-        model: &mut LgmMarketModel<'c, Recorded>,
-    ) -> Result<Vec<(MarketIndex, LgmRateModel<'c, Recorded>)>> {
-        let mut schedules: HashMap<MarketIndex, Vec<(f64, Recorded)>> = HashMap::new();
-        for (idx, _) in built_curves {
-            let params = self.model_params.get(idx).ok_or_else(|| {
-                QSError::NotFoundErr(format!("Model config missing for curve {idx:?}"))
-            })?;
-            if params.driver.is_none() {
-                schedules.insert(idx.clone(), params.recorded_schedule(all_leaves));
-            }
-        }
-
-        let mut fx_rate_models: Vec<(MarketIndex, LgmRateModel<'c, Recorded>)> = Vec::new();
-        for (idx, curve) in built_curves {
-            let params = self.model_params.get(idx).ok_or_else(|| {
-                QSError::NotFoundErr(format!("Model config missing for curve {idx:?}"))
-            })?;
-            let schedule_key = params.driver.as_ref().unwrap_or(idx);
-            let schedule = schedules
-                .get(schedule_key)
-                .ok_or_else(|| {
-                    QSError::NotFoundErr(format!(
-                        "Sigma schedule missing for model {schedule_key} (curve {idx})"
-                    ))
-                })?
-                .clone();
-            let rate_model = LgmRateModel::new_piecewise(
-                Recorded::scalar(params.lambda),
-                schedule.clone(),
-                curve,
-            )?;
-            model.add_curve_model(idx.clone(), rate_model);
-            if let Some(d) = &params.driver {
-                model.set_curve_driver(idx.clone(), d.clone());
-            }
-
-            // If any FX config references this curve's currency, build an extra
-            // rate model for the FX model to borrow.
-            if !self.fx_configs.is_empty() {
-                let fx_rate =
-                    LgmRateModel::new_piecewise(Recorded::scalar(params.lambda), schedule, curve)?;
-                fx_rate_models.push((idx.clone(), fx_rate));
-            }
-        }
-        Ok(fx_rate_models)
-    }
-}
-
-impl XvaModelSetup for InternalModelSetup {
+impl XvaModelSetup for ExposureSetup {
     fn n_paths(&self) -> usize {
-        self.n_paths
+        self.model.n_paths()
     }
 
     fn with_model<R>(&self, dates: &[Date], callback: &mut ModelCallback<'_, R>) -> Result<R> {
-        // 1. Build Recorded curves and collect leaves.
-        let mut built_curves: Vec<(MarketIndex, DiscountTermStructure<Recorded>)> = Vec::new();
-        let mut all_leaves: Vec<(String, Recorded)> = Vec::new();
-
-        let mut ordered_curves: Vec<_> = self.curves.iter().collect();
-        ordered_curves.sort_by_cached_key(|(index, _)| index.to_string());
-        for (idx, snap) in ordered_curves {
-            let curve = snap.build_recorded_curve()?;
-            let leaves: Vec<(String, Recorded)> = curve
-                .pillars()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(label, &val)| (label, val))
-                .collect();
-            all_leaves.extend(leaves);
-            built_curves.push((idx.clone(), curve));
-        }
-
-        // 2. Build rate models for curve_models (moved into the market model)
-        //    plus separate instances for FX models to borrow.
-        let mut model = LgmMarketModel::new(
-            self.domestic_currency,
-            self.domestic_index.clone(),
-            self.reference_date,
-            self.day_counter,
-        )
-        .with_n_paths(self.n_paths)
-        .with_seed(self.seed);
-
-        let fx_rate_models = self.add_rate_models(&built_curves, &mut all_leaves, &mut model)?;
-
-        // 3. Build FX models from the separate rate model instances.
-        //    Find domestic and foreign rate models by index.
-        let find_fx_rate = |idx: &MarketIndex| -> Option<usize> {
-            fx_rate_models.iter().position(|(i, _)| i == idx)
-        };
-
-        for fx_cfg in &self.fx_configs {
-            let dom_pos = find_fx_rate(&self.domestic_index).ok_or_else(|| {
-                QSError::NotFoundErr("Domestic rate model not found for FX".into())
-            })?;
-            // Find the foreign index by currency
-            let foreign_index = self
-                .model_params
-                .keys()
-                .find(|idx| {
-                    idx.rate_index_details()
-                        .is_ok_and(|d| d.currency() == fx_cfg.foreign_currency)
-                })
-                .ok_or_else(|| {
-                    QSError::NotFoundErr("Foreign rate model not found for FX".into())
-                })?;
-            let for_pos = find_fx_rate(foreign_index).ok_or_else(|| {
-                QSError::NotFoundErr("Foreign rate model not found for FX".into())
-            })?;
-
-            // SAFETY: dom_pos != for_pos (domestic != foreign currency).
-            // We need two simultaneous immutable borrows from the Vec.
-            let (dom_rate, for_rate) = if dom_pos < for_pos {
-                let (left, right) = fx_rate_models.split_at(for_pos);
-                (&left[dom_pos].1, &right[0].1)
-            } else {
-                let (left, right) = fx_rate_models.split_at(dom_pos);
-                (&right[0].1, &left[for_pos].1)
-            };
-
-            let spot = *self.fx_spots.get(&fx_cfg.foreign_currency).ok_or_else(|| {
-                QSError::NotFoundErr(format!(
-                    "FX spot missing for currency {}",
-                    fx_cfg.foreign_currency
-                ))
-            })?;
-
-            // FX spot and vol are tracked capture leaves so the differentiate pass
-            // yields dXVA/dspot and dXVA/dvol.
-            let pair = format!("{}{}", fx_cfg.foreign_currency, self.domestic_currency);
-            let spot_leaf = Recorded::new(spot);
-            let fx_vol_leaf = Recorded::new(fx_cfg.fx_vol);
-            all_leaves.push((format!("FX.{pair}.spot"), spot_leaf));
-            all_leaves.push((format!("FX.{pair}.vol"), fx_vol_leaf));
-
-            let fx_model = LgmFxModel::new(
-                dom_rate,
-                for_rate,
-                fx_vol_leaf,
-                spot_leaf,
-                Recorded::scalar(fx_cfg.rho),
-            );
-            model.add_fx_model(fx_cfg.foreign_currency, fx_model);
-        }
-
-        model.set_evaluation_dates(dates.to_vec());
-        model.set_requests(self.requests.clone());
-
-        callback(&model, &all_leaves)
+        self.model.with_model(&mut |model, leaves| {
+            model.set_evaluation_dates(dates.to_vec());
+            model.set_requests(self.requests.clone());
+            callback(model, leaves)
+        })
     }
 }
 
@@ -1466,12 +941,13 @@ mod preparation_tests {
             .iter()
             .map(|(id, set)| (id.clone(), set.claims()))
             .collect::<HashMap<_, _>>();
-        evaluate_with_margin(
+        evaluate_grouped_exposure(
             &inputs.dates,
             &trades,
             &inputs.factories,
             &inputs.margins,
             &engine.setup,
+            engine.outputs,
         )
     }
 
@@ -1481,7 +957,7 @@ mod preparation_tests {
         for margin in [false, true] {
             let (mut engine, mut sets, _) = fixture(margin, 0.94)?;
             let expected = reference(&mut engine, &mut sets)?;
-            assert!(engine.setup.n_paths < 1_000);
+            assert!(engine.setup.model.n_paths() < 1_000);
             check(&engine.run(&mut sets)?, &expected);
             assert!(engine.execution.is_some());
             assert!(!engine.preparation_reused_code());
@@ -1491,6 +967,28 @@ mod preparation_tests {
             assert!(engine.preparation_reused_code());
             check(&engine.run(&mut sets)?, &expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_execution_tracks_only_the_selected_outputs() -> Result<()> {
+        let (mut engine, mut sets, _) = fixture(true, 0.94)?;
+        let combined = engine.run(&mut sets)?;
+        let mut engine = engine.with_outputs(ExposureOutputs {
+            cubes: Some(CubeGrouping::NettingSet),
+            sensitivities: false,
+        });
+        let exposure_only = engine.run(&mut sets)?;
+        assert!(exposure_only.sensitivities.is_none());
+        assert_eq!(values(&exposure_only), values(&combined));
+        assert_eq!(exposure_only.cubes[0].npvs, combined.cubes[0].npvs);
+        let mut engine = engine.with_outputs(ExposureOutputs {
+            cubes: None,
+            sensitivities: true,
+        });
+        let risk_only = engine.run(&mut sets)?;
+        assert!(risk_only.cubes.is_empty());
+        assert_eq!(risks(&risk_only), risks(&combined));
         Ok(())
     }
 

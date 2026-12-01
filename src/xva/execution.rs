@@ -1,7 +1,15 @@
 //! Reusable native exposure and XVA execution with setup-time risk linearization.
 
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write,
+    hash::BuildHasher,
+};
+
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
 use crate::{
-    ad::{scalar::Scalar, CompileError, CompiledProgram, Recorded, Recording, RecordingScope},
+    ad::{scalar::Scalar, CompiledProgram, Recorded, Recording, RecordingScope},
     models::lgm::marketpathplan::MarketPathPlan,
     time::date::Date,
     utils::errors::{QSError, Result},
@@ -11,15 +19,10 @@ use crate::{
         contigentclaim::ContingentClaim,
         nettingset::NettingSet,
         visitors::exposureevaluator::{
-            ExposureResult, NpvCube, VariationMarginSimulation, XvaModelSetup, XvaValue,
+            ExposureOutputs, ExposureResult, NpvCube, VariationMarginSimulation, XvaModelSetup,
+            XvaValue,
         },
     },
-};
-use rayon::prelude::*;
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt::Write,
-    hash::BuildHasher,
 };
 
 /// Numerical execution owned and rebound by the existing `XvaEngine`.
@@ -32,9 +35,10 @@ pub struct XvaExecution {
     market: MarketPathPlan<f64>,
     parameters: Vec<f64>,
     jacobian: Vec<Vec<f64>>,
-    labels: Vec<String>,
+    labels: Option<Vec<String>>,
     dates: Vec<Date>,
     netting_sets: Vec<String>,
+    cube_ids: Vec<String>,
     measures: Vec<(usize, String)>,
     paths: usize,
 }
@@ -59,6 +63,7 @@ impl XvaExecution {
         margins: &HashMap<String, VariationMarginSimulation, H3>,
         setup: &S,
         previous: Option<&Self>,
+        outputs: ExposureOutputs,
     ) -> Result<Self>
     where
         S: XvaModelSetup,
@@ -72,7 +77,9 @@ impl XvaExecution {
             ));
         }
         let _scope = RecordingScope::new();
-        Recording::start();
+        if outputs.sensitivities {
+            Recording::start();
+        }
         setup.with_model(dates, &mut |model, model_leaves| {
             let market = model.compiled_path_plan()?.ok_or_else(|| {
                 QSError::NotImplementedErr("market model has no compiled path plan".into())
@@ -91,6 +98,7 @@ impl XvaExecution {
             let mut leaves: Vec<Recorded> = model_leaves.iter().map(|(_, leaf)| *leaf).collect();
             let mut netting_sets: Vec<_> = trades.keys().cloned().collect();
             netting_sets.sort();
+            let (cube_ids, cube_indices) = outputs.cube_layout(trades);
             let mut aggregations = Vec::new();
             let mut measures = Vec::new();
             for (ns, name) in netting_sets.iter().enumerate() {
@@ -114,7 +122,11 @@ impl XvaExecution {
                 }
                 aggregations.push(plans);
             }
-            let jacobian = Recorded::jacobian(&leaves, &parameters)?;
+            let jacobian = if outputs.sensitivities {
+                Recorded::jacobian(&leaves, &parameters)?
+            } else {
+                Vec::new()
+            };
             let values: Vec<f64> = parameters.iter().map(Scalar::value).collect();
             if values
                 .iter()
@@ -125,30 +137,21 @@ impl XvaExecution {
                     "nonfinite compiled XVA setup coefficient or risk Jacobian".into(),
                 ));
             }
-            let mut active = Vec::new();
-            let positions: Vec<_> = jacobian
-                .iter()
-                .enumerate()
-                .map(|(index, row)| {
-                    if row.iter().any(|derivative| *derivative != 0.0) {
-                        let position = active.len();
-                        active.push(index);
-                        Some(position)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let numerical_market = market.map_parameters(|value| value.value());
-            let mut samples: Vec<f64> = active.iter().map(|&index| values[index]).collect();
-            let active_count = samples.len();
-            let mut positions = positions;
-            for (index, position) in positions.iter_mut().enumerate() {
-                if position.is_none() {
-                    *position = Some(samples.len());
-                    samples.push(values[index]);
-                }
+            let (active, inactive): (Vec<_>, Vec<_>) = (0..values.len()).partition(|&index| {
+                jacobian
+                    .get(index)
+                    .is_some_and(|row| row.iter().any(|&derivative| derivative != 0.0))
+            });
+            // The kernel differentiates only its leading inputs. Keep the inverse
+            // permutation so that replay can still address each original coefficient.
+            let mut positions = vec![0; values.len()];
+            let mut samples = Vec::with_capacity(values.len() + market.draw_count());
+            for &index in active.iter().chain(&inactive) {
+                positions[index] = samples.len();
+                samples.push(values[index]);
             }
+            let active_count = active.len();
+            let numerical_market = market.map_parameters(|value| value.value());
             let coefficient_count = samples.len();
             samples.resize(coefficient_count + market.draw_count(), 0.0);
             let program = CompiledProgram::trace_reusing(
@@ -156,17 +159,11 @@ impl XvaExecution {
                 active_count,
                 previous.map(|p| &p.program),
                 |inputs| -> Result<_> {
-                    let coefficients: Vec<_> = positions
-                        .iter()
-                        .zip(&values)
-                        .map(|(position, &value)| {
-                            position
-                                .map_or_else(|| Recorded::from(value), |position| inputs[position])
-                        })
-                        .collect();
+                    let coefficients: Vec<_> =
+                        positions.iter().map(|&index| inputs[index]).collect();
                     let scenario = numerical_market
                         .replay(&coefficients[..market_count], &inputs[coefficient_count..])?;
-                    let mut observations = Vec::new();
+                    let mut observations = vec![Recorded::from(0.0); cube_ids.len() * dates.len()];
                     let mut contributions = Vec::new();
                     let mut total = Recorded::from(0.0);
                     for (ns, name) in netting_sets.iter().enumerate() {
@@ -187,10 +184,14 @@ impl XvaExecution {
                                             "missing compiled claim response".into(),
                                         )
                                     })?;
-                                npvs[date] += claim.evaluate(response)?;
+                                let value = claim.evaluate(response)?;
+                                npvs[date] += value;
+                                if let Some(grouping) = outputs.cubes {
+                                    let cube = cube_indices[grouping.identifier(name, claim)];
+                                    observations[cube * dates.len() + date] += value;
+                                }
                             }
                         }
-                        observations.extend_from_slice(&npvs);
                         let exposures = margins
                             .get(name)
                             .map(|margin| margin.adjust_path(&npvs, &scenario))
@@ -200,14 +201,16 @@ impl XvaExecution {
                             let contribution =
                                 plan.evaluate_with(&exposures, &coefficients[range.clone()]);
                             contributions.push(contribution);
-                            total += contribution;
+                            if outputs.sensitivities {
+                                total += contribution;
+                            }
                         }
                     }
                     observations.extend(contributions);
                     Ok((total, observations))
                 },
             )
-            .map_err(|error| QSError::EvaluationErr(format!("compiled XVA capture: {error}")))?;
+            .map_err(|error| error.context("compiled XVA capture"))?;
             let parameters = samples[..coefficient_count].to_vec();
             let jacobian = active
                 .into_iter()
@@ -218,9 +221,10 @@ impl XvaExecution {
                 market: numerical_market,
                 parameters,
                 jacobian,
-                labels,
+                labels: outputs.sensitivities.then_some(labels),
                 dates: dates.to_vec(),
                 netting_sets,
+                cube_ids,
                 measures,
                 paths: setup.n_paths(),
             })
@@ -253,7 +257,7 @@ impl XvaExecution {
             .map(|(start, end)| self.run_chunk(start, end))
             .collect::<Result<_>>()?;
         let mut cubes: Vec<Vec<Vec<f64>>> = self
-            .netting_sets
+            .cube_ids
             .iter()
             .map(|_| Vec::with_capacity(self.paths))
             .collect();
@@ -270,15 +274,18 @@ impl XvaExecution {
                 *target += source;
             }
         }
-        let mut sensitivities = BTreeMap::new();
-        for (column, label) in self.labels.iter().enumerate() {
-            let derivative = gradient
-                .iter()
-                .zip(&self.jacobian)
-                .map(|(gradient, row)| gradient * row[column])
-                .sum::<f64>();
-            *sensitivities.entry(label.clone()).or_insert(0.0) += derivative;
-        }
+        let sensitivities = self.labels.as_ref().map(|labels| {
+            let mut sensitivities = BTreeMap::new();
+            for (column, label) in labels.iter().enumerate() {
+                let derivative = gradient
+                    .iter()
+                    .zip(&self.jacobian)
+                    .map(|(gradient, row)| gradient * row[column])
+                    .sum::<f64>();
+                *sensitivities.entry(label.clone()).or_insert(0.0) += derivative;
+            }
+            sensitivities.into_iter().collect()
+        });
         let values = self
             .measures
             .iter()
@@ -291,7 +298,7 @@ impl XvaExecution {
             .collect();
         Ok(ExposureResult {
             cubes: self
-                .netting_sets
+                .cube_ids
                 .iter()
                 .cloned()
                 .zip(cubes)
@@ -302,7 +309,8 @@ impl XvaExecution {
                 })
                 .collect(),
             xva_values: Some(values),
-            sensitivities: Some(sensitivities.into_iter().collect()),
+            sensitivities,
+            agreement_sensitivities: None,
         })
     }
 
@@ -317,7 +325,7 @@ impl XvaExecution {
         let mut scratch = vec![0.0; self.market.factor_count()];
         let mut chunk = Chunk {
             cubes: self
-                .netting_sets
+                .cube_ids
                 .iter()
                 .map(|_| Vec::with_capacity(end - start))
                 .collect(),
@@ -329,12 +337,7 @@ impl XvaExecution {
                 .fill_draws(path, &mut inputs[coefficients..], &mut scratch)?;
             self.program
                 .evaluate(&inputs, &mut output, &mut gradient)
-                .map_err(|error| match error {
-                    CompileError::ComparisonChanged => QSError::InvalidValueErr(
-                        "simulation input changed a recorded validation comparison".into(),
-                    ),
-                    other => QSError::EvaluationErr(format!("compiled XVA execution: {other}")),
-                })?;
+                .map_err(|error| error.context(format!("compiled XVA path {path}")))?;
             if output
                 .iter()
                 .chain(&gradient)
@@ -351,7 +354,7 @@ impl XvaExecution {
             for (target, &value) in chunk
                 .adjustments
                 .iter_mut()
-                .zip(&output[self.netting_sets.len() * date_count..])
+                .zip(&output[self.cube_ids.len() * date_count..])
             {
                 *target += value;
             }

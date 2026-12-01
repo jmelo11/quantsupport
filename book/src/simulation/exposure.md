@@ -32,8 +32,8 @@ X_{j,p,k}\\,s_jN_j.
 \\]
 
 The strategy gives the raw amount \\(a\\). Discounting, currency conversion,
-sign, and notional give the other factors. A scripted claim gets its value from
-the compiled script instead. When you build claims, apply the notional only
+sign, and notional give the other factors. A scripted claim obtains its raw payment amount from
+the compiled script. When you build claims, apply the notional only
 once, following the strategy's convention.
 
 Before simulation:
@@ -75,50 +75,44 @@ The EPE of a netted portfolio is generally not the sum of trade EPEs:
 To get netted profiles, sum the path values first and then take the positive
 and negative parts.
 
-## High-level orchestration
+## Price a netting portfolio
 
-`XvaEngine` takes a market provider and an `XvaEngineConfig`.
-
-- Each rate factor gives its mean reversion and parameter source, or reuses
-  another factor as its driver.
-- FX settings add foreign currencies, volatilities, and supported correlations.
-- The configured frequency sets the simulation and exposure date grid.
-
-`run` does the following:
-
-1. prepares the claims;
-2. finds the curves and factors they need;
-3. builds the date grid;
-4. computes the system discount factors and sets up each netting set;
-5. values all claims on shared model paths.
-
-Each foreign currency and each discount curve chosen by the policy needs a
-supported model. If a required factor is missing, the engine returns an error.
-
-The following fragment assumes prepared `context`, `configuration`, and
-`netting_sets`:
+Assign a unique trade identifier to each position and add it to its collateral
+agreement. The fragment below places a native swap and a scripted trade under
+the same agreement.
 
 ```rust,ignore
-let mut engine = XvaEngine::new(&context, configuration)?;
-let result = engine.run(&mut netting_sets)?;
-for cube in &result.cubes {
-    println!("{}: {:?}", cube.trade_id, cube.epe());
-}
-for adjustment in result.xva_values.iter().flatten() {
-    println!("{} {} {}", adjustment.netting_set, adjustment.measure, adjustment.value);
-}
+let mut portfolio = NettingPortfolio::new("rates book");
+portfolio.add_netting_set("client", csa)?;
+portfolio.add_trade("client", "swap", &swap)?;
+portfolio.add_trade("client", "structured coupon", &scripted_trade)?;
+
+let mut evaluator = Evaluator::default();
+evaluator.register(XvaPricer::new(XvaEngineConfig::new(simulation, Frequency::Monthly)));
+let valuation = evaluator.evaluate(&portfolio, &[Request::XVA, Request::Sensitivities], &market)?;
+let result = valuation.exposure().ok_or("missing exposure result")?;
+let risk = valuation.sensitivities().ok_or("missing XVA sensitivities")?;
 ```
 
-One run returns:
+`simulation` specifies the rate and FX factors, path count and seed. The
+frequency sets the exposure dates. The market provider supplies the valuation
+date, reporting currency, curves, FX observations, fixings and calibration
+quotes. Pass a scenario view in place of the base market to reprice.
 
-- a cube for each trade;
-- optional adjustments for each netting set;
-- optional aggregated sensitivities, by label.
-
-The high-level engine computes CVA and FVA. DVA is not returned by `run`. To
-compute it, use the lower-level aggregators with explicit own-credit inputs.
+Each trade has a raw exposure cube keyed by its trade identifier. On each path
+the pricer sums trade values within an agreement, applies its margin rules,
+and calculates CVA and FVA. The result contains the adjustments for each
+agreement. Request `Sensitivities` to differentiate the sum of the portfolio's
+adjustments. The keys and raw derivatives in `risk` are aligned. Requesting
+both measures also gives each agreement's contribution in
+`result.agreement_sensitivities`.
+The lower-level DVA aggregator takes explicit own-credit inputs.
 
 ## Prepared execution and market refresh
+
+For repeated calculations on the same claim sets, build an `XvaEngine` with
+`XvaEngine::new(&context, configuration)?` and call `run(&mut netting_sets)`.
+This entry point returns one raw cube per agreement by default.
 
 An `XvaEngine` keeps a compiled path program for supported simulations. The
 first `run` prepares it automatically, even for a small number of paths. You

@@ -11,7 +11,7 @@ use crate::{
     instruments::cashflows::{cashflowtype::CashflowType, leg::Leg},
     time::date::Date,
     utils::errors::{QSError, Result},
-    xva::makecontigentclaim::IntoContingentClaims,
+    xva::{contigentclaim::ContingentClaim, makecontigentclaim::IntoContingentClaims},
 };
 
 /// A fixed-rate versus overnight indexed swap with compounded or simple averaging.
@@ -204,19 +204,9 @@ impl From<OvernightIndexSwapTrade<Recorded>> for OvernightIndexSwapTrade<f64> {
     }
 }
 
-impl OvernightIndexSwapTrade<f64> {
-    /// Decomposes the trade into contingent claims using its instrument identifier.
-    ///
-    /// # Errors
-    /// Returns an error if claim construction fails.
-    pub fn into_contingent_claims(
-        &self,
-    ) -> Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
-        let trade_id = self.instrument().identifier();
-        self.instrument()
-            .legs()
-            .to_vec()
-            .into_contingent_claims(&trade_id)
+impl IntoContingentClaims for OvernightIndexSwapTrade<f64> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.legs().into_contingent_claims(trade_id)
     }
 }
 
@@ -323,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn ois_scalar_and_trade_roundtrip_preserves_overnight_conventions() {
+    fn ois_scalar_and_trade_roundtrip_preserves_overnight_conventions() -> Result<()> {
         let ois = make_ois();
         let date = Date::new(2026, 1, 5);
         let expected_payment = ois.floating_leg().last_payment_date();
@@ -344,6 +334,11 @@ mod tests {
         assert!(coupon.overnight_conventions().is_some());
         assert!((coupon.spread() - 0.001).abs() < 1e-12);
         assert!((coupon.notional() - 1_000_000.0).abs() < 1e-12);
-        assert!(!trade.into_contingent_claims().unwrap().is_empty());
+        let claims = trade.into_contingent_claims("ois-position")?;
+        assert!(!claims.is_empty());
+        assert!(claims
+            .iter()
+            .all(|claim| claim.trade_id() == "ois-position"));
+        Ok(())
     }
 }

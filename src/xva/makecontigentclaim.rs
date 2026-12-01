@@ -307,6 +307,12 @@ impl IntoContingentClaims for Leg<f64> {
 
 impl IntoContingentClaims for Vec<Leg<f64>> {
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.as_slice().into_contingent_claims(trade_id)
+    }
+}
+
+impl IntoContingentClaims for [Leg<f64>] {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let mut claims = Vec::new();
         for leg in self {
             claims.extend(leg.into_contingent_claims(trade_id)?);

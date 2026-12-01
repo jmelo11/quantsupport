@@ -1,64 +1,80 @@
-use std::collections::HashMap;
+//! Prices a USD 10 million receive-fixed, pay-SOFR swap in two forms. The native
+//! swap has two legs. The script emits their net coupon each quarter. Both use
+//! the same market so their payments, present values and curve sensitivities can be compared.
 
-use quantsupport::prelude::*;
-use scripting_examples::{discount_curve, native_swap, pricing_context, reference_date};
+use std::collections::BTreeMap;
+
+use quantsupport::{
+    core::evaluator::Evaluator,
+    prelude::{
+        Date, DiscountedCashflowPricer, EvaluationResults, QSError, Recorded, Request, Result,
+        ScriptedProductPricer, Side, Swap, SwapTrade,
+    },
+};
+use scripting_examples::{discount_curve, native_swap, pricing_context, scripted_swap, simulation};
+
+/// Sums signed, undiscounted USD cashflows by payment date so both trade formats
+/// can be compared coupon by coupon.
+fn net_payments(result: &EvaluationResults) -> Result<BTreeMap<Date, f64>> {
+    let mut amounts = BTreeMap::new();
+    for row in result
+        .cashflows()
+        .ok_or_else(|| QSError::ValueNotSetErr("cashflow report".into()))?
+        .rows()
+    {
+        *amounts.entry(row.payment_date).or_insert(0.0) += row.amount;
+    }
+    Ok(amounts)
+}
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut curve = discount_curve()?;
-
-    // Price the ordinary library swap with the standard cashflow pricer.
+    let context = pricing_context(&discount_curve()?);
+    let mut evaluator = Evaluator::default();
+    // The evaluator selects the pricer by trade type. Zero rate volatility makes
+    // the scripted coupons deterministic, so one path suffices for this comparison.
+    evaluator.register(DiscountedCashflowPricer::<
+        Swap<Recorded>,
+        SwapTrade<Recorded>,
+    >::new());
+    evaluator.register(ScriptedProductPricer::new(simulation(0.0, 1)));
     let native_trade: SwapTrade<Recorded> = native_swap()?.into();
-    let native_results = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new()
-        .evaluate(
-            &native_trade,
-            &[Request::Value, Request::Sensitivities],
-            &pricing_context(&curve),
-        )?;
-    let native_npv = native_results
+    // Value discounts the outstanding coupons to today. Cashflows(true) reports
+    // their signed future amounts in USD. Sensitivities differentiates the PV.
+    let requests = [
+        Request::Value,
+        Request::Sensitivities,
+        Request::Cashflows(true),
+    ];
+    let native_results = evaluator.evaluate(&native_trade, &requests, &context)?;
+    let scripted_results =
+        evaluator.evaluate(&scripted_swap(Side::LongReceive)?, &requests, &context)?;
+    let native_npv = native_results.price().ok_or("missing native swap value")?;
+    let scripted_npv = scripted_results
         .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("native swap NPV".to_string()))?;
+        .ok_or("missing scripted swap value")?;
     let native_sensitivities = native_results
         .sensitivities()
-        .ok_or_else(|| QSError::ValueNotSetErr("native swap sensitivities".to_string()))?;
-
-    // Price the equivalent script with the same curve through the LGM market model.
-    // Zero volatility makes this an exact representation comparison rather than
-    // a Monte Carlo convergence test.
-    Recording::start();
-    curve.register_pillars();
-    let rate_model = LgmRateModel::new(Recorded::scalar(0.03), Recorded::zero(), &curve);
-    let mut model = LgmMarketModel::new(
-        Currency::USD,
-        MarketIndex::SOFR,
-        reference_date(),
-        DayCounter::Actual360,
-    )
-    .with_n_paths(1)
-    .with_seed(42);
-    model.add_curve_model(MarketIndex::SOFR, rate_model);
-
-    let script = ScriptEngine::new(
-        scripting_examples::scripted_swap_events()?,
-        reference_date(),
-        Currency::USD,
-        MarketIndex::SOFR,
-    )?;
-    let script_results = script.evaluate(&mut model, Some("swap"))?;
-    let scripted_npv = *script_results
-        .get("swap")
-        .ok_or_else(|| QSError::ValueNotSetErr("scripted swap NPV".to_string()))?;
-    let scripted_sensitivities: HashMap<String, f64> = curve
-        .pillars()
-        .ok_or_else(|| QSError::ValueNotSetErr("scripted curve pillars".to_string()))?
-        .into_iter()
-        .map(|(label, pillar)| {
-            pillar
-                .derivative()
-                .map(|derivative| (label, derivative.value()))
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-    Recording::stop();
-
+        .ok_or("missing native swap risk")?;
+    let script_risk = scripted_results
+        .sensitivities()
+        .ok_or("missing scripted swap risk")?;
+    // Each label identifies one SOFR discount factor. Match by label so both
+    // sides of a comparison always refer to the same curve input.
+    let scripted_sensitivities: BTreeMap<_, _> = script_risk
+        .instrument_keys()
+        .iter()
+        .cloned()
+        .zip(script_risk.exposure().iter().copied())
+        .collect();
+    let native_payments = net_payments(&native_results)?;
+    let scripted_payments = net_payments(&scripted_results)?;
+    if native_payments.keys().ne(scripted_payments.keys())
+        || native_payments
+            .iter()
+            .any(|(date, amount)| (amount - scripted_payments[date]).abs() > 1e-8)
+    {
+        return Err("dated swap payments differ".into());
+    }
     let difference = (native_npv - scripted_npv).abs();
     println!("Native swap NPV:     {native_npv:.8}");
     println!("Scripted swap NPV:   {scripted_npv:.8}");

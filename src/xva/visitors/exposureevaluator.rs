@@ -9,7 +9,7 @@
 //!   plus XVA values and sensitivities.
 
 use crate::{
-    ad::{scalar::Scalar, Recorded, Recording},
+    ad::{scalar::Scalar, Recorded, Recording, RecordingScope},
     math::solvers::solvertraits::Matrix,
     time::date::Date,
     utils::errors::{QSError, Result},
@@ -21,7 +21,10 @@ use crate::{
     },
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use std::{collections::HashMap, hash::BuildHasher};
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::BuildHasher,
+};
 
 #[cfg(feature = "plot")]
 use crate::utils::plot::Plot;
@@ -129,6 +132,82 @@ pub struct XvaValue {
     pub value: f64,
 }
 
+/// Selects which positions are summed into each raw exposure cube.
+/// Adjustments always use the complete netting agreement.
+#[derive(Clone, Copy, Default)]
+pub enum CubeGrouping {
+    /// A cube for each netting agreement.
+    #[default]
+    NettingSet,
+    /// A cube for each distinct trade identifier.
+    Trade,
+}
+
+impl CubeGrouping {
+    /// Returns the reporting identifier of a claim under this grouping.
+    #[must_use]
+    pub fn identifier<'a>(self, agreement: &'a str, claim: &'a ContingentClaim) -> &'a str {
+        match self {
+            Self::NettingSet => agreement,
+            Self::Trade => claim.trade_id(),
+        }
+    }
+
+    /// Returns sorted cube identifiers and their positions in the result.
+    #[must_use]
+    pub fn layout<H: BuildHasher>(
+        self,
+        agreements: &HashMap<String, &[ContingentClaim], H>,
+    ) -> (Vec<String>, HashMap<String, usize>) {
+        let mut ids: Vec<String> = match self {
+            Self::NettingSet => agreements.keys().cloned().collect(),
+            Self::Trade => agreements
+                .values()
+                .flat_map(|claims| claims.iter().map(|claim| claim.trade_id().to_owned()))
+                .collect(),
+        };
+        ids.sort();
+        ids.dedup();
+        let indices = ids
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect();
+        (ids, indices)
+    }
+}
+
+/// Selects raw exposure cubes and first-order adjustment derivatives for one run.
+#[derive(Clone, Copy)]
+pub struct ExposureOutputs {
+    /// Groups the raw path values, or omits their storage when only risk is requested.
+    pub cubes: Option<CubeGrouping>,
+    /// Whether to differentiate the combined adjustments.
+    pub sensitivities: bool,
+}
+
+impl From<CubeGrouping> for ExposureOutputs {
+    fn from(cubes: CubeGrouping) -> Self {
+        Self {
+            cubes: Some(cubes),
+            sensitivities: true,
+        }
+    }
+}
+
+impl ExposureOutputs {
+    /// Returns the cube identifiers and offsets needed for the selected output.
+    #[must_use]
+    pub fn cube_layout<H: BuildHasher>(
+        self,
+        agreements: &HashMap<String, &[ContingentClaim], H>,
+    ) -> (Vec<String>, HashMap<String, usize>) {
+        self.cubes
+            .map_or_else(Default::default, |group| group.layout(agreements))
+    }
+}
+
 /// Result of an exposure evaluation.
 pub struct ExposureResult {
     /// Raw NPV cubes, before variation margin. XVA values use net-of-margin
@@ -140,6 +219,9 @@ pub struct ExposureResult {
     /// Raw adjustment derivatives, populated by [`evaluate_with_xva`] and
     /// [`evaluate_with_margin`], absent for cube-only evaluation.
     pub sensitivities: Option<Vec<(String, f64)>>,
+    /// Raw derivatives of each agreement's combined adjustments, keyed by agreement
+    /// and market input. Populated by the portfolio pricer.
+    pub agreement_sensitivities: Option<BTreeMap<String, BTreeMap<String, f64>>>,
 }
 
 /// Monte Carlo exposure evaluator.
@@ -239,6 +321,7 @@ impl<'a, T: Scalar + 'static> ExposureEvaluator<'a, T> {
             cubes,
             xva_values: None,
             sensitivities: None,
+            agreement_sensitivities: None,
         })
     }
 }
@@ -427,11 +510,43 @@ where
     H2: BuildHasher + Sync,
     H3: BuildHasher + Sync,
 {
+    evaluate_grouped_exposure(
+        dates,
+        trades,
+        factories,
+        margins,
+        model_setup,
+        CubeGrouping::NettingSet,
+    )
+}
+
+/// Calculates portfolio adjustments and groups the raw path observations as requested.
+///
+/// # Errors
+/// Propagates errors from model preparation, claim evaluation and aggregation.
+#[allow(clippy::too_many_lines)]
+pub fn evaluate_grouped_exposure<S, H1, H2, H3>(
+    dates: &[Date],
+    trades: &HashMap<String, &[ContingentClaim], H1>,
+    factories: &HashMap<String, Vec<Box<dyn XvaAggregatorFactory>>, H2>,
+    margins: &HashMap<String, VariationMarginSimulation, H3>,
+    model_setup: &S,
+    outputs: impl Into<ExposureOutputs>,
+) -> Result<ExposureResult>
+where
+    S: XvaModelSetup,
+    H1: BuildHasher + Sync,
+    H2: BuildHasher + Sync,
+    H3: BuildHasher + Sync,
+{
     let n_paths = model_setup.n_paths();
     let n_dates = dates.len();
     let mut ns_ids: Vec<String> = trades.keys().cloned().collect();
     ns_ids.sort();
     let ns_ids = &ns_ids;
+    let outputs = outputs.into();
+    let (cube_ids, indices) = outputs.cube_layout(trades);
+    let indices = &indices;
 
     // Per-netting-set factory slices, aligned with `ns_ids`.
     let ns_factories: Vec<&[Box<dyn XvaAggregatorFactory>]> = ns_ids
@@ -440,7 +555,7 @@ where
         .collect();
     let ns_factories = &ns_factories;
 
-    let active_claims_by_date: Vec<Vec<(usize, &ContingentClaim)>> = dates
+    let active_claims_by_date: Vec<Vec<(usize, Option<usize>, &ContingentClaim)>> = dates
         .iter()
         .map(|eval_date| {
             ns_ids
@@ -450,7 +565,15 @@ where
                     trades[ns_id.as_str()]
                         .iter()
                         .filter(move |claim| claim.payment_date() > *eval_date)
-                        .map(move |claim| (ns_index, claim))
+                        .map(move |claim| {
+                            (
+                                ns_index,
+                                outputs
+                                    .cubes
+                                    .map(|group| indices[group.identifier(ns_id, claim)]),
+                                claim,
+                            )
+                        })
                 })
                 .collect()
         })
@@ -473,8 +596,10 @@ where
     let chunk_results: Vec<ChunkResult> = chunks
         .into_par_iter()
         .map(|(start, end)| -> Result<ChunkResult> {
-            Recording::clear();
-            Recording::start();
+            let _scope = RecordingScope::new();
+            if outputs.sensitivities {
+                Recording::start();
+            }
 
             model_setup.with_model(dates, &mut |model, model_leaves| {
                 // Per-netting-set aggregator bundles (pre-mark leaves).
@@ -491,7 +616,7 @@ where
 
                 let mut xva_accums: Vec<Vec<f64>> =
                     bundles.iter().map(|b| vec![0.0_f64; b.len()]).collect();
-                let mut cubes: Vec<Vec<Vec<f64>>> = ns_ids
+                let mut cubes: Vec<Vec<Vec<f64>>> = cube_ids
                     .iter()
                     .map(|_| Vec::with_capacity(end - start))
                     .collect();
@@ -502,22 +627,25 @@ where
                     let scenario = model.generate_path(i)?;
                     let mut total = Recorded::zero();
                     let mut ns_npvs = vec![vec![Recorded::zero(); n_dates]; ns_ids.len()];
-                    let mut ns_npvs_f64 = vec![vec![0.0_f64; n_dates]; ns_ids.len()];
+                    let mut cube_npvs = vec![vec![0.0_f64; n_dates]; cube_ids.len()];
 
                     for (date_index, active_claims) in active_claims_by_date.iter().enumerate() {
                         let date_responses = &scenario[date_index];
-                        for &(ns_index, claim) in active_claims {
+                        for &(ns_index, cube_index, claim) in active_claims {
                             let value =
                                 claim.evaluate_recorded(dates[date_index], date_responses)?;
                             ns_npvs[ns_index][date_index] =
                                 ns_npvs[ns_index][date_index].add_val(value);
-                            ns_npvs_f64[ns_index][date_index] += value.value();
+                            if let Some(index) = cube_index {
+                                cube_npvs[index][date_index] += value.value();
+                            }
                         }
                     }
 
+                    for (cube, path) in cubes.iter_mut().zip(cube_npvs) {
+                        cube.push(path);
+                    }
                     for (ns, npvs) in ns_npvs.iter().enumerate() {
-                        cubes[ns].push(ns_npvs_f64[ns].clone());
-
                         let adjusted = margins
                             .get(&ns_ids[ns])
                             .map(|margin| margin.adjust_path(npvs, &scenario))
@@ -528,11 +656,13 @@ where
                         for (a, bundle) in bundles[ns].iter().enumerate() {
                             let c_p = bundle.aggregator.aggregate_path(exposures, dates);
                             xva_accums[ns][a] += c_p.value();
-                            total = total.add_val(c_p);
+                            if outputs.sensitivities {
+                                total = total.add_val(c_p);
+                            }
                         }
                     }
 
-                    if total.is_recorded() {
+                    if outputs.sensitivities && total.is_recorded() {
                         total.differentiate_accumulating()?;
                     }
                 }
@@ -540,16 +670,18 @@ where
                 Recording::release_checkpoint();
 
                 let mut sensitivities = Vec::new();
-                for (label, leaf) in model_leaves {
-                    if let Ok(adj) = leaf.derivative() {
-                        sensitivities.push((label.clone(), adj.value()));
+                if outputs.sensitivities {
+                    for (label, leaf) in model_leaves {
+                        if let Ok(adj) = leaf.derivative() {
+                            sensitivities.push((label.clone(), adj.value()));
+                        }
                     }
-                }
-                for (ns_id, ns_bundles) in ns_ids.iter().zip(&bundles) {
-                    for bundle in ns_bundles {
-                        for (label, leaf) in &bundle.leaves {
-                            if let Ok(adj) = leaf.derivative() {
-                                sensitivities.push((format!("{ns_id}.{label}"), adj.value()));
+                    for (ns_id, ns_bundles) in ns_ids.iter().zip(&bundles) {
+                        for bundle in ns_bundles {
+                            for (label, leaf) in &bundle.leaves {
+                                if let Ok(adj) = leaf.derivative() {
+                                    sensitivities.push((format!("{ns_id}.{label}"), adj.value()));
+                                }
                             }
                         }
                     }
@@ -564,7 +696,14 @@ where
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let result = reduce_chunk_results(&chunk_results, ns_ids, ns_factories, dates);
+    let result = reduce_chunk_results(
+        &chunk_results,
+        ns_ids,
+        ns_factories,
+        dates,
+        &cube_ids,
+        outputs.sensitivities,
+    );
 
     Ok(result)
 }
@@ -575,13 +714,15 @@ fn reduce_chunk_results(
     ns_ids: &[String],
     ns_factories: &[&[Box<dyn XvaAggregatorFactory>]],
     dates: &[Date],
+    cube_ids: &[String],
+    with_sensitivities: bool,
 ) -> ExposureResult {
     let mut total_xva: Vec<Vec<f64>> = ns_factories
         .iter()
         .map(|fs| vec![0.0_f64; fs.len()])
         .collect();
     let mut sens_map: HashMap<String, f64> = HashMap::new();
-    let mut merged_cubes: Vec<Vec<Vec<f64>>> = ns_ids.iter().map(|_| Vec::new()).collect();
+    let mut merged_cubes: Vec<Vec<Vec<f64>>> = cube_ids.iter().map(|_| Vec::new()).collect();
 
     for chunk in chunk_results {
         for (totals, accums) in total_xva.iter_mut().zip(&chunk.xva_accums) {
@@ -615,7 +756,7 @@ fn reduce_chunk_results(
 
     let sensitivities: Vec<(String, f64)> = sens_map.into_iter().collect();
 
-    let cubes = ns_ids
+    let cubes = cube_ids
         .iter()
         .cloned()
         .zip(merged_cubes)
@@ -629,7 +770,8 @@ fn reduce_chunk_results(
     ExposureResult {
         cubes,
         xva_values: Some(xva_values),
-        sensitivities: Some(sensitivities),
+        sensitivities: with_sensitivities.then_some(sensitivities),
+        agreement_sensitivities: None,
     }
 }
 
@@ -809,6 +951,7 @@ mod tests {
         },
         xva::{
             aggregator::{CvaAggregator, CvaFactory, XvaAggregator, XvaAggregatorFactory},
+            makecontigentclaim::IntoContingentClaims,
             nettingset::NettingSet,
             visitors::preprocessorexecutor::PreprocessorExecutor,
         },
@@ -1016,7 +1159,7 @@ mod tests {
             .build()
             .unwrap();
         let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
-        let claims = irs_trade.into_contingent_claims().unwrap();
+        let claims = irs_trade.into_contingent_claims("USD_IRS_5Y").unwrap();
 
         let discount_policy = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
         let mut ns = NettingSet::new(claims, Box::new(discount_policy));
