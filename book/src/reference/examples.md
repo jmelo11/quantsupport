@@ -24,6 +24,9 @@ The product examples cover valuation and quoting for each product family:
 
 - `cargo run -p volatilitysurface` builds and queries an implied-volatility
   grid.
+- `cargo run -p sabr` builds a SABR swaption cube from ATM volatility,
+  \\(\rho\\), and \\(\nu\\) quotes, prints a smile, and reports the risk of a
+  swaption to each quote.
 - `cargo run -p hullwhite` calibrates model volatility, reports fit quality for
   each instrument, and generates paths.
 - `cargo run -p pfe` computes claim-based exposure.

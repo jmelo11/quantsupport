@@ -36,6 +36,13 @@ The collateral curve can be calibrated from FX forward quotes and
 cross-currency swaps. An FX store supplies the spot rate used for the starting
 notionals.
 
+When no cross-currency basis is available, assume a zero basis instead. Call
+`with_collateral_curve(Currency::EUR, MarketIndex::ESTR)` on the CSA policy:
+EUR payments are then discounted on the €STR OIS curve. That curve is
+bootstrapped from its own `OIS_EUR_ESTR_...` and `FixedRateDeposit_EUR_ESTR_...`
+quotes and discounts itself, so you do not configure a `Collateral(EUR, USD)`
+curve. FX forwards and FX options then use the €STR curve for the EUR leg.
+
 Under this policy, a CLP payment converted to USD contributes
 
 \\[

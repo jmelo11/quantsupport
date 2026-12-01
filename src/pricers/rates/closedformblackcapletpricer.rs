@@ -16,18 +16,25 @@ use crate::{
         trade::Trade,
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
-    models::utils::{black_call_ad, black_put_ad},
+    models::utils::forward_option_price,
     utils::errors::{QSError, Result},
-    volatility::volatilityindexing::Strike,
+    volatility::volatilityindexing::{Strike, VolatilityType},
 };
 use std::collections::HashSet;
 
-/// Prices a caplet or floorlet using the Black (log-normal) model.
+/// Prices a caplet or floorlet with the Black or Bachelier formula.
 ///
 /// The projection curve is selected by the caplet's market index. Accrual and
 /// forward-rate conventions come from that index's `rate_index_details()`,
 /// not from a separately supplied coupon rate definition. Rates and strikes
-/// are decimals; Black volatility is annualized relative volatility.
+/// are decimals.
+///
+/// The surface's volatility type selects the formula: a Black surface uses
+/// Black-76 with annualized relative volatility, applied to the forward and
+/// strike displaced by the surface's shift (zero unless it is a shifted SABR
+/// surface); a Normal surface uses Bachelier with absolute volatility. The
+/// volatility is queried with the projected forward, so SABR smiles move
+/// with the curve.
 ///
 /// Option time runs from the evaluation date to fixing. Historical observations
 /// determine fixed-but-unpaid payoffs; payments before evaluation are settled.
@@ -176,27 +183,28 @@ impl HandleValue<CapletFloorletTrade, BlackCapletState> for ClosedFormBlackCaple
             .curve()
             .discount_factor(payment_date)?;
 
-        let vol = if tau <= 0.0 {
-            Recorded::zero()
+        // The surface's convention selects Black (optionally shifted) or Bachelier.
+        let (vol, volatility_type, shift) = if tau <= 0.0 {
+            (Recorded::zero(), VolatilityType::Black, 0.0)
         } else {
-            state
-                .get_volatility_surface_element(&index)?
-                .surface()
-                .volatility_from_date(fixing_date, effective_strike)?
+            let element = state.get_volatility_surface_element(&index)?;
+            let surface = element.surface();
+            (
+                surface.volatility_with_forward(fixing_date, effective_strike, fwd)?,
+                surface.volatility_type(),
+                surface.volatility_shift(),
+            )
         };
 
-        let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-            let payoff: Recorded = match caplet.payoff_type() {
-                CapletFloorletType::Caplet => fwd - effective_strike,
-                CapletFloorletType::Floorlet => Recorded::from(effective_strike) - fwd,
-            };
-            payoff.max(Recorded::zero())
-        } else {
-            match caplet.payoff_type() {
-                CapletFloorletType::Caplet => black_call_ad(fwd, effective_strike, vol, tau)?,
-                CapletFloorletType::Floorlet => black_put_ad(fwd, effective_strike, vol, tau)?,
-            }
-        };
+        let undiscounted = forward_option_price(
+            matches!(caplet.payoff_type(), CapletFloorletType::Caplet),
+            fwd,
+            effective_strike,
+            vol,
+            tau,
+            &volatility_type,
+            shift,
+        )?;
 
         let value: Recorded = df_pay * undiscounted * yf * trade.notional();
         let source = Discountable::currency(caplet);
@@ -426,8 +434,13 @@ mod tests {
         instruments::rates::capletfloorlet::{
             CapletFloorlet, CapletFloorletTrade, CapletFloorletType,
         },
+        math::interpolation::extrapolation::ExtrapolationPolicy,
         math::probability::normcdf::norm_cdf,
         pricers::rates::closedformblackcapletpricer::ClosedFormBlackCapletPricer,
+        quotes::{
+            quote::{Level, Quote, QuoteLevels},
+            quotestore::QuoteStore,
+        },
         rates::{
             compounding::Compounding,
             interestrate::RateDefinition,
@@ -440,8 +453,11 @@ mod tests {
         utils::errors::{QSError, Result},
         volatility::{
             interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            smilemodel::{SabrSmileConfiguration, SmileModel},
             volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
             volatilitysurface::VolatilitySurface,
+            volatilitysurfacebuilder::VolatilitySurfaceBuilder,
+            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
         },
     };
 
@@ -1189,6 +1205,88 @@ mod tests {
             assert!(price > prev, "caplet price must increase in vol");
             prev = price;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn normal_sabr_surface_prices_atm_caplet_with_bachelier() -> Result<()> {
+        let trade_date = Date::new(2025, 1, 2);
+        let start_date = trade_date + Period::new(1, TimeUnit::Years);
+        let end_date = start_date + Period::new(6, TimeUnit::Months);
+        let index = MarketIndex::EURIBOR6m;
+        let curve = FlatForwardTermStructure::new(
+            trade_date,
+            Recorded::from(0.025),
+            RateDefinition::default(),
+        )
+        .with_pillar_label("EURIBOR6m_flat".into());
+        let mut quotes = QuoteStore::new(trade_date);
+        let nodes = [
+            (
+                "CapletFloorlet_EUR_EURIBOR6m_6M_1Y_ATM_Straddle_Normal",
+                0.0095,
+            ),
+            ("SabrRho_CapletFloorlet_EUR_EURIBOR6m_6M_1Y", -0.1),
+            ("SabrNu_CapletFloorlet_EUR_EURIBOR6m_6M_1Y", 0.5),
+        ];
+        for (identifier, value) in nodes {
+            quotes.add_quote(Quote::new(
+                identifier.parse()?,
+                QuoteLevels::with_mid(value),
+            ));
+        }
+        let configuration = VolatilitySurfaceConfiguration::new(
+            index.clone(),
+            VolatilityType::Normal,
+            SmileType::Strike,
+            nodes
+                .iter()
+                .map(|(identifier, _)| (*identifier).to_string())
+                .collect(),
+        )
+        .with_smile_model(SmileModel::Sabr(SabrSmileConfiguration::new(0.0)?))
+        .with_extrapolation_policy(ExtrapolationPolicy::Flat);
+        let mut elements = ConstructedElementStore::default();
+        elements
+            .volatility_surfaces_mut()
+            .extend(VolatilitySurfaceBuilder::new(vec![configuration]).build(&quotes, Level::Mid)?);
+        elements.discount_curves_mut().insert(
+            index.clone(),
+            DiscountCurveElement::new(index.clone(), Rc::new(RefCell::new(curve.clone()))),
+        );
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: trade_date,
+            market_data: MarketData::new(HashMap::new(), elements),
+        };
+        let caplet = CapletFloorlet::new(
+            "EURIBOR6M_ATM".into(),
+            index.clone(),
+            Currency::EUR,
+            start_date,
+            start_date,
+            end_date,
+            end_date,
+            CapletFloorletType::Caplet,
+            Strike::Atm,
+        );
+        let notional = 1_000_000.0;
+        let trade = CapletFloorletTrade::new(caplet, trade_date, notional, Side::LongReceive);
+        let price = ClosedFormBlackCapletPricer::new()
+            .evaluate(&trade, &[Request::Value], &provider)?
+            .price()
+            .ok_or_else(|| QSError::UnexpectedErr("Missing price".into()))?;
+        let day_counter = index.rate_index_details()?.rate_definition().day_counter();
+        let tau = day_counter.year_fraction(trade_date, start_date);
+        let accrual = day_counter.year_fraction(start_date, end_date);
+        let expected = notional
+            * accrual
+            * curve.discount_factor(end_date)?.value()
+            * 0.0095
+            * (tau / (2.0 * std::f64::consts::PI)).sqrt();
+        assert!(
+            (price - expected).abs() < 1e-8 * expected,
+            "{price} != {expected}"
+        );
         Ok(())
     }
 }

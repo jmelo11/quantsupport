@@ -1,10 +1,6 @@
-use std::collections::HashMap;
-
 use crate::{
     core::{
-        collateral::{
-            DiscountPolicy, Discountable, FixedIncomeDiscountPolicy, SingleCurveCSADiscountPolicy,
-        },
+        collateral::{DiscountPolicy, FixedIncomeDiscountPolicy, SingleCurveCSADiscountPolicy},
         instrument::AssetClass,
     },
     currencies::currency::Currency,
@@ -17,9 +13,6 @@ use crate::{
 pub struct BootstrapDiscountPolicy {
     fixed_income_discount_policy: FixedIncomeDiscountPolicy,
     csa_discount_policy: SingleCurveCSADiscountPolicy,
-    /// Per-currency overrides: maps a leg currency to a specific collateral
-    /// curve index instead of the default CSA.
-    collateral_overrides: HashMap<Currency, MarketIndex>,
 }
 
 impl BootstrapDiscountPolicy {
@@ -28,10 +21,16 @@ impl BootstrapDiscountPolicy {
     /// `csa_index` and `csa_currency` describe the primary collateral curve.
     #[must_use]
     pub fn new(csa_index: MarketIndex, csa_currency: Currency) -> Self {
+        Self::from_csa_policy(SingleCurveCSADiscountPolicy::new(csa_index, csa_currency))
+    }
+
+    /// Creates a bootstrap policy that discounts swap and FX legs with `policy`,
+    /// including its per-currency collateral curves.
+    #[must_use]
+    pub fn from_csa_policy(policy: SingleCurveCSADiscountPolicy) -> Self {
         Self {
             fixed_income_discount_policy: FixedIncomeDiscountPolicy::new(true),
-            csa_discount_policy: SingleCurveCSADiscountPolicy::new(csa_index, csa_currency),
-            collateral_overrides: HashMap::new(),
+            csa_discount_policy: policy,
         }
     }
 
@@ -66,32 +65,13 @@ impl BootstrapDiscountPolicy {
     }
 
     /// Resolves the discount curve index for a given currency under the FX
-    /// asset class. Uses collateral overrides first, then falls back to the
-    /// CSA policy.
+    /// asset class, using the CSA policy and its per-currency collateral curves.
     ///
     /// # Errors
-    /// Returns an error if the currency is not supported or if the appropriate discount index
-    /// cannot be resolved based on the policy configuration.
+    /// Kept fallible for callers that propagate policy resolution failures.
     pub fn discount_index_for_currency(&self, currency: Currency) -> Result<MarketIndex> {
-        if let Some(idx) = self.collateral_overrides.get(&currency) {
-            return Ok(idx.clone());
-        }
-        self.csa_discount_policy
-            .accept(&CurrencyDiscountable { currency })
-    }
-}
-
-/// Lightweight [`Discountable`] wrapper for resolving discount curves by currency.
-struct CurrencyDiscountable {
-    currency: Currency,
-}
-
-impl Discountable for CurrencyDiscountable {
-    fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
-    }
-
-    fn currency(&self) -> Currency {
-        self.currency
+        Ok(self
+            .csa_discount_policy
+            .discount_index_for_currency(currency))
     }
 }

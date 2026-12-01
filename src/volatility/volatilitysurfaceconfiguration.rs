@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     indices::marketindex::MarketIndex,
     math::interpolation::extrapolation::ExtrapolationPolicy,
-    volatility::volatilityindexing::{SmileType, VolatilityType},
+    volatility::{
+        smilemodel::SmileModel,
+        volatilityindexing::{SmileType, VolatilityType},
+    },
 };
 
 /// JSON-serializable specification for building a 2-D volatility surface
@@ -19,6 +22,8 @@ pub struct VolatilitySurfaceConfiguration {
     quotes: Vec<String>,
     #[serde(default)]
     extrapolation_policy: ExtrapolationPolicy,
+    #[serde(default)]
+    smile_model: SmileModel,
 }
 
 /// Uses Black volatility when configuration omits its volatility convention.
@@ -52,6 +57,7 @@ impl VolatilitySurfaceConfiguration {
             smile_type,
             quotes,
             extrapolation_policy: ExtrapolationPolicy::Reject,
+            smile_model: SmileModel::Interpolated,
         }
     }
 
@@ -60,6 +66,23 @@ impl VolatilitySurfaceConfiguration {
     pub const fn with_extrapolation_policy(mut self, policy: ExtrapolationPolicy) -> Self {
         self.extrapolation_policy = policy;
         self
+    }
+
+    /// Selects how the surface turns its quotes into a smile.
+    ///
+    /// With [`SmileModel::Sabr`], the quotes are an ATM volatility plus
+    /// `SabrRho`/`SabrNu` parameter quotes at each node, and the extrapolation
+    /// policy applies to the parameter interpolation across nodes.
+    #[must_use]
+    pub const fn with_smile_model(mut self, smile_model: SmileModel) -> Self {
+        self.smile_model = smile_model;
+        self
+    }
+
+    /// Returns the smile model; defaults to [`SmileModel::Interpolated`].
+    #[must_use]
+    pub const fn smile_model(&self) -> &SmileModel {
+        &self.smile_model
     }
 
     /// Returns the extrapolation policy; defaults to `Reject`.

@@ -66,8 +66,7 @@ impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
             .values()
             .next()
             .ok_or_else(|| QSError::InvalidValueErr("No curves for implied quotation".into()))?;
-        let policy =
-            BootstrapDiscountPolicy::new(context.base_index().clone(), context.base_currency());
+        let policy = BootstrapDiscountPolicy::from_csa_policy(context.csa_policy());
         let step = BootstrapStep::new(trial, &snapshots, &policy, context.fx_store())
             .with_fixing_store(Some(context.fixing_store()));
         let evaluator = BootstrapStepEvaluation::new(&step);

@@ -8,6 +8,7 @@ members = [
     "examples/valuation/loans",
     "examples/sensitivity",
     "examples/volatilitysurface",
+    "examples/sabr",
     "examples/hullwhite",
     "examples/pfe",
     "examples/cva",

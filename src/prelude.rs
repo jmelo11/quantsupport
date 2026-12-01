@@ -198,6 +198,7 @@ pub use crate::{
         rates::{
             closedformblackcapletpricer::ClosedFormBlackCapletPricer,
             closedformblackcappricer::ClosedFormBlackCapPricer,
+            closedformblackswaptionpricer::ClosedFormBlackSwaptionPricer,
             closedformhullwhiteswaptionpricer::ClosedFormHullWhiteSwaptionPricer,
             ratefuturespricer::RateFuturesPricer,
         },
@@ -207,7 +208,7 @@ pub use crate::{
         fxstore::{FxRateRecord, FxStore},
         quote::{
             BondCalibrationStrategy, FxForwardCalibrationStrategy, Level, Quote, QuoteDetails,
-            QuoteInstrument, QuoteLevels,
+            QuoteInstrument, QuoteLevels, SabrParameter,
         },
         quoteselector::QuoteSelector,
         quotestore::{QuoteRecord, QuoteStore, QuoteStoreRecords},
@@ -266,6 +267,11 @@ pub use crate::{
         interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
         modelcalibration::{CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration},
         orientedfxvolsurface::OrientedFxVolSurface,
+        sabr::{SabrParameters, SabrShape},
+        sabrnode::SabrNode,
+        sabrvolatilitycube::SabrVolatilityCube,
+        sabrvolatilitysurface::SabrVolatilitySurface,
+        smilemodel::{SabrSmileConfiguration, SmileModel},
         volatilitycube::VolatilityCube,
         volatilitycubebuilder::VolatilityCubeBuilder,
         volatilitycubeconfiguration::VolatilityCubeConfiguration,

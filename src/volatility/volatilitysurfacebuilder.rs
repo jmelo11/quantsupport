@@ -2,24 +2,38 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
     ad::Recorded,
-    core::elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+    core::{
+        elements::volatilitysurfaceelement::{
+            ADVolatilitySurfaceElement, VolatilitySurfaceElement,
+        },
+        marketdatahandling::constructedelementstore::SharedElement,
+    },
     indices::marketindex::MarketIndex,
     quotes::{quote::Level, quoteselector::QuoteSelector},
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
-        interpolatedvolatilitysurface::InterpolatedVolatilitySurface, volatilityindexing::F64Key,
+        interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+        sabrnodequotes::collect_sabr_nodes,
+        sabrvolatilitysurface::SabrVolatilitySurface,
+        smilemodel::{SabrSmileConfiguration, SmileModel},
+        volatilityindexing::{F64Key, SmileType},
         volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Stateless builder that constructs [`InterpolatedVolatilitySurface`]
-/// instances from [`VolatilitySurfaceConfiguration`] specs and a quote store.
+/// Stateless builder that constructs volatility surfaces from
+/// [`VolatilitySurfaceConfiguration`] specs and a quote store.
 ///
-/// Node coordinates use `quote.strike().resolve(0.0)`: ATM maps to zero and
-/// relative strikes to their payload. No forward-dependent coordinate
-/// conversion is performed from the configured smile metadata.
+/// With [`SmileModel::Interpolated`] it builds an
+/// [`InterpolatedVolatilitySurface`]. Node coordinates use
+/// `quote.strike().resolve(0.0)`: ATM maps to zero and relative strikes to
+/// their payload. No forward-dependent coordinate conversion is performed
+/// from the configured smile metadata.
+///
+/// With [`SmileModel::Sabr`] it builds a [`SabrVolatilitySurface`] from an
+/// ATM volatility and `SabrRho`/`SabrNu` quotes at each expiry.
 pub struct VolatilitySurfaceBuilder {
     specs: Vec<VolatilitySurfaceConfiguration>,
 }
@@ -48,21 +62,33 @@ impl VolatilitySurfaceBuilder {
         let mut surfaces = HashMap::new();
 
         for spec in &self.specs {
-            let (surface, labels) = self
-                .build_one(spec, selector, level, reference_date)
-                .map_err(|error| {
-                    error.context(format!(
-                        "building volatility surface {}",
-                        spec.market_index()
-                    ))
-                })?;
-            let surface = surface
-                .with_labels(&labels)
-                .with_calibration_instrument_ids(&labels);
-            let element = VolatilitySurfaceElement::new(
-                spec.market_index().clone(),
-                Rc::new(RefCell::new(surface)),
-            );
+            let surface: SharedElement<dyn ADVolatilitySurfaceElement> = match spec.smile_model() {
+                SmileModel::Interpolated => {
+                    self.build_one(spec, selector, level, reference_date).map(
+                        |(surface, labels)| -> SharedElement<dyn ADVolatilitySurfaceElement> {
+                            Rc::new(RefCell::new(
+                                surface
+                                    .with_labels(&labels)
+                                    .with_calibration_instrument_ids(&labels),
+                            ))
+                        },
+                    )
+                }
+                SmileModel::Sabr(configuration) => {
+                    build_sabr(spec, configuration, selector, level, reference_date).map(
+                        |surface| -> SharedElement<dyn ADVolatilitySurfaceElement> {
+                            Rc::new(RefCell::new(surface))
+                        },
+                    )
+                }
+            }
+            .map_err(|error| {
+                error.context(format!(
+                    "building volatility surface {}",
+                    spec.market_index()
+                ))
+            })?;
+            let element = VolatilitySurfaceElement::new(spec.market_index().clone(), surface);
             if surfaces
                 .insert(spec.market_index().clone(), element)
                 .is_some()
@@ -163,6 +189,48 @@ impl VolatilitySurfaceBuilder {
 
         Ok((surface, labels))
     }
+}
+
+/// Builds a SABR surface from an ATM volatility, `ρ` and `ν` per expiry.
+fn build_sabr(
+    spec: &VolatilitySurfaceConfiguration,
+    configuration: &SabrSmileConfiguration,
+    selector: &impl QuoteSelector,
+    level: Level,
+    reference_date: Date,
+) -> Result<SabrVolatilitySurface<Recorded>> {
+    if spec.smile_type() != SmileType::Strike {
+        return Err(QSError::InvalidValueErr(format!(
+            "SABR surfaces evaluate absolute strikes; configure smile_type Strike, not {:?}",
+            spec.smile_type()
+        )));
+    }
+    let quotes = collect_sabr_nodes(
+        spec.quotes(),
+        selector,
+        level,
+        spec.market_index(),
+        spec.volatility_type(),
+        false,
+    )?;
+    let mut nodes = Vec::with_capacity(quotes.len());
+    let mut labels = Vec::with_capacity(3 * quotes.len());
+    let mut atm_identifiers = Vec::with_capacity(quotes.len());
+    for quote in &quotes {
+        nodes.push((quote.expiry(), quote.node()));
+        labels.extend(quote.labels().iter().cloned());
+        atm_identifiers.push(quote.labels()[0].clone());
+    }
+    Ok(SabrVolatilitySurface::new(
+        reference_date,
+        spec.market_index().clone(),
+        spec.volatility_type().clone(),
+        *configuration,
+        nodes,
+    )?
+    .with_extrapolation_policy(spec.extrapolation_policy())
+    .with_labels(&labels)?
+    .with_calibration_instrument_ids(&atm_identifiers))
 }
 
 #[cfg(test)]

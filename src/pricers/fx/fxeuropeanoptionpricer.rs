@@ -21,8 +21,9 @@ use crate::{
     instruments::{
         equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FxEuropeanOptionTrade,
     },
-    models::brownianmotion::BrownianMotion,
+    models::utils::forward_option_price,
     utils::errors::{QSError, Result},
+    volatility::volatilityindexing::VolatilityType,
 };
 
 /// State struct for storing intermediate values during FX option pricing.
@@ -71,8 +72,11 @@ impl Discountable for CurrencyDiscountable {
 /// Spot/strike are quote currency per base unit; notional is in base units.
 /// The formula above gives quote-currency PV; the policy can select a reporting
 /// currency for value and sensitivities, including spot FX conversion risk.
-/// Expiry time uses the instrument day count from the market evaluation date. Black pricing requires a positive-forward/strike domain;
-/// the volatility surface is not automatically converted from normal quotes.
+/// Expiry time uses the instrument day count from the market evaluation date.
+/// The surface's volatility type selects the formula: Black (on forwards and
+/// strikes displaced by the surface's shift) or Bachelier for Normal
+/// surfaces. The volatility is queried with the Garman-Kohlhagen forward, so
+/// SABR smiles move with spot and rates.
 pub struct FxEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -135,24 +139,21 @@ impl HandleValue<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEuropeanOpt
         let forward: Recorded = spot * df_base / df_quote;
 
         let strike = inst.strike().resolve(forward.value());
-        let vol = if tau <= 0.0 {
-            Recorded::zero()
+        // The surface's convention selects Black (optionally shifted) or Bachelier.
+        let (vol, volatility_type, shift) = if tau <= 0.0 {
+            (Recorded::zero(), VolatilityType::Black, 0.0)
         } else {
-            state
-                .get_fx_volatility_surface(&inst.pair()?)?
-                .volatility_from_date(inst.expiry_date(), strike)?
+            let surface = state.get_fx_volatility_surface(&inst.pair()?)?;
+            (
+                surface.volatility_with_forward(inst.expiry_date(), strike, forward)?,
+                surface.volatility_type(),
+                surface.volatility_shift(),
+            )
         };
 
         let is_call = matches!(inst.option_type(), EuroOptionType::Call);
-        let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-            let payoff: Recorded = match inst.option_type() {
-                EuroOptionType::Call => forward - strike,
-                EuroOptionType::Put => Recorded::from(strike) - forward,
-            };
-            payoff.max(Recorded::zero())
-        } else {
-            BrownianMotion::<Recorded>::closed_form_price(forward, strike, vol, tau, is_call)?
-        };
+        let undiscounted =
+            forward_option_price(is_call, forward, strike, vol, tau, &volatility_type, shift)?;
 
         let notional = Recorded::new(trade.notional());
         let side = Recorded::new(trade.side().sign());
@@ -353,8 +354,14 @@ mod tests {
             equity::equityeuropeanoption::EuroOptionType,
             fx::fxeuropeanoption::{FxEuropeanOption, FxEuropeanOptionTrade},
         },
+        math::interpolation::extrapolation::ExtrapolationPolicy,
+        models::utils::black_call,
         pricers::fx::fxeuropeanoptionpricer::FxEuropeanOptionPricer,
         quotes::fxstore::FxStore,
+        quotes::{
+            quote::{Level, Quote, QuoteLevels},
+            quotestore::QuoteStore,
+        },
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
@@ -363,7 +370,10 @@ mod tests {
         utils::errors::{QSError, Result},
         volatility::{
             interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            smilemodel::{SabrSmileConfiguration, SmileModel},
             volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
+            volatilitysurfacebuilder::VolatilitySurfaceBuilder,
+            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
         },
     };
 
@@ -948,6 +958,143 @@ mod tests {
             "Long + Short should be zero, got {long_price} + {short_price}"
         );
 
+        Ok(())
+    }
+
+    /// Builds a EUR/USD market whose volatility is a SABR (β = 1) surface.
+    fn sabr_fx_market(trade_date: Date, spot: f64) -> Result<MarketData> {
+        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
+        let mut market = setup_fx_option_market_data(
+            trade_date,
+            trade_date + Period::new(1, TimeUnit::Years),
+            &MarketIndex::Other("EUR_DISC".into()),
+            &MarketIndex::Other("USD_DISC".into()),
+            &pair,
+            spot,
+            0.03,
+            0.05,
+            Currency::EUR,
+            Currency::USD,
+        )?;
+        let mut quotes = QuoteStore::new(trade_date);
+        let nodes = [
+            ("FxCall_EURUSD_6M_ATM", 0.09),
+            ("SabrRho_FxOption_EURUSD_6M", -0.2),
+            ("SabrNu_FxOption_EURUSD_6M", 0.8),
+            ("FxCall_EURUSD_1Y_ATM", 0.10),
+            ("SabrRho_FxOption_EURUSD_1Y", -0.3),
+            ("SabrNu_FxOption_EURUSD_1Y", 0.6),
+        ];
+        for (identifier, value) in nodes {
+            quotes.add_quote(Quote::new(
+                identifier.parse()?,
+                QuoteLevels::with_mid(value),
+            ));
+        }
+        let configuration = VolatilitySurfaceConfiguration::new(
+            pair,
+            VolatilityType::Black,
+            SmileType::Strike,
+            nodes
+                .iter()
+                .map(|(identifier, _)| (*identifier).to_string())
+                .collect(),
+        )
+        .with_smile_model(SmileModel::Sabr(SabrSmileConfiguration::new(1.0)?))
+        .with_extrapolation_policy(ExtrapolationPolicy::Flat);
+        let surfaces =
+            VolatilitySurfaceBuilder::new(vec![configuration]).build(&quotes, Level::Mid)?;
+        let mut elements = market.constructed_elements().clone();
+        elements.volatility_surfaces_mut().extend(surfaces);
+        market = MarketData::new(HashMap::new(), elements)
+            .with_fx_store(market.fx_store().cloned().unwrap_or_default());
+        Ok(market)
+    }
+
+    #[test]
+    fn sabr_surface_reprices_atm_for_both_pair_orientations_and_reports_parameter_risk(
+    ) -> Result<()> {
+        let trade_date = Date::new(2025, 1, 2);
+        let expiry_date = trade_date + Period::new(1, TimeUnit::Years);
+        let spot = 1.10;
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: trade_date,
+            market_data: sabr_fx_market(trade_date, spot)?,
+        };
+        let pricer = |base: Currency, quote: Currency| {
+            let mut pricer = FxEuropeanOptionPricer::new();
+            pricer.set_discount_policy(Box::new(FxDiscountPolicy {
+                base_index: MarketIndex::Other("EUR_DISC".into()),
+                base_currency: Currency::EUR,
+                quote_index: MarketIndex::Other("USD_DISC".into()),
+                quote_currency: Currency::USD,
+            }));
+            (pricer, base, quote)
+        };
+        // The test curves use simple ACT/360 rates.
+        let df = |rate: f64| {
+            1.0 / rate.mul_add(
+                DayCounter::Actual360.year_fraction(trade_date, expiry_date),
+                1.0,
+            )
+        };
+        let tau = DayCounter::Actual360.year_fraction(trade_date, expiry_date);
+        for (base, quote, forward) in [
+            (Currency::EUR, Currency::USD, spot * df(0.03) / df(0.05)),
+            (Currency::USD, Currency::EUR, df(0.05) / (spot * df(0.03))),
+        ] {
+            let (pricer, base, quote) = pricer(base, quote);
+            let option = FxEuropeanOption::new(
+                "ATM".to_string(),
+                MarketIndex::FxPair(FxPair::new(base, quote)?),
+                expiry_date,
+                Strike::Atm,
+                EuroOptionType::Call,
+                base,
+                quote,
+                DayCounter::Actual360,
+            );
+            let trade = FxEuropeanOptionTrade::new(option, trade_date, 1.0, Side::LongReceive);
+            let price = pricer
+                .evaluate(&trade, &[Request::Value], &provider)?
+                .price()
+                .ok_or_else(|| QSError::UnexpectedErr("Missing price".into()))?;
+            let quote_rate = if quote == Currency::USD { 0.05 } else { 0.03 };
+            let expected = df(quote_rate) * black_call(forward, forward, 0.10, tau)?;
+            assert!(
+                (price - expected).abs() < 1e-6 * expected,
+                "{price} != {expected}"
+            );
+        }
+
+        let (pricer, base, quote) = pricer(Currency::EUR, Currency::USD);
+        let option = FxEuropeanOption::new(
+            "OTM".to_string(),
+            MarketIndex::FxPair(FxPair::new(base, quote)?),
+            expiry_date,
+            Strike::Absolute(1.30),
+            EuroOptionType::Call,
+            base,
+            quote,
+            DayCounter::Actual360,
+        );
+        let trade = FxEuropeanOptionTrade::new(option, trade_date, 1.0, Side::LongReceive);
+        let results = pricer.evaluate(&trade, &[Request::Sensitivities], &provider)?;
+        let sensitivities = results
+            .sensitivities()
+            .ok_or_else(|| QSError::UnexpectedErr("Missing sensitivities".into()))?;
+        for label in [
+            "FxCall_EURUSD_1Y_ATM",
+            "SabrRho_FxOption_EURUSD_1Y",
+            "SabrNu_FxOption_EURUSD_1Y",
+        ] {
+            let index = sensitivities
+                .instrument_keys()
+                .iter()
+                .position(|key| key == label)
+                .ok_or_else(|| QSError::NotFoundErr(label.into()))?;
+            assert!(sensitivities.exposure()[index].abs() > 1e-6, "{label}");
+        }
         Ok(())
     }
 }

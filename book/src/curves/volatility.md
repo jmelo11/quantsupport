@@ -61,6 +61,82 @@ delta, and moneyness for you. The equity option pricer passes a strike to the
 surface. Configure a surface that uses strikes; the pricer does not solve for
 delta.
 
+## SABR smiles
+
+A surface or cube can describe its smile with the SABR model instead of
+interpolating quoted volatilities. Set `smile_model` in the configuration:
+
+```json
+{
+  "market_index": "SOFR",
+  "volatility_type": "Normal",
+  "smile_type": "Strike",
+  "smile_model": {"Sabr": {"beta": 0.0, "shift": 0.0}},
+  "extrapolation_policy": "Flat",
+  "quotes": [
+    "Swaption_USD_SOFR_1Y_5Y_ATM_Normal",
+    "SabrRho_Swaption_USD_SOFR_1Y_5Y",
+    "SabrNu_Swaption_USD_SOFR_1Y_5Y"
+  ]
+}
+```
+
+`smile_model` defaults to `"Interpolated"`, the quoted-grid behavior described
+above. With `{"Sabr": {...}}`, `beta` is the CEV exponent in \\([0,1]\\) and
+`shift` (default zero) is added to forwards and strikes, which lets shifted
+SABR handle negative rates. Both are shared by every node of the market.
+
+Each node, an expiry for a surface or an expiry and tenor for a cube, needs
+three quotes:
+
+- an ATM volatility, which is the ordinary option quote with an `ATM` strike,
+  such as `Swaption_USD_SOFR_1Y_5Y_ATM_Normal`,
+  `CapletFloorlet_USD_SOFR_3M_1Y_ATM_Straddle_Normal`, or
+  `FxCall_EURUSD_1Y_ATM`;
+- the correlation \\(\rho\\), such as `SabrRho_Swaption_USD_SOFR_1Y_5Y`,
+  `SabrRho_CapletFloorlet_USD_SOFR_3M_1Y`, or `SabrRho_FxOption_EURUSD_1Y`;
+- the volatility of volatility \\(\nu\\), with the same layouts and the
+  `SabrNu` prefix.
+
+The ATM quote uses the configuration's volatility type, so a Normal market
+quotes normal ATM volatilities. The library solves for \\(\alpha\\) so that the
+model reproduces the ATM volatility at the forward of the option being priced.
+You therefore quote the volatility you observe, and the ATM price is matched
+for any curve.
+
+A query interpolates the ATM volatility, \\(\rho\\), and \\(\nu\\) linearly in
+expiry (and tenor for a cube), using the configured extrapolation policy. It
+then evaluates the smile of Hagan et al. (2002) at the requested strike:
+
+- for Black markets, the lognormal implied volatility;
+- for Normal markets, the normal implied volatility. With \\(\beta=0\\) it is
+  \\(\sigma_N=\alpha\\,\zeta/x(\zeta)\\,[1+(2-3\rho^2)\nu^2T/24]\\) with
+  \\(\zeta=\nu(F-K)/\alpha\\), which depends only on \\(K-F\\) and accepts
+  negative rates.
+
+A SABR market evaluates absolute strikes against a forward, so its smile type
+must be `Strike`. The Black cap and caplet pricers, the FX option pricer, and
+the Black swaption pricer pass the forward they compute. A Black SABR market
+with a nonzero shift returns shifted-lognormal volatilities, and these pricers
+apply the Black formula to the shifted forward and strike.
+
+The three quotes of every node are risk pillars, so sensitivity reports show
+the exposure to each ATM volatility, \\(\rho\\), and \\(\nu\\) quote. Curve
+sensitivities include the move of the smile with the forward.
+
+For FX, the surface's market index is the pair, such as `FX:EURUSD`, and
+strikes and forwards are quote currency per unit of base currency. The reverse
+pair can be read from a stored Black SABR surface without shift.
+
+Hull–White calibration and forward-market rolling read volatilities without a
+forward, so they report an error for a SABR market. Use a quoted grid for
+those workflows.
+
+The [`examples/sabr`](https://github.com/jmelo11/quantsupport/tree/main/examples/sabr)
+program builds a SABR swaption cube from these quotes, prints the smile of one
+node, and reports the risk of a swaption to every ATM volatility, \\(\rho\\),
+and \\(\nu\\) quote.
+
 ## Source instruments and risk pillars
 
 Each built volatility object keeps the identifiers of the options it was built
