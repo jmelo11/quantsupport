@@ -10,10 +10,11 @@
 //! Lesniewski and Woodward, "Managing Smile Risk" (Wilmott, 2002), for any
 //! `β ∈ [0, 1]`:
 //!
-//! - [`VolatilityType::Black`] returns the lognormal (Black-76) implied
-//!   volatility, equation (2.17a) of the paper.
-//! - [`VolatilityType::Normal`] returns the normal (Bachelier) implied
-//!   volatility of equation (A.69a), with
+//! - [`VolatilityType::Black`](crate::volatility::volatilityindexing::VolatilityType::Black)
+//!   returns the lognormal (Black-76) implied volatility, equation (2.17a) of
+//!   the paper.
+//! - [`VolatilityType::Normal`](crate::volatility::volatilityindexing::VolatilityType::Normal)
+//!   returns the normal (Bachelier) implied volatility of equation (A.69a), with
 //!   `ζ = ν/α·(F^{1−β} − K^{1−β})/(1 − β)` measured along the CEV backbone
 //!   (`ν/α·ln(F/K)` when `β = 1`). With `β = 0` it reduces to the exact form
 //!   `σ_N = α·ζ/x(ζ)·[1 + (2 − 3ρ²)ν²T/24]` with `ζ = ν(F − K)/α`.
@@ -22,11 +23,12 @@
 //! `K + s`, which admits negative rates. A shifted Black volatility must then
 //! be used with the Black formula on the shifted forward and strike.
 //!
-//! [`SabrShape::alpha_from_atm`] solves for the `α` that reproduces a quoted
-//! at-the-money volatility, so markets can be described by an ATM volatility,
-//! `ρ` and `ν`. All functions are generic over the scalar type, so the
-//! volatility keeps its derivatives with respect to the ATM volatility, `ρ`,
-//! `ν` and the forward when evaluated with [`Recorded`](crate::ad::Recorded).
+//! [`SabrShape::alpha_from_atm`](crate::volatility::sabr::SabrShape::alpha_from_atm)
+//! solves for the `α` that reproduces a quoted at-the-money volatility, so
+//! markets can be described by an ATM volatility, `ρ` and `ν`. All functions
+//! are generic over the scalar type, so the volatility keeps its derivatives
+//! with respect to the ATM volatility, `ρ`, `ν` and the forward when evaluated
+//! with [`Recorded`](crate::ad::Recorded).
 //!
 //! Units: forwards, strikes and shifts are in rate or price units, expiries in
 //! years, and `ν` per square-root year. Black volatilities are annualized

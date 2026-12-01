@@ -20,9 +20,10 @@
 //! `(K, F)` on the reversed pair reads the stored surface at `(1/K, 1/F)`.
 //!
 //! This parity applies to unshifted Black absolute-strike surfaces.
-//! [`OrientedFxVolSurface::volatility_with_forward`] rejects inverted queries
-//! on normal or shifted surfaces. The adapter does not convert delta or
-//! log-moneyness grids; those conventions require separate treatment.
+//! [`OrientedFxVolSurface::volatility_with_forward`](crate::volatility::orientedfxvolsurface::OrientedFxVolSurface::volatility_with_forward)
+//! rejects inverted queries on normal or shifted surfaces. The adapter does
+//! not convert delta or log-moneyness grids; those conventions require
+//! separate treatment.
 
 use std::cell::Ref;
 
