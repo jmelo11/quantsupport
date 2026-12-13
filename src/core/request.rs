@@ -28,6 +28,8 @@ use crate::{
 pub enum Request {
     /// Monetary present value in the pricer's currency and normalization.
     Value,
+    /// Exposure cubes and collateralized netting-set adjustments.
+    XVA,
     /// Decimal annual yield under the position's yield convention.
     YieldToMaturity,
     /// Modified duration with respect to the position's decimal yield.
@@ -36,7 +38,8 @@ pub enum Request {
     ZSpread,
     /// Option-adjusted spread produced by an issuer-call bond model.
     OAS,
-    /// Raw first-order value derivatives keyed by market-pillar labels.
+    /// Raw first-order derivatives keyed by market input. For a netting portfolio,
+    /// these are the derivatives of its combined valuation adjustments.
     Sensitivities,
     /// Signed, undiscounted cashflows. `true` selects payments strictly after
     /// evaluation; `false` includes the complete schedule from origination.
@@ -118,6 +121,7 @@ impl Request {
             Self::Cashflows(_) => 6,
             Self::FairRate(_) => 7,
             Self::AccruedAmount(_, _) => 8,
+            Self::XVA => 9,
         }
     }
 }

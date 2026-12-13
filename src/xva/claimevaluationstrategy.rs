@@ -17,6 +17,7 @@ use crate::{
 /// (e.g. arithmetic mean for Asian options).
 /// This is currently stored metadata: `ContingentClaim::evaluate` consumes
 /// an already resolved observation and does not execute the aggregator.
+#[derive(Clone)]
 pub enum PathAggregator {
     /// Arithmetic mean of observations.
     ArithmeticMean,
@@ -45,6 +46,7 @@ pub enum PathAggregator {
 /// | [`PathDependent`](Self::PathDependent) | Asian, lookback |
 /// | [`ExerciseContingent`](Self::ExerciseContingent) | Bermudans, callables |
 /// | [`Scripted`](Self::Scripted) | Conditional or path-dependent scripted payments |
+#[derive(Clone)]
 pub enum ClaimEvaluationStrategy {
     /// Known amount (fixed coupons, redemptions, disbursements).
     Deterministic {

@@ -149,8 +149,8 @@ fn portfolio_claims(reference: Date) -> Result<Vec<ContingentClaim>> {
         .with_fixed_leg_frequency(Frequency::Quarterly)
         .with_floating_leg_frequency(Frequency::Semiannual)
         .build()?;
-    let mut claims =
-        SwapTrade::new(swap, reference, notional, Side::LongReceive).into_contingent_claims()?;
+    let trade = SwapTrade::new(swap, reference, notional, Side::LongReceive);
+    let mut claims = trade.into_contingent_claims(&trade.instrument().identifier())?;
     let cross_currency = MakeFloatFloatCrossCurrencySwap::<f64>::default()
         .with_identifier("CLPUSD_XCCY_5Y".into())
         .with_start_date(reference)

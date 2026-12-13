@@ -38,7 +38,7 @@ The scripting package has separate binaries:
 ```sh
 cargo run -p scripting-examples --bin valuation
 cargo run -p scripting-examples --bin xva
-cargo run -p scripting-examples --bin stepped-coupon-bond
+cargo run -p scripting-examples --bin steppedcouponbond
 ```
 
 They compare native and scripted versions of the same products under the given

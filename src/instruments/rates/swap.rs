@@ -10,7 +10,7 @@ use crate::{
     instruments::cashflows::leg::Leg,
     time::date::Date,
     utils::errors::Result,
-    xva::makecontigentclaim::IntoContingentClaims,
+    xva::{contigentclaim::ContingentClaim, makecontigentclaim::IntoContingentClaims},
 };
 
 /// A [`Swap`] represents a vanilla fixed-float interest rate swap with two legs:
@@ -195,19 +195,8 @@ impl From<SwapTrade<Recorded>> for SwapTrade<f64> {
     }
 }
 
-impl SwapTrade<f64> {
-    /// Decomposes the swap trade into contingent claims using the
-    /// instrument's own identifier as the trade id.
-    ///
-    /// # Errors
-    /// Returns an error if claim construction fails.
-    pub fn into_contingent_claims(
-        &self,
-    ) -> Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
-        let trade_id = self.instrument().identifier();
-        self.instrument()
-            .legs()
-            .to_vec()
-            .into_contingent_claims(&trade_id)
+impl IntoContingentClaims for SwapTrade<f64> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.legs().into_contingent_claims(trade_id)
     }
 }

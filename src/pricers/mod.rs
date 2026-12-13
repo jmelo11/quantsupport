@@ -17,3 +17,7 @@ pub mod fx;
 pub mod portfoliopricer;
 /// Provides the rates pricers.
 pub mod rates;
+/// Prices scripted contractual payments on joint market paths.
+pub mod scriptedproductpricer;
+/// Prices netting portfolios and their valuation adjustments.
+pub mod xvapricer;

@@ -421,7 +421,7 @@ impl<'a> NodeConstVisitor for FuzzyEvaluator<'a> {
                             date,
                             data.currency,
                             undiscounted,
-                            discounted,
+                            market_data.reporting_value(discounted),
                         ));
                     }
                 }

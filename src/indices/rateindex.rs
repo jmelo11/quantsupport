@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     currencies::currency::Currency,
     indices::marketindex::{MarketIndex, MarketIndexDetails},
@@ -12,7 +14,7 @@ use crate::{
 
 /// Default terms for a fixed-floating swap referencing a rate index.
 /// Explicit contract terms override these defaults independently.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapConventions {
     fixed_rate_definition: RateDefinition,
     fixed_frequency: Frequency,
@@ -80,24 +82,31 @@ impl SwapConventions {
     }
 }
 
-/// # `InterestRateIndex`
+/// Provides rate index details
 pub trait RateIndexDetails: MarketIndexDetails {
     /// Currency associated with the index.
     fn currency(&self) -> Currency;
+
     /// Calendar of publication of the index.
     fn calendar(&self) -> Calendar;
+
     /// Rate convention of the index.
     fn rate_definition(&self) -> RateDefinition;
+
     /// Swap defaults owned by the index, allowing maturity-dependent schedules.
     fn swap_conventions(&self, tenor: Period) -> SwapConventions;
+
     /// Fixing lag (T+Days).
     fn fixing_lag(&self) -> i64;
+
     /// Enum related to the index.
     fn market_index(&self) -> MarketIndex;
+
     /// Observation tenor frequency, independent of the rate's compounding convention.
     fn frequency(&self) -> Frequency {
         Frequency::Daily
     }
+
     /// Whether the index fixes in arrears (e.g. overnight RFRs like SOFR, SONIA).
     /// Term rates (e.g. Term SOFR, EURIBOR) fix in advance and return `false`.
     fn is_in_arrears(&self) -> bool {

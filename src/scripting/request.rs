@@ -33,6 +33,7 @@ pub struct SimulationDataRequest {
     fx: Vec<FxRequest>,
     spots: Vec<SpotRequest>,
     requires_numeraire: bool,
+    reporting_fx_index: Option<usize>,
 }
 
 impl SimulationDataRequest {
@@ -45,6 +46,7 @@ impl SimulationDataRequest {
             fx: Vec::new(),
             spots: Vec::new(),
             requires_numeraire: false,
+            reporting_fx_index: None,
         }
     }
 
@@ -57,12 +59,30 @@ impl SimulationDataRequest {
             fx: Vec::with_capacity(fx),
             spots: Vec::new(),
             requires_numeraire: false,
+            reporting_fx_index: None,
         }
     }
 
     /// Adds a discount-factor request.
     pub fn push_df(&mut self, request: DiscountRequest) {
         self.discounts.push(request);
+    }
+
+    /// Returns the discount requests in expression order for payment-curve selection.
+    pub fn discounts_mut(&mut self) -> &mut [DiscountRequest] {
+        &mut self.discounts
+    }
+
+    /// Requests the event-date conversion from local to reporting currency.
+    pub fn request_reporting_fx(&mut self, request: FxRequest) {
+        self.reporting_fx_index = Some(self.fx.len());
+        self.fx.push(request);
+    }
+
+    /// Returns the FX slot used to express payment PV in reporting currency.
+    #[must_use]
+    pub const fn reporting_fx_index(&self) -> Option<usize> {
+        self.reporting_fx_index
     }
 
     /// Adds a forward-rate request.
