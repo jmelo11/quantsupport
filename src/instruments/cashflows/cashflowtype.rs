@@ -1,5 +1,6 @@
 use crate::{
     ad::{scalar::Scalar, Recorded},
+    core::trade::Side,
     indices::marketindex::MarketIndex,
     instruments::cashflows::{
         cashflow::SimpleCashflow, fixedratecoupon::FixedRateCoupon,
@@ -34,6 +35,16 @@ pub enum CashflowType<T: Scalar> {
 }
 
 impl<T: Scalar> CashflowType<T> {
+    /// Returns the holder's contractual side of this payment on the given leg.
+    /// An advance is paid by the party that receives the principal repayments.
+    #[must_use]
+    pub const fn payment_side(&self, leg_side: Side) -> Side {
+        match self {
+            Self::Disbursement(_) => leg_side.opposite(),
+            _ => leg_side,
+        }
+    }
+
     /// Creates a fixed coupon template for a schedule-generating builder.
     ///
     /// The builder supplies the notional and dates. The default convention is

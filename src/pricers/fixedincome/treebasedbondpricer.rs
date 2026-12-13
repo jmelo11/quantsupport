@@ -1433,7 +1433,14 @@ mod tests {
         assert!(scalar
             .into_contingent_claims("SHORT-CALLABLE")?
             .iter()
-            .all(|claim| claim.side() == Side::PayShort));
+            .all(|claim| {
+                let expected = if claim.payment_date() == evaluation {
+                    Side::LongReceive // The short position receives the initial advance.
+                } else {
+                    Side::PayShort
+                };
+                claim.side() == expected
+            }));
         let converted: SteppedCouponBondTrade<Recorded> = scalar.into();
         assert_eq!(converted.pricing_anchor(), short.pricing_anchor());
         for use_fourier in [false, true] {

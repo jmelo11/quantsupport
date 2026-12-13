@@ -39,24 +39,18 @@ impl<'a> BootstrapStepEvaluation<'a> {
         discount_curve: &BootstrappedCurve,
         forward_curve: Option<&BootstrappedCurve>,
     ) -> Result<f64> {
-        let side = leg.side().sign();
         let mut pv = 0.0;
         for cashflow in leg.cashflows() {
+            let side = cashflow.payment_side(leg.side());
             match cashflow {
-                CashflowType::Disbursement(disbursement) => {
-                    let payment_date = disbursement.payment_date();
-                    let df = discount_curve.discount_factor(payment_date)?;
-                    pv = (-side * disbursement.amount()?).mul_add(df, pv);
-                }
-                CashflowType::Redemption(redemption) => {
-                    let payment_date = redemption.payment_date();
-                    let df = discount_curve.discount_factor(payment_date)?;
-                    pv = (side * redemption.amount()?).mul_add(df, pv);
+                CashflowType::Disbursement(principal) | CashflowType::Redemption(principal) => {
+                    let df = discount_curve.discount_factor(principal.payment_date())?;
+                    pv = (side.sign() * principal.amount()?).mul_add(df, pv);
                 }
                 CashflowType::FixedRateCoupon(fixed_coupon) => {
                     let payment_date = fixed_coupon.payment_date();
                     let df = discount_curve.discount_factor(payment_date)?;
-                    pv = (side * fixed_coupon.amount()?).mul_add(df, pv);
+                    pv = (side.sign() * fixed_coupon.amount()?).mul_add(df, pv);
                 }
                 CashflowType::FloatingRateCoupon(floating_coupon) => {
                     let payment_date = floating_coupon.payment_date();
@@ -88,7 +82,7 @@ impl<'a> BootstrapStepEvaluation<'a> {
                     };
 
                     floating_coupon.set_fixing(fixing);
-                    pv = (side * floating_coupon.amount()?).mul_add(df, pv);
+                    pv = (side.sign() * floating_coupon.amount()?).mul_add(df, pv);
                 }
                 _ => {
                     return Err(QSError::InvalidValueErr(

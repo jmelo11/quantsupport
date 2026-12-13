@@ -1436,7 +1436,14 @@ mod tests {
         assert!(short_scalar
             .into_contingent_claims("SHORT")?
             .iter()
-            .all(|claim| claim.side() == Side::PayShort));
+            .all(|claim| {
+                let expected = if claim.payment_date() == evaluation {
+                    Side::LongReceive // The short position receives the initial advance.
+                } else {
+                    Side::PayShort
+                };
+                claim.side() == expected
+            }));
         assert_eq!(base.instrument().leg().side(), Side::LongReceive);
         Ok(())
     }

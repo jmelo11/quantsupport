@@ -8,6 +8,8 @@
 //! - **Deterministic** claims sharing `(payment_date, currency,
 //!   foreign_currency)`: their effective amounts
 //!   `notional × side.sign() × amount` are summed into one claim.
+//!   The claim retains a shared contractual side. When opposing sides settle
+//!   together, the claim takes the side of the net payment.
 
 use std::collections::HashMap;
 
@@ -71,7 +73,13 @@ impl ClaimCompressionPreprocessor {
                     }
                 }
 
-                // Create a single merged claim.
+                // Keep the contractual side when all claims share one, even for
+                // negative rates. Opposing sides settle on the side of the net payment.
+                let side = group
+                    .first()
+                    .map(ContingentClaim::side)
+                    .filter(|side| group.iter().all(|claim| claim.side() == *side))
+                    .unwrap_or_else(|| Side::from_net_amount(effective));
                 let merged = ContingentClaim::new(
                     "compressed".to_string(),
                     0,
@@ -82,8 +90,10 @@ impl ClaimCompressionPreprocessor {
                     currency,
                     foreign_currency,
                     1.0,
-                    Side::LongReceive,
-                    ClaimEvaluationStrategy::Deterministic { amount: effective },
+                    side,
+                    ClaimEvaluationStrategy::Deterministic {
+                        amount: effective * side.sign(),
+                    },
                     None,
                 );
                 claims.push(merged);
@@ -92,5 +102,54 @@ impl ClaimCompressionPreprocessor {
 
         // Append the non-deterministic claims unchanged.
         claims.extend(others);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClaimCompressionPreprocessor;
+    use crate::{
+        core::trade::Side,
+        currencies::currency::Currency,
+        time::date::Date,
+        utils::errors::Result,
+        xva::{
+            claimevaluationstrategy::ClaimEvaluationStrategy,
+            makecontigentclaim::MakeContingentClaim, visitors::marketmodel::SimulationResponse,
+        },
+    };
+
+    #[test]
+    fn compressed_claims_preserve_contractual_or_net_settlement_side() -> Result<()> {
+        let payment = Date::new(2027, 1, 17);
+        for (second_side, rate, expected_side, expected_value) in [
+            (Side::PayShort, -0.5, Side::PayShort, 75.0),
+            (Side::LongReceive, 0.5, Side::PayShort, -25.0),
+        ] {
+            let mut claims = Vec::new();
+            for (side, notional) in [(Side::PayShort, 100.0), (second_side, 50.0)] {
+                claims.push(
+                    MakeContingentClaim::default()
+                        .with_trade_id("test".into())
+                        .with_leg_id(0)
+                        .with_payment_date(payment)
+                        .with_currency(Currency::USD)
+                        .with_notional(notional)
+                        .with_side(side)
+                        .with_evaluation_strategy(ClaimEvaluationStrategy::Deterministic {
+                            amount: rate,
+                        })
+                        .build()?,
+                );
+            }
+            ClaimCompressionPreprocessor::compress(&mut claims);
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].side(), expected_side);
+            assert_eq!(
+                claims[0].evaluate(&SimulationResponse::<f64>::new())?,
+                expected_value
+            );
+        }
+        Ok(())
     }
 }

@@ -253,10 +253,7 @@ impl FxForwardTrade {
             .forward_price()
             .ok_or_else(|| crate::utils::errors::QSError::ValueNotSetErr("forward price".into()))?;
 
-        let opposite = match self.side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
-        };
+        let opposite = self.side.opposite();
 
         // Base-currency leg: receive notional of base at delivery
         let base_claim = MakeContingentClaim::default()

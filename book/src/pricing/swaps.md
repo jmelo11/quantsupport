@@ -49,10 +49,10 @@ provides. It does not drop payments dated on or before the evaluation date.
 If a leg contains past payments, remove them yourself. The bond and loan pricers
 have their own payment-selection rules.
 
-The default `HandleCashflows` report shows signed amounts, including principal
-and initial disbursements. It applies the leg direction and flips the sign of
-disbursements: receipts are positive and payments are negative. Use its payment
-dates, leg indices, currencies, and fixings to inspect the contract. To
+Each row in the default `HandleCashflows` report gives the holder's contractual
+side and the signed payment amount. Coupons and redemptions use the side of the
+leg, while the initial principal exchange uses the opposite side. A positive
+amount is a receipt and a negative amount is a payment. To
 reconcile the table to PV, you also need payment selection, discount factors,
 and any currency conversion.
 

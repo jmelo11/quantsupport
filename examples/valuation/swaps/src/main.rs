@@ -104,21 +104,19 @@ fn main() -> Result<()> {
 
     // Cashflows
     if let Some(cashflows) = results.cashflows() {
-        let dates = cashflows.payment_dates();
-        let types = cashflows.cashflow_types();
-        let amounts = cashflows.amounts();
-        let currencies = cashflows.currencies();
-
-        println!("\nCashflows ({} rows):", dates.len());
+        println!("\nCashflows ({} rows):", cashflows.rows().len());
         println!(
-            "  {:<12} {:<22} {:>14} {:>6}",
-            "Date", "Type", "Amount", "Ccy"
+            "  {:<12} {:<22} {:<12} {:>14} {:>6}",
+            "Date", "Type", "Holder side", "Signed amount", "Ccy"
         );
-        println!("  {}", "-".repeat(58));
-        for i in 0..dates.len() {
+        for row in cashflows.rows() {
             println!(
-                "  {:<12} {:<22} {:>14.2} {:>6}",
-                dates[i], types[i], amounts[i], currencies[i]
+                "  {:<12} {:<22} {:<12} {:>14.2} {:>6}",
+                row.payment_date.to_string(),
+                row.kind.as_str(),
+                format!("{:?}", row.side),
+                row.amount,
+                row.currency.to_string()
             );
         }
     }

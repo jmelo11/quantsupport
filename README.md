@@ -154,8 +154,9 @@ The NPV is slightly negative because the continuously compounded 3% curve gives
 floating coupons a little above the 3% fixed coupon. The receive-fixed side
 therefore loses a small amount.
 
-The cashflow table shows signed, undiscounted amounts: receipts are positive and
-payments are negative. To reconcile it to the NPV, discount each amount.
+Each cashflow row gives the holder’s contractual side and the signed, undiscounted
+amount. For this swap, fixed coupons have side `LongReceive` and floating coupons
+have side `PayShort`. Discount each signed amount to reconcile the report to NPV.
 
 ## Architecture and components
 

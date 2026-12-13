@@ -20,25 +20,29 @@ accrual conventions. Coupons with optionality also carry a cap, a floor, or a
 more general payoff expression. Principal movements are separate cashflows:
 redemptions pay principal back, and disbursements pay it out.
 
-All cashflows in a leg share the same currency, side, projection index, and
-optional discount index. The side is `LongReceive` (sign \\(+1\\)) or
-`PayShort` (sign \\(-1\\)).
+Read each cashflow from the perspective of the position being reported. For
+example, a lender has `Side::PayShort` on the initial loan advance and
+`Side::LongReceive` on principal repayments. The borrower takes the opposite
+side on each payment. The loan pricer applies prepayment and credit adjustments
+to the projected payments.
 
-In a regular swap, leg zero is fixed and leg one is floating. The builder gives
-the two legs opposite directions.
+Cashflows in a leg share its currency, projection index and optional discount
+index. On a receive-fixed swap, the holder has `LongReceive` on the fixed
+coupons (leg zero) and `PayShort` on the floating coupons (leg one).
 
-Both the instrument and the trade have direction fields. Each pricer and claim
-converter applies the position direction according to its own conventions. If
-you compute values yourself, apply the sign only once.
+Use `row.side` to identify the holder's contractual side and `row.amount` for
+the signed payment in the row's currency. A positive amount is a receipt and a
+negative amount is a payment. For example, a negative-rate coupon on a receive
+leg has side `LongReceive` and a negative amount. Coupon details give the
+principal before applying the side, and `row.contractual_amount()` gives
+interest on the same basis.
 
-Cashflow reports show signed amounts: receipts are positive and payments are
-negative.
-
-- The generic report applies the leg direction and flips the sign of
-  disbursements. An initial loan advance therefore has the opposite sign to
-  the principal repayments.
-- The loan pricer reports projected receipts after prepayment and credit
-  adjustments.
+Gross portfolio aggregation groups compatible payments by side. Net aggregation
+offsets opposing sides within the same currency, payment date, leg and cashflow
+kind. For coupons, the outstanding net principal determines the side of the
+equivalent coupon. If the principal cancels, any residual interest is reported
+on its settlement side. A fully offset row that combines both sides uses
+`LongReceive` with a zero amount.
 
 ## Schedules are economic inputs
 

@@ -332,10 +332,7 @@ impl<T: Scalar> MakeInstrument for MakeFixFloatCrossCurrencySwap<T> {
             .build()?;
 
         // Foreign (floating) leg — opposite side
-        let foreign_side = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
-        };
+        let foreign_side = side.opposite();
 
         let mut foreign_leg = MakeLeg::<T>::default()
             .with_leg_id(1)
