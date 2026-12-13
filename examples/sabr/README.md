@@ -50,5 +50,5 @@ Each risk row gives the raw derivative of the value with respect to the quote
 and the first-order value change in USD for a customary bump: one basis point
 for rates and normal volatilities, and 0.01 for `rho` and `nu`.
 
-The [Volatility markets](../../book/src/curves/volatility.md#sabr-smiles)
+The [Volatility markets and model calibration](../../book/src/curves/volatility.md#sabr-smiles)
 chapter of the Book describes the configuration, quote layouts and formulas.
