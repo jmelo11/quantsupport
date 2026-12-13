@@ -110,11 +110,13 @@ impl DiscountPolicy for FixedIncomeDiscountPolicy {
 ///
 /// For legs in the same currency as the collateral, the stored discount index
 /// is returned. For cross-currency legs, a [`MarketIndex::Collateral`] index
-/// is returned to request a collateral-adjusted discount curve.
+/// is returned to request a collateral-adjusted discount curve, unless
+/// [`Self::with_collateral_curve`] names another curve for that currency.
 #[derive(Clone)]
 pub struct SingleCurveCSADiscountPolicy {
     discount_index: MarketIndex,
     base_currency: Currency,
+    collateral_curves: Vec<(Currency, MarketIndex)>,
 }
 
 impl SingleCurveCSADiscountPolicy {
@@ -135,25 +137,90 @@ impl SingleCurveCSADiscountPolicy {
         Self {
             discount_index,
             base_currency,
+            collateral_curves: Vec::new(),
         }
+    }
+
+    /// Discounts cashflows in `currency` on `index` instead of the
+    /// `Collateral(currency, base_currency)` curve.
+    ///
+    /// Naming the currency's own OIS curve, for example `ESTR` for EUR under a
+    /// USD CSA, assumes a zero cross-currency basis: that curve is then
+    /// bootstrapped self-discounted and used to discount the currency's legs.
+    /// A later call for the same currency replaces the earlier curve. The base
+    /// currency always uses the collateral index.
+    #[must_use]
+    pub fn with_collateral_curve(mut self, currency: Currency, index: MarketIndex) -> Self {
+        self.collateral_curves
+            .retain(|(existing, _)| *existing != currency);
+        self.collateral_curves.push((currency, index));
+        self
+    }
+
+    /// Returns the per-currency discount curves set by [`Self::with_collateral_curve`].
+    #[must_use]
+    pub fn collateral_curves(&self) -> &[(Currency, MarketIndex)] {
+        &self.collateral_curves
+    }
+
+    /// Returns the discount curve for cashflows in `currency`.
+    #[must_use]
+    pub fn discount_index_for_currency(&self, currency: Currency) -> MarketIndex {
+        if currency == self.base_currency {
+            return self.discount_index.clone();
+        }
+        self.collateral_curves
+            .iter()
+            .find(|(candidate, _)| *candidate == currency)
+            .map_or(
+                MarketIndex::Collateral(currency, self.base_currency),
+                |(_, index)| index.clone(),
+            )
     }
 }
 
 impl DiscountPolicy for SingleCurveCSADiscountPolicy {
     fn accept(&self, target: &dyn Discountable) -> Result<MarketIndex> {
-        // we need to check if we have a currency mismatch, if so, we need
-        // to check for Collateral() curves, otherwise we return the stored index
-        if target.currency() == self.base_currency {
-            Ok(self.discount_index.clone())
-        } else {
-            Ok(MarketIndex::Collateral(
-                target.currency(),
-                self.base_currency,
-            ))
-        }
+        Ok(self.discount_index_for_currency(target.currency()))
     }
 
     fn discount_indices(&self) -> Vec<MarketIndex> {
-        vec![self.discount_index.clone()]
+        let mut indices = vec![self.discount_index.clone()];
+        for (_, index) in &self.collateral_curves {
+            if !indices.contains(index) {
+                indices.push(index.clone());
+            }
+        }
+        indices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{currencies::currency::Currency, indices::marketindex::MarketIndex};
+
+    use super::{DiscountPolicy, SingleCurveCSADiscountPolicy};
+
+    #[test]
+    fn collateral_curves_replace_collateral_indices_for_their_currency() {
+        let policy = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD)
+            .with_collateral_curve(Currency::EUR, MarketIndex::EURIBOR3m)
+            .with_collateral_curve(Currency::EUR, MarketIndex::ESTR);
+        assert_eq!(
+            policy.discount_index_for_currency(Currency::USD),
+            MarketIndex::SOFR
+        );
+        assert_eq!(
+            policy.discount_index_for_currency(Currency::EUR),
+            MarketIndex::ESTR
+        );
+        assert_eq!(
+            policy.discount_index_for_currency(Currency::COP),
+            MarketIndex::Collateral(Currency::COP, Currency::USD)
+        );
+        assert_eq!(
+            policy.discount_indices(),
+            vec![MarketIndex::SOFR, MarketIndex::ESTR]
+        );
     }
 }

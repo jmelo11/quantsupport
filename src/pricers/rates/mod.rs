@@ -2,6 +2,8 @@
 pub mod closedformblackcapletpricer;
 /// Provides the Black model cap pricer.
 pub mod closedformblackcappricer;
+/// Provides the closed-form Black and Bachelier European swaption pricer.
+pub mod closedformblackswaptionpricer;
 /// Provides the closed-form Hull-White caplet pricer.
 pub mod closedformhullwhitecapletpricer;
 /// Provides the closed-form Hull-White cap pricer.

@@ -511,7 +511,6 @@ where
         for leg in trade.legs() {
             let leg_discount_index = self.select_discount_index(leg, state)?;
 
-            let side = leg.side().sign();
             let fx = Self::conversion_factor(leg, &leg_discount_index, state)?;
 
             // Iterate through cashflows in this leg
@@ -530,13 +529,8 @@ where
                             leg.id()
                         )));
                     }
-                    CashflowType::Redemption(cf) => {
-                        // Redemption is the return of principal at maturity,
-                        // opposite in sign to the initial disbursement.
+                    CashflowType::Redemption(cf) | CashflowType::Disbursement(cf) => {
                         (Recorded::from(cf.amount()?), cf.payment_date())
-                    }
-                    CashflowType::Disbursement(cf) => {
-                        (Recorded::from(-cf.amount()?), cf.payment_date())
                     }
                     _ => {
                         return Err(QSError::InvalidValueErr(format!(
@@ -555,7 +549,7 @@ where
                     .discount_factor(payment_date)?;
                 let cf_pv: Recorded = amount * fx * df;
 
-                pv += cf_pv * side;
+                pv += cf_pv * cashflow.payment_side(leg.side()).sign();
             }
         }
 
@@ -1136,9 +1130,14 @@ mod tests {
             .curve();
         let mut reported_pv = 0.0;
         for i in 0..amounts.len() {
-            let receipt = (cashflows.leg_indices()[i] == 0)
-                != (matches!(cashflow_types[i], CashflowKind::Disbursement));
-            assert_eq!(amounts[i] > 0.0, receipt);
+            let leg_side = trade.legs()[cashflows.leg_indices()[i]].side();
+            let expected_side = if matches!(cashflow_types[i], CashflowKind::Disbursement) {
+                leg_side.opposite()
+            } else {
+                leg_side
+            };
+            assert_eq!(cashflows.sides()[i], expected_side);
+            assert!(amounts[i] * expected_side.sign() > 0.0);
             reported_pv = amounts[i].mul_add(
                 curve.discount_factor(payment_dates[i])?.value(),
                 reported_pv,

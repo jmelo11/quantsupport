@@ -9,7 +9,8 @@ rates.
 Valuation uses the underlying schedules and curves together with an option
 model. QuantSupport supports:
 
-- caplets and floorlets from Black or Normal volatility markets;
+- caplets, floorlets, and swaptions from Black or Normal volatility markets,
+  including SABR smiles;
 - Gaussian short-rate models (Hull–White) for caplets, caps, and swaptions.
 
 The choice of model decides which volatility inputs you need and what the model
@@ -50,6 +51,33 @@ C=N\tau P_d(0,S)
 A cap or floor is the sum of its optionlets. Sensitivities include the
 projection and discount quotes and the nearby surface pillars. Black vega and
 Normal vega have different units and cannot be compared directly.
+
+The Black cap and caplet pricers select the formula from the surface's
+volatility type. A shifted SABR surface returns shifted-lognormal volatilities,
+which the pricers apply to \\(F+s\\) and \\(K+s\\).
+
+## Swaptions with Black or Normal volatilities
+
+`ClosedFormBlackSwaptionPricer` values a physically settled European swaption
+from a volatility cube. With fixed payments at \\(t_i\\) and accruals
+\\(\tau_i\\), it computes the annuity and the forward swap rate
+
+\\[
+A=\sum_i\tau_iP_d(0,t_i),\qquad
+S=\frac{1}{A}\sum_j(F_j+m_j)\tau_jP_d(0,t_j),
+\\]
+
+where the floating coupons \\(F_j\\), with spreads \\(m_j\\), are projected on
+the index curve and \\(P_d\\) is the discount policy's curve. A payer swaption
+is worth \\(NA\\,\mathrm{Black}(S,K,\sigma,T)\\), and a receiver uses the put.
+A Normal cube uses the Bachelier formula, so an ATM swaption is worth
+\\(NA\sigma_N\sqrt{T/2\pi}\\).
+
+The cube is read at the option expiry, the underlying tenor in whole months,
+the strike, and the forward swap rate, so SABR cubes move with the curve. The
+pricer answers `Value`, `Sensitivities`, and `FairRate(0)`, which returns
+\\(S\\). Select it with an `EuropeanSwaption`/`BlackClosedForm` pricer
+configuration and `ClosedFormBlackSwaptionPricer::from_configuration`.
 
 ## Gaussian bond-option representation
 

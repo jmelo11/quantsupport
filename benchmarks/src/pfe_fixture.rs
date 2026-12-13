@@ -155,17 +155,12 @@ impl SwapPfeFixture {
         let mut trade_ranges: Vec<(String, usize, usize)> = Vec::with_capacity(self.trades.len());
 
         for trade in &self.trades {
-            let claims = trade
-                .into_contingent_claims()
-                .expect("Failed to decompose IRS");
+            let trade_id = trade.instrument().identifier();
+            let claims = trade.into_contingent_claims(&trade_id)?;
             let start = all_claims.len();
             let n = claims.len();
             all_claims.extend(claims);
-            trade_ranges.push((
-                trade.instrument().identifier().to_string(),
-                start,
-                start + n,
-            ));
+            trade_ranges.push((trade_id, start, start + n));
         }
 
         // 2. Inspector: assign indices & collect simulation requests

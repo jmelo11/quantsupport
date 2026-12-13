@@ -1,0 +1,29 @@
+{
+    "reference_date": "2026-02-24",
+    "quotes": [
+        { "identifier": "FixedRateDeposit_USD_SOFR_1D", "mid": 0.045 },
+        { "identifier": "OIS_USD_SOFR_1Y", "mid": 0.04837 },
+        { "identifier": "OIS_USD_SOFR_2Y", "mid": 0.04528 },
+        { "identifier": "OIS_USD_SOFR_3Y", "mid": 0.04260 },
+        { "identifier": "OIS_USD_SOFR_5Y", "mid": 0.04077 },
+        { "identifier": "OIS_USD_SOFR_7Y", "mid": 0.04033 },
+        { "identifier": "OIS_USD_SOFR_10Y", "mid": 0.03898 },
+        { "identifier": "OIS_USD_SOFR_30Y", "mid": 0.03738 },
+
+        { "identifier": "Swaption_USD_SOFR_1Y_5Y_ATM_Normal", "mid": 0.0098 },
+        { "identifier": "SabrRho_Swaption_USD_SOFR_1Y_5Y", "mid": -0.30 },
+        { "identifier": "SabrNu_Swaption_USD_SOFR_1Y_5Y", "mid": 0.55 },
+
+        { "identifier": "Swaption_USD_SOFR_1Y_10Y_ATM_Normal", "mid": 0.0092 },
+        { "identifier": "SabrRho_Swaption_USD_SOFR_1Y_10Y", "mid": -0.25 },
+        { "identifier": "SabrNu_Swaption_USD_SOFR_1Y_10Y", "mid": 0.50 },
+
+        { "identifier": "Swaption_USD_SOFR_5Y_5Y_ATM_Normal", "mid": 0.0090 },
+        { "identifier": "SabrRho_Swaption_USD_SOFR_5Y_5Y", "mid": -0.20 },
+        { "identifier": "SabrNu_Swaption_USD_SOFR_5Y_5Y", "mid": 0.35 },
+
+        { "identifier": "Swaption_USD_SOFR_5Y_10Y_ATM_Normal", "mid": 0.0084 },
+        { "identifier": "SabrRho_Swaption_USD_SOFR_5Y_10Y", "mid": -0.15 },
+        { "identifier": "SabrNu_Swaption_USD_SOFR_5Y_10Y", "mid": 0.32 }
+    ]
+}

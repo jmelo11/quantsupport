@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     indices::marketindex::MarketIndex,
     math::interpolation::extrapolation::ExtrapolationPolicy,
-    volatility::volatilityindexing::{SmileType, VolatilityType},
+    volatility::{
+        smilemodel::SmileModel,
+        volatilityindexing::{SmileType, VolatilityType},
+    },
 };
 
 /// JSON-serializable specification for building a volatility cube
@@ -20,6 +23,8 @@ pub struct VolatilityCubeConfiguration {
     quotes: Vec<String>,
     #[serde(default)]
     extrapolation_policy: ExtrapolationPolicy,
+    #[serde(default)]
+    smile_model: SmileModel,
 }
 
 /// Uses Black volatility when configuration omits its volatility convention.
@@ -53,6 +58,7 @@ impl VolatilityCubeConfiguration {
             smile_type,
             quotes,
             extrapolation_policy: ExtrapolationPolicy::Reject,
+            smile_model: SmileModel::Interpolated,
         }
     }
 
@@ -61,6 +67,23 @@ impl VolatilityCubeConfiguration {
     pub const fn with_extrapolation_policy(mut self, policy: ExtrapolationPolicy) -> Self {
         self.extrapolation_policy = policy;
         self
+    }
+
+    /// Selects how the cube turns its quotes into a smile.
+    ///
+    /// With [`SmileModel::Sabr`], the quotes are an ATM volatility plus
+    /// `SabrRho`/`SabrNu` parameter quotes at each node, and the extrapolation
+    /// policy applies to the parameter interpolation across nodes.
+    #[must_use]
+    pub const fn with_smile_model(mut self, smile_model: SmileModel) -> Self {
+        self.smile_model = smile_model;
+        self
+    }
+
+    /// Returns the smile model; defaults to [`SmileModel::Interpolated`].
+    #[must_use]
+    pub const fn smile_model(&self) -> &SmileModel {
+        &self.smile_model
     }
 
     /// Returns the extrapolation policy; defaults to `Reject`.
@@ -97,6 +120,7 @@ impl VolatilityCubeConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::volatility::smilemodel::SabrSmileConfiguration;
 
     #[test]
     fn configuration_json_defaults_to_reject_and_round_trips_flat() {
@@ -119,5 +143,24 @@ mod tests {
                 ["extrapolation_policy"],
             "Flat"
         );
+    }
+
+    #[test]
+    fn sabr_smile_model_parses_from_json() -> Result<(), serde_json::Error> {
+        let configuration: VolatilityCubeConfiguration =
+            serde_json::from_value(serde_json::json!({
+                "market_index": "SOFR",
+                "volatility_type": "Normal",
+                "smile_model": {"Sabr": {"beta": 0.0, "shift": 0.0}},
+                "quotes": ["Swaption_USD_SOFR_1Y_5Y_ATM_Normal"],
+            }))?;
+        assert_eq!(
+            configuration.smile_model(),
+            &SmileModel::Sabr(SabrSmileConfiguration::new(0.0).map_err(serde::de::Error::custom)?)
+        );
+        let legacy: VolatilityCubeConfiguration =
+            serde_json::from_value(serde_json::json!({"market_index": "SOFR", "quotes": []}))?;
+        assert_eq!(legacy.smile_model(), &SmileModel::Interpolated);
+        Ok(())
     }
 }

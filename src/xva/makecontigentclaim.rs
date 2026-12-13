@@ -212,7 +212,7 @@ impl IntoContingentClaims for Leg<f64> {
                 .with_trade_id(trade_id.to_string())
                 .with_leg_id(self.id())
                 .with_currency(self.currency())
-                .with_side(self.side());
+                .with_side(cf.payment_side(self.side()));
 
             let claim = match cf {
                 CashflowType::FixedRateCoupon(coupon) => {
@@ -306,6 +306,12 @@ impl IntoContingentClaims for Leg<f64> {
 }
 
 impl IntoContingentClaims for Vec<Leg<f64>> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.as_slice().into_contingent_claims(trade_id)
+    }
+}
+
+impl IntoContingentClaims for [Leg<f64>] {
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let mut claims = Vec::new();
         for leg in self {

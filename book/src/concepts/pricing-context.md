@@ -67,7 +67,8 @@ discounts a given payment.
 
 - `SingleCurveCSADiscountPolicy` uses its collateral index for payments in the
   collateral currency, and `Collateral(payment_ccy, collateral_ccy)` for
-  payments in other currencies.
+  payments in other currencies. `with_collateral_curve(currency, index)`
+  replaces that collateral curve with another curve for one currency.
 - `FixedIncomeDiscountPolicy` can use the instrument's own index, or a
   risk-free index configured for each currency.
 

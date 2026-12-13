@@ -1,5 +1,7 @@
 //! Aggregate completed, numeric trade results without retaining an AD graph.
 
+use std::collections::{BTreeMap, HashSet};
+
 use crate::{
     core::{
         cashflowaggregation::{CashflowAggregator, GrossCashflowAggregator},
@@ -12,7 +14,6 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::collections::{BTreeMap, HashSet};
 
 /// Ordered trade collection. Repeated entries represent repeated positions.
 ///
@@ -317,6 +318,7 @@ fn add_cashflows(
             | CashflowKind::FloatingRateCoupon
             | CashflowKind::OptionEmbeddedCoupon => &mut sums.interest,
             CashflowKind::Redemption | CashflowKind::Disbursement => &mut sums.capital,
+            CashflowKind::ScriptedPayment => &mut sums.other,
         };
         sum.add(flow.amount)?;
     }
@@ -325,10 +327,11 @@ fn add_cashflows(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{summarize_cashflows, Portfolio};
     use crate::prelude::{
-        MakePortfolioAccumulator, MarketDataProvider, MarketDataRequest, PortfolioPricer, Pricer,
-        PricingContext,
+        CashflowAggregator, CashflowKind, CashflowsTable, Currency, Date, EvaluationResults,
+        MakePortfolioAccumulator, MarketDataProvider, MarketDataRequest, NetCashflowAggregator,
+        PortfolioPricer, Pricer, PricingContext, QSError, Request, Result, SensitivityMap, Side,
     };
 
     struct FixturePricer<F>(F);
@@ -374,18 +377,30 @@ mod tests {
     fn result(index: usize) -> EvaluationResults {
         let date = Date::new(2026, 1, 15);
         let mut flows = CashflowsTable::new();
-        for (kind, amount) in [
-            (CashflowKind::FixedRateCoupon, 10.0),
-            (CashflowKind::FloatingRateCoupon, -4.0),
-            (CashflowKind::Redemption, 100.0),
-            (CashflowKind::Disbursement, -20.0),
-            (CashflowKind::Redemption, 2.0),
+        for (kind, side, amount) in [
+            (CashflowKind::FixedRateCoupon, Side::LongReceive, 10.0),
+            (CashflowKind::FloatingRateCoupon, Side::PayShort, 4.0),
+            (CashflowKind::Redemption, Side::LongReceive, 100.0),
+            (CashflowKind::Disbursement, Side::PayShort, 20.0),
+            (CashflowKind::Redemption, Side::LongReceive, 2.0),
         ] {
-            flows.add_cashflow(date, kind, amount, None, 0.0, Currency::USD, None, None, 0);
+            flows.add_cashflow(
+                date,
+                kind,
+                side,
+                amount,
+                None,
+                0.0,
+                Currency::USD,
+                None,
+                None,
+                0,
+            );
         }
         flows.add_cashflow(
             date,
             CashflowKind::FixedRateCoupon,
+            Side::LongReceive,
             7.0,
             None,
             0.0,
@@ -518,7 +533,6 @@ mod tests {
     }
     #[test]
     fn builder_injects_net_aggregation_and_rejects_empty_results() -> Result<()> {
-        use crate::prelude::NetCashflowAggregator;
         assert!(matches!(
             MakePortfolioAccumulator::default().build(),
             Err(QSError::ValueNotSetErr(_))

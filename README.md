@@ -154,8 +154,9 @@ The NPV is slightly negative because the continuously compounded 3% curve gives
 floating coupons a little above the 3% fixed coupon. The receive-fixed side
 therefore loses a small amount.
 
-The cashflow table shows signed, undiscounted amounts: receipts are positive and
-payments are negative. To reconcile it to the NPV, discount each amount.
+Each cashflow row gives the holder’s contractual side and the signed, undiscounted
+amount. For this swap, fixed coupons have side `LongReceive` and floating coupons
+have side `PayShort`. Discount each signed amount to reconcile the report to NPV.
 
 ## Architecture and components
 
@@ -279,19 +280,18 @@ let events = vec![CodedEvent::new(
 )];
 
 let stream = EventStream::try_from(events)?;
-let engine = ScriptEngine::new(
-    stream,
-    reference_date,
-    Currency::USD,
-    MarketIndex::SOFR,
-)?;
-let (values, cashflows) =
-    engine.evaluate_with_cashflows(&mut market_model, Some("note"))?;
+let product = ScriptedProduct::new("SOFR note", stream, reference_date, Currency::USD, MarketIndex::SOFR)?;
+let trade = ScriptedTrade::new(product, reference_date, 1.0, Side::LongReceive)?;
+let mut evaluator = Evaluator::default();
+evaluator.register(ScriptedProductPricer::new(simulation));
+let result = evaluator.evaluate(&trade, &[Request::Value, Request::Sensitivities], &context)?;
 ```
 
-For XVA, wrap the same `EventStream` in a `ScriptedProduct` and convert it to
-contingent claims. [`examples/scripting`](examples/scripting) compares a
-scripted swap with a native swap for NPV, pillar sensitivities, and exposure.
+Here `simulation` holds the LGM factors, path count and seed. The price is
+the sum of the outstanding payments in the market's reporting currency.
+The same position can enter a netting portfolio under a trade identifier and
+a collateral agreement. The [swap examples](examples/scripting) compare native
+and scripted values, dated payments, sensitivities and exposure.
 
 ### Pricing and risk
 
@@ -320,9 +320,11 @@ relying on AD sensitivities.
 
 ### Exposure and XVA
 
-Supported trades and scripted products can be converted into contingent
-claims. Each claim represents one payment. The exposure engine values the claims
-on simulated paths and aggregates them by netting set and CSA.
+Add supported native and scripted trades to a `NettingPortfolio` under their
+collateral agreements. Register `XvaPricer` with the evaluator and request
+`Request::XVA` for trade cubes and netting-set adjustments. Add
+`Request::Sensitivities` for the portfolio's adjustment derivatives.
+Read these results with `exposure()` and `sensitivities()`, respectively.
 
 The high-level XVA engine returns:
 
@@ -377,12 +379,13 @@ Each example is a workspace package. Some read market data from local JSON files
 | [`sensitivity`](examples/sensitivity) | Multi-curve pricing of SOFR, Term SOFR, ICP, and cross-currency swaps with pillar DV01 | `cargo run -p sensitivity` |
 | [`risk reprojection`](examples/sensitivity/src/bin/risk-reprojection.rs) | The same OIS priced with deposit, OIS and post-bootstrap zero-rate risk bases | `cargo run -p sensitivity --bin risk-reprojection` |
 | [`volatilitysurface`](examples/volatilitysurface) | Building and querying an interpolated SOFR caplet Black-volatility surface | `cargo run -p volatilitysurface` |
+| [`sabr`](examples/sabr) | SABR swaption cube from ATM volatility, rho and nu quotes, with the smile, Bachelier swaption values, and quote risk | `cargo run -p sabr` |
 | [`hullwhite`](examples/hullwhite) | Curve construction, caplet-vol calibration, Hull-White pricing, simulation, and plots | `cargo run -p hullwhite` |
 | [`pfe`](examples/pfe) | Multi-currency LGM exposure simulation for swaps, FX products, and cross-currency swaps | `cargo run -p pfe` |
 | [`cva`](examples/cva) | High-level netting-set XVA with CSA, credit/funding inputs, CVA/FVA values, exposure profiles, and AAD sensitivities | `cargo run -p cva` |
-| [`scripting`](examples/scripting) | Scripted swap vs native swap: NPV and pillar sensitivities through `ScriptEngine` | `cargo run -p scripting-examples --bin valuation` |
+| [`scripting`](examples/scripting) | Scripted swap vs native swap: PV, dated payments and pillar sensitivities through `Evaluator` | `cargo run -p scripting-examples --bin valuation` |
 | [`scripting`](examples/scripting) | Scripted product as XVA contingent claims: EPE and CVA/FVA sensitivities vs native swap | `cargo run -p scripting-examples --bin xva` |
-| [`scripting`](examples/scripting) | Native callable stepped-coupon bond checked against an equivalent deterministic script | `cargo run -p scripting-examples --bin stepped-coupon-bond` |
+| [`scripting`](examples/scripting) | Native callable stepped-coupon bond checked against an equivalent deterministic script | `cargo run -p scripting-examples --bin steppedcouponbond` |
 
 The `plot` Cargo feature enables the library's plotting helpers:
 

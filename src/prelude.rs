@@ -28,6 +28,7 @@ pub use crate::{
         evaluationresults::{
             CashflowKind, CashflowRow, CashflowsTable, EvaluationResults, SensitivityMap,
         },
+        evaluator::Evaluator,
         forwardmarket::{
             advanceintime::AdvanceInTime,
             configuration::{
@@ -168,6 +169,7 @@ pub use crate::{
             },
             hullwhitemodel::HullWhite,
         },
+        lgm::simulation::LgmSimulationConfig,
         lgm::{
             lgmcomponents::{LgmEquityModel, LgmFxModel, LgmRateModel},
             lgmmarketmodel::LgmMarketModel,
@@ -198,16 +200,19 @@ pub use crate::{
         rates::{
             closedformblackcapletpricer::ClosedFormBlackCapletPricer,
             closedformblackcappricer::ClosedFormBlackCapPricer,
+            closedformblackswaptionpricer::ClosedFormBlackSwaptionPricer,
             closedformhullwhiteswaptionpricer::ClosedFormHullWhiteSwaptionPricer,
             ratefuturespricer::RateFuturesPricer,
         },
+        scriptedproductpricer::ScriptedProductPricer,
+        xvapricer::XvaPricer,
     },
     quotes::{
         fixingstore::FixingStore,
         fxstore::{FxRateRecord, FxStore},
         quote::{
             BondCalibrationStrategy, FxForwardCalibrationStrategy, Level, Quote, QuoteDetails,
-            QuoteInstrument, QuoteLevels,
+            QuoteInstrument, QuoteLevels, SabrParameter,
         },
         quoteselector::QuoteSelector,
         quotestore::{QuoteRecord, QuoteStore, QuoteStoreRecords},
@@ -233,7 +238,7 @@ pub use crate::{
     scripting::{
         makescriptedproduct::MakeScriptedProduct,
         nodes::event::{CodedEvent, Event, EventStream},
-        product::ScriptedProduct,
+        product::{ScriptedProduct, ScriptedTrade},
         request::SimulationDataRequest,
         runtime::{
             ExpectedCashflow, ParallelScriptEvaluation, ScriptEngine, ScriptModelCallback,
@@ -266,6 +271,11 @@ pub use crate::{
         interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
         modelcalibration::{CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration},
         orientedfxvolsurface::OrientedFxVolSurface,
+        sabr::{SabrParameters, SabrShape},
+        sabrnode::SabrNode,
+        sabrvolatilitycube::SabrVolatilityCube,
+        sabrvolatilitysurface::SabrVolatilitySurface,
+        smilemodel::{SabrSmileConfiguration, SmileModel},
         volatilitycube::VolatilityCube,
         volatilitycubebuilder::VolatilityCubeBuilder,
         volatilitycubeconfiguration::VolatilityCubeConfiguration,
@@ -287,6 +297,7 @@ pub use crate::{
         csa::CsaTerms,
         engine::{FxModelConfig, LgmModelConfig, XvaEngine, XvaEngineConfig},
         makecontigentclaim::IntoContingentClaims,
+        nettingportfolio::NettingPortfolio,
         nettingset::NettingSet,
         visitors::{
             claimcompressionpreprocessor::ClaimCompressionPreprocessor,

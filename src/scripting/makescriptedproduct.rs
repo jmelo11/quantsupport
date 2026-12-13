@@ -160,11 +160,13 @@ mod tests {
             .with_currency(Currency::EUR)
             .with_discount_index(MarketIndex::ESTR)
             .with_event_tenors(vec![(p("1Y")?, "value = 0; value pays 100;".into())]);
-        let claims = script.build_using(ctx)?.contingent_claims()?;
+        let claims = script.build_using(ctx)?.into_contingent_claims("script")?;
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].payment_date(), reference() + p("1Y")?);
         let later = empty_market(Date::new(2027, 3, 25));
-        let claims = script.build_using(&later)?.contingent_claims()?;
+        let claims = script
+            .build_using(&later)?
+            .into_contingent_claims("script")?;
         assert_eq!(claims[0].payment_date(), Date::new(2028, 3, 25));
         Ok(())
     }

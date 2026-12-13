@@ -2,24 +2,34 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
     ad::Recorded,
-    core::elements::volatilitycubelement::VolatilityCubeElement,
+    core::{
+        elements::volatilitycubelement::{ADVolatilityCubeElement, VolatilityCubeElement},
+        marketdatahandling::constructedelementstore::SharedElement,
+    },
     indices::marketindex::MarketIndex,
     quotes::{quote::Level, quoteselector::QuoteSelector},
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
         interpolatedvolatilitycube::InterpolatedVolatilityCube,
-        volatilitycubeconfiguration::VolatilityCubeConfiguration, volatilityindexing::F64Key,
+        sabrnodequotes::collect_sabr_nodes,
+        sabrvolatilitycube::SabrVolatilityCube,
+        smilemodel::{SabrSmileConfiguration, SmileModel},
+        volatilitycubeconfiguration::VolatilityCubeConfiguration,
+        volatilityindexing::{F64Key, SmileType},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Stateless builder that constructs [`InterpolatedVolatilityCube`]
-/// instances from [`VolatilityCubeConfiguration`] specs and a quote store.
+/// Stateless builder that constructs volatility cubes from
+/// [`VolatilityCubeConfiguration`] specs and a quote store.
 ///
-/// Cubes are typically used for swaption volatilities.
-/// Node keys use `strike.resolve(0.0)`; smile metadata does not perform
-/// forward-dependent strike, delta, or log-moneyness conversion.
+/// Cubes are typically used for swaption volatilities. With
+/// [`SmileModel::Interpolated`] it builds an [`InterpolatedVolatilityCube`];
+/// node keys use `strike.resolve(0.0)`, and smile metadata does not perform
+/// forward-dependent strike, delta, or log-moneyness conversion. With
+/// [`SmileModel::Sabr`] it builds a [`SabrVolatilityCube`] from an ATM
+/// volatility and `SabrRho`/`SabrNu` quotes at each expiry-tenor node.
 pub struct VolatilityCubeBuilder {
     specs: Vec<VolatilityCubeConfiguration>,
 }
@@ -48,18 +58,29 @@ impl VolatilityCubeBuilder {
         let mut cubes = HashMap::new();
 
         for spec in &self.specs {
-            let (cube, labels) = self
-                .build_one(spec, selector, level, reference_date)
-                .map_err(|error| {
-                    error.context(format!("building volatility cube {}", spec.market_index()))
-                })?;
-            let cube = cube
-                .with_labels(&labels)
-                .with_calibration_instrument_ids(&labels);
-            let element = VolatilityCubeElement::new(
-                spec.market_index().clone(),
-                Rc::new(RefCell::new(cube)),
-            );
+            let cube: SharedElement<dyn ADVolatilityCubeElement> = match spec.smile_model() {
+                SmileModel::Interpolated => {
+                    self.build_one(spec, selector, level, reference_date).map(
+                        |(cube, labels)| -> SharedElement<dyn ADVolatilityCubeElement> {
+                            Rc::new(RefCell::new(
+                                cube.with_labels(&labels)
+                                    .with_calibration_instrument_ids(&labels),
+                            ))
+                        },
+                    )
+                }
+                SmileModel::Sabr(configuration) => {
+                    build_sabr(spec, configuration, selector, level, reference_date).map(
+                        |cube| -> SharedElement<dyn ADVolatilityCubeElement> {
+                            Rc::new(RefCell::new(cube))
+                        },
+                    )
+                }
+            }
+            .map_err(|error| {
+                error.context(format!("building volatility cube {}", spec.market_index()))
+            })?;
+            let element = VolatilityCubeElement::new(spec.market_index().clone(), cube);
             if cubes.insert(spec.market_index().clone(), element).is_some() {
                 return Err(QSError::InvalidValueErr(format!(
                     "Duplicate volatility cube configuration for index {}",
@@ -173,12 +194,61 @@ impl VolatilityCubeBuilder {
     }
 }
 
+/// Builds a SABR cube from an ATM volatility, `ρ` and `ν` per expiry and tenor.
+fn build_sabr(
+    spec: &VolatilityCubeConfiguration,
+    configuration: &SabrSmileConfiguration,
+    selector: &impl QuoteSelector,
+    level: Level,
+    reference_date: Date,
+) -> Result<SabrVolatilityCube<Recorded>> {
+    if spec.smile_type() != SmileType::Strike {
+        return Err(QSError::InvalidValueErr(format!(
+            "SABR cubes evaluate absolute strikes; configure smile_type Strike, not {:?}",
+            spec.smile_type()
+        )));
+    }
+    let quotes = collect_sabr_nodes(
+        spec.quotes(),
+        selector,
+        level,
+        spec.market_index(),
+        spec.volatility_type(),
+        true,
+    )?;
+    let mut nodes = Vec::with_capacity(quotes.len());
+    let mut labels = Vec::with_capacity(3 * quotes.len());
+    let mut atm_identifiers = Vec::with_capacity(quotes.len());
+    for quote in &quotes {
+        let tenor = quote.tenor().ok_or_else(|| {
+            QSError::InvalidValueErr(format!(
+                "SABR cube node {} lacks a tenor",
+                quote.labels()[0]
+            ))
+        })?;
+        nodes.push((quote.expiry(), tenor, quote.node()));
+        labels.extend(quote.labels().iter().cloned());
+        atm_identifiers.push(quote.labels()[0].clone());
+    }
+    Ok(SabrVolatilityCube::new(
+        reference_date,
+        spec.market_index().clone(),
+        spec.volatility_type().clone(),
+        *configuration,
+        nodes,
+    )?
+    .with_extrapolation_policy(spec.extrapolation_policy())
+    .with_labels(&labels)?
+    .with_calibration_instrument_ids(&atm_identifiers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prelude::{
         ExtrapolationPolicy, Quote, QuoteLevels, QuoteStore, SmileType, TimeUnit, VolatilityType,
     };
+    use crate::volatility::smilemodel::{SabrSmileConfiguration, SmileModel};
 
     const QUOTE: &str = "Swaption_USD_SOFR_1Y_5Y_Absolute_0.03_Black";
 
@@ -265,5 +335,51 @@ mod tests {
                 assert!(error.to_string().contains("Duplicate"));
             }
         }
+    }
+
+    #[test]
+    fn sabr_cube_exposes_every_node_quote_as_a_pillar() -> Result<()> {
+        let nodes = [
+            ("Swaption_USD_SOFR_1Y_5Y_ATM_Normal", 0.009),
+            ("SabrRho_Swaption_USD_SOFR_1Y_5Y", -0.2),
+            ("SabrNu_Swaption_USD_SOFR_1Y_5Y", 0.4),
+        ];
+        let mut store = QuoteStore::new(Date::new(2025, 1, 1));
+        for &(identifier, value) in &nodes {
+            store.add_quote(Quote::new(
+                identifier.parse()?,
+                QuoteLevels::with_mid(value),
+            ));
+        }
+        let identifiers: Vec<String> = nodes.iter().map(|(id, _)| (*id).to_string()).collect();
+        let sabr = SmileModel::Sabr(SabrSmileConfiguration::new(0.0)?);
+        let configuration = VolatilityCubeConfiguration::new(
+            MarketIndex::SOFR,
+            VolatilityType::Normal,
+            SmileType::Strike,
+            identifiers.clone(),
+        )
+        .with_smile_model(sabr);
+        let cubes = VolatilityCubeBuilder::new(vec![configuration]).build(&store, Level::Mid)?;
+        let cube = cubes
+            .get(&MarketIndex::SOFR)
+            .ok_or_else(|| QSError::NotFoundErr("SABR cube".into()))?
+            .cube();
+        assert_eq!(cube.pillar_labels(), Some(identifiers.clone()));
+        assert_eq!(
+            cube.calibration_instrument_ids(),
+            Some(vec![identifiers[0].clone()])
+        );
+        let delta = VolatilityCubeConfiguration::new(
+            MarketIndex::SOFR,
+            VolatilityType::Normal,
+            SmileType::Delta,
+            identifiers,
+        )
+        .with_smile_model(sabr);
+        assert!(VolatilityCubeBuilder::new(vec![delta])
+            .build(&store, Level::Mid)
+            .is_err());
+        Ok(())
     }
 }

@@ -48,7 +48,7 @@ jobs:
     - name: Run example regression tests
       run: >-
         cargo +stable test --locked
-        -p valuation-loans -p valuation-caps -p sensitivity
-        --bin valuation-loans --bin valuation-caps --bin risk-reprojection
+        -p valuation-loans -p valuation-caps -p sensitivity -p sabr
+        --bin valuation-loans --bin valuation-caps --bin risk-reprojection --bin sabr
     - name: Verify crate packaging
       run: cargo +stable publish -p quantsupport --dry-run

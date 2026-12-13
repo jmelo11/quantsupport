@@ -1,17 +1,37 @@
 use crate::{core::instrument::Instrument, time::date::Date};
 
-/// A [`Side`] representing the direction of the cashflows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Contractual direction from the perspective of the holder of the reported position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
-    /// Paying or shorting a position.
+    /// The holder pays a positive contractual amount or holds a short position.
     PayShort,
-    /// Receive or being long a position.
+    /// The holder receives a positive contractual amount or holds a long position.
     LongReceive,
 }
 
 impl Side {
-    /// Returns the sign associated with the side: `LongReceive` (incoming cashflows) is positive,
-    /// `PayShort` (outgoing cashflows) is negative.
+    /// Returns the counterparty's side of the same payment.
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::PayShort => Self::LongReceive,
+            Self::LongReceive => Self::PayShort,
+        }
+    }
+
+    /// Returns the settlement side of a finite net balance from the holder's perspective.
+    /// A fully offset balance uses the receive side by convention.
+    #[must_use]
+    pub const fn from_net_amount(balance: f64) -> Self {
+        if balance < 0.0 {
+            Self::PayShort
+        } else {
+            Self::LongReceive
+        }
+    }
+
+    /// Multiplier for converting a contractual amount to the holder's signed amount.
+    /// A positive contractual payment is received on `LongReceive` and paid on `PayShort`.
     #[must_use]
     pub const fn sign(&self) -> f64 {
         match self {

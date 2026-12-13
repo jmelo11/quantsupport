@@ -1,11 +1,15 @@
+//! Numeric reports returned by instrument and portfolio pricers.
+
+use std::collections::HashMap;
+
 use crate::{
-    core::cashflowaggregation::CouponDetails,
+    core::{cashflowaggregation::CouponDetails, trade::Side},
     currencies::currency::Currency,
     rates::interestrate::{InterestRate, RateDefinition},
     time::date::Date,
     utils::errors::{QSError, Result},
+    xva::visitors::exposureevaluator::ExposureResult,
 };
-use std::collections::HashMap;
 
 /// Economic cashflow kind used by numeric reports and aggregators.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,6 +24,8 @@ pub enum CashflowKind {
     Redemption,
     /// Principal advanced at origination.
     Disbursement,
+    /// An expected payment emitted by a scripted product.
+    ScriptedPayment,
 }
 
 impl CashflowKind {
@@ -31,6 +37,7 @@ impl CashflowKind {
             Self::FloatingRateCoupon => "FloatingRateCoupon",
             Self::OptionEmbeddedCoupon => "OptionEmbeddedCoupon",
             Self::Redemption => "Redemption",
+            Self::ScriptedPayment => "ScriptedPayment",
             Self::Disbursement => "Disbursement",
         }
     }
@@ -45,6 +52,7 @@ impl TryFrom<&str> for CashflowKind {
             "FloatingRateCoupon" => Ok(Self::FloatingRateCoupon),
             "OptionEmbeddedCoupon" => Ok(Self::OptionEmbeddedCoupon),
             "Redemption" => Ok(Self::Redemption),
+            "ScriptedPayment" => Ok(Self::ScriptedPayment),
             "Disbursement" => Ok(Self::Disbursement),
             _ => Err(QSError::InvalidValueErr(format!(
                 "Invalid cashflow kind: {label}"
@@ -71,6 +79,9 @@ pub struct CashflowRow<'a> {
     pub payment_date: Date,
     /// Economic cashflow kind.
     pub kind: &'a CashflowKind,
+    /// Holder's contractual payment side. A positive contractual amount is a receipt
+    /// on `LongReceive` and a payment on `PayShort`. Negative rates can reverse settlement.
+    pub side: Side,
     /// Signed, undiscounted payment in the cashflow's currency.
     pub amount: f64,
     /// Resolved floating coupon rate, in decimal units, when applicable.
@@ -89,6 +100,14 @@ pub struct CashflowRow<'a> {
     pub leg_index: usize,
 }
 
+impl CashflowRow<'_> {
+    /// Returns the payment before applying the holder's contractual side.
+    #[must_use]
+    pub const fn contractual_amount(&self) -> f64 {
+        self.amount * self.side.sign()
+    }
+}
+
 /// Column-oriented, undiscounted cashflow report.
 ///
 /// Each position across the columns describes one cashflow in its own currency;
@@ -103,6 +122,7 @@ pub struct CashflowsTable {
     coupon_details: Vec<Option<CouponDetails>>,
     payment_dates: Vec<Date>,
     cashflow_types: Vec<CashflowKind>,
+    sides: Vec<Side>,
     amount: Vec<f64>,
     fixing: Vec<Option<f64>>,
     accrual_periods: Vec<f64>,
@@ -120,6 +140,7 @@ impl CashflowsTable {
             coupon_details: Vec::new(),
             payment_dates: Vec::new(),
             cashflow_types: Vec::new(),
+            sides: Vec::new(),
             amount: Vec::new(),
             fixing: Vec::new(),
             accrual_periods: Vec::new(),
@@ -140,6 +161,7 @@ impl CashflowsTable {
             coupon_details: self.coupon_details[row].as_ref(),
             payment_date: self.payment_dates[row],
             kind: &self.cashflow_types[row],
+            side: self.sides[row],
             amount: self.amount[row],
             fixing: self.fixing[row],
             fixing_date: self.coupon_details[row]
@@ -168,6 +190,7 @@ impl CashflowsTable {
             }
             retain(&mut self.coupon_details, &self.payment_dates, cutoff);
             retain(&mut self.cashflow_types, &self.payment_dates, cutoff);
+            retain(&mut self.sides, &self.payment_dates, cutoff);
             retain(&mut self.amount, &self.payment_dates, cutoff);
             retain(&mut self.fixing, &self.payment_dates, cutoff);
             retain(&mut self.accrual_periods, &self.payment_dates, cutoff);
@@ -186,7 +209,8 @@ impl CashflowsTable {
         &self.payment_dates
     }
 
-    /// Returns contractual coupon metadata, including signed notional and fixing index.
+    /// Returns contractual coupon metadata, including the fixing index and the
+    /// principal before applying the row side.
     #[must_use]
     pub fn coupon_details(&self) -> &[Option<CouponDetails>] {
         &self.coupon_details
@@ -203,13 +227,10 @@ impl CashflowsTable {
         &self,
         convention: RateDefinition,
     ) -> Result<Vec<Option<InterestRate<f64>>>> {
-        self.coupon_details
-            .iter()
-            .zip(&self.amount)
-            .map(|(terms, interest)| {
-                terms
-                    .as_ref()
-                    .map(|terms| terms.implied_rate(*interest, convention))
+        self.rows()
+            .map(|row| {
+                row.coupon_details
+                    .map(|terms| terms.implied_rate(row.contractual_amount(), convention))
                     .transpose()
             })
             .collect()
@@ -217,8 +238,8 @@ impl CashflowsTable {
 
     /// Attaches contractual metadata to the most recently added cashflow.
     pub fn set_last_coupon_details(&mut self, details: CouponDetails) {
-        if let Some(last) = self.coupon_details.last_mut() {
-            *last = Some(details);
+        if let Some((last, side)) = self.coupon_details.last_mut().zip(self.sides.last()) {
+            *last = Some(details.into_contractual_terms(*side));
         }
     }
 
@@ -226,6 +247,12 @@ impl CashflowsTable {
     #[must_use]
     pub fn cashflow_types(&self) -> &[CashflowKind] {
         &self.cashflow_types
+    }
+
+    /// Returns the holder's contractual payment side for each row.
+    #[must_use]
+    pub fn sides(&self) -> &[Side] {
+        &self.sides
     }
 
     /// Returns signed, undiscounted amounts in each row's currency.
@@ -280,12 +307,15 @@ impl CashflowsTable {
         &self.leg_indices
     }
 
-    /// Adds a cashflow entry to the table.
+    /// Adds a payment from the holder's perspective. Supply the contractual amount
+    /// before applying `side`, including any negative interest from the coupon rate.
+    /// The table reports `amount * side.sign()` in the payment currency.
     #[allow(clippy::too_many_arguments)]
     pub fn add_cashflow(
         &mut self,
         payment_date: Date,
         cashflow_type: CashflowKind,
+        side: Side,
         amount: f64,
         fixing: Option<f64>,
         accrual_period: f64,
@@ -297,7 +327,8 @@ impl CashflowsTable {
         self.coupon_details.push(None);
         self.payment_dates.push(payment_date);
         self.cashflow_types.push(cashflow_type);
-        self.amount.push(amount);
+        self.sides.push(side);
+        self.amount.push(amount * side.sign());
         self.fixing.push(fixing);
         self.accrual_periods.push(accrual_period);
         self.currencies.push(currency);
@@ -328,6 +359,16 @@ impl Default for CashflowsTable {
 pub struct SensitivityMap {
     instrument_key: Vec<String>,
     exposure: Vec<f64>,
+}
+
+impl FromIterator<(String, f64)> for SensitivityMap {
+    fn from_iter<I: IntoIterator<Item = (String, f64)>>(entries: I) -> Self {
+        let (instrument_key, exposure) = entries.into_iter().unzip();
+        Self {
+            instrument_key,
+            exposure,
+        }
+    }
 }
 
 impl SensitivityMap {
@@ -401,6 +442,7 @@ pub struct EvaluationResults {
     identifier: String,
     /// Price or present value.
     price: Option<f64>,
+    exposure: Option<Box<ExposureResult>>,
     /// Yield to maturity.
     ytm: Option<f64>,
     /// Modified duration with respect to the bond's yield convention.
@@ -427,6 +469,7 @@ impl EvaluationResults {
             evaluation_date,
             identifier,
             price: None,
+            exposure: None,
             ytm: None,
             modified_duration: None,
             z_spread: None,
@@ -436,6 +479,19 @@ impl EvaluationResults {
             fair_rate: None,
             accrued_amount: None,
         }
+    }
+
+    /// Returns the requested exposure cubes and netting-set adjustments.
+    #[must_use]
+    pub fn exposure(&self) -> Option<&ExposureResult> {
+        self.exposure.as_deref()
+    }
+
+    /// Attaches the completed portfolio exposure calculation.
+    #[must_use]
+    pub fn with_exposure(mut self, exposure: ExposureResult) -> Self {
+        self.exposure = Some(Box::new(exposure));
+        self
     }
 
     /// Returns the reference or as-of date of the evaluation.
@@ -603,15 +659,18 @@ impl EvaluationResults {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::prelude::{DayCounter, MarketIndex, QSError};
+    use super::{CashflowKind, CashflowsTable};
+    use crate::prelude::{
+        CouponDetails, Currency, Date, DayCounter, MarketIndex, QSError, Result, Side,
+    };
 
     fn report() -> CashflowsTable {
         let mut flows = CashflowsTable::new();
         flows.add_cashflow(
             Date::new(2026, 6, 5),
             CashflowKind::FixedRateCoupon,
-            -20.0,
+            Side::PayShort,
+            20.0,
             None,
             120.0 / 360.0,
             Currency::EUR,
@@ -623,7 +682,7 @@ mod tests {
             CouponDetails::new(
                 Date::new(2026, 1, 31),
                 Date::new(2026, 5, 31),
-                -1_000.0,
+                1_000.0,
                 DayCounter::Thirty360,
             )
             .with_fixed_rate(0.06),
@@ -631,6 +690,7 @@ mod tests {
         flows.add_cashflow(
             Date::new(2026, 7, 1),
             CashflowKind::FloatingRateCoupon,
+            Side::LongReceive,
             500.0 * 0.04 * 91.0 / 360.0,
             Some(0.03),
             91.0 / 360.0,
@@ -651,6 +711,7 @@ mod tests {
         flows.add_cashflow(
             Date::new(2026, 4, 1),
             CashflowKind::Redemption,
+            Side::LongReceive,
             1e9,
             None,
             0.0,
@@ -660,6 +721,52 @@ mod tests {
             0,
         );
         flows
+    }
+
+    #[test]
+    fn attaching_saved_coupon_terms_uses_the_explicit_side_once(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let start = Date::new(2026, 1, 1);
+        let end = Date::new(2027, 1, 1);
+        let legacy = serde_json::json!({
+            "accrual_start": start, "accrual_end": end,
+            "notional": -100.0, "day_counter": DayCounter::Actual365, "rate": 0.05
+        });
+        let mut flows = CashflowsTable::new();
+        flows.add_cashflow(
+            end,
+            CashflowKind::FixedRateCoupon,
+            Side::PayShort,
+            5.0,
+            None,
+            1.0,
+            Currency::USD,
+            None,
+            None,
+            0,
+        );
+        flows.set_last_coupon_details(serde_json::from_value(legacy)?);
+        let terms = flows.coupon_details()[0]
+            .as_ref()
+            .ok_or_else(|| QSError::ValueNotSetErr("coupon terms".into()))?;
+        assert_eq!(terms.notional(), 100.0);
+        let saved = serde_json::to_value(terms)?;
+        flows.set_last_coupon_details(serde_json::from_value(saved)?);
+        assert_eq!(
+            flows.coupon_details()[0]
+                .as_ref()
+                .map(CouponDetails::notional),
+            Some(100.0)
+        );
+        assert_eq!(flows.amounts(), &[-5.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn cutoff_keeps_each_payment_with_its_side() {
+        let flows = report().with_payment_cutoff(Some(Date::new(2026, 6, 5)));
+        assert_eq!(flows.payment_dates(), &[Date::new(2026, 7, 1)]);
+        assert_eq!(flows.sides(), &[Side::LongReceive]);
     }
 
     #[test]
@@ -688,6 +795,7 @@ mod tests {
             .next_back()
             .ok_or_else(|| QSError::NotFoundErr("Last cashflow".into()))?;
         assert_eq!(first.payment_date, Date::new(2026, 6, 5));
+        assert_eq!(first.side, Side::PayShort);
         assert_eq!(first.amount, -20.0);
         assert_eq!(first.currency, Currency::EUR);
         let terms = first

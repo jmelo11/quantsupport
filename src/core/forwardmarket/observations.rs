@@ -28,8 +28,7 @@ impl ForwardMarketSource<'_> {
     /// Requires source FX rates and collateral discount curves.
     pub fn fx_forward(&self, base: Currency, quote: Currency, date: Date) -> Result<f64> {
         let context = self.context();
-        let policy =
-            BootstrapDiscountPolicy::new(context.base_index().clone(), context.base_currency());
+        let policy = BootstrapDiscountPolicy::from_csa_policy(context.csa_policy());
         let curve_factor = |currency| {
             let index = policy.discount_index_for_currency(currency)?;
             let curve = context

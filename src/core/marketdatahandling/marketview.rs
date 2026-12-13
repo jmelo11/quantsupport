@@ -184,8 +184,7 @@ impl<'a> MarketView<'a> {
             .cloned();
         let mut affected = false;
         let mut dependencies = HashSet::new();
-        let policy =
-            BootstrapDiscountPolicy::new(self.base.base_index().clone(), self.base.base_currency());
+        let policy = BootstrapDiscountPolicy::from_csa_policy(self.base.csa_policy());
         if let Some(configuration) = &mut configuration {
             affected = self.quote_changed(configuration.quotes());
             let fx = if let MarketIndex::Collateral(currency, collateral) = index {

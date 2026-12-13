@@ -28,6 +28,8 @@ use crate::{
 pub enum Request {
     /// Monetary present value in the pricer's currency and normalization.
     Value,
+    /// Exposure cubes and collateralized netting-set adjustments.
+    XVA,
     /// Decimal annual yield under the position's yield convention.
     YieldToMaturity,
     /// Modified duration with respect to the position's decimal yield.
@@ -36,7 +38,8 @@ pub enum Request {
     ZSpread,
     /// Option-adjusted spread produced by an issuer-call bond model.
     OAS,
-    /// Raw first-order value derivatives keyed by market-pillar labels.
+    /// Raw first-order derivatives keyed by market input. For a netting portfolio,
+    /// these are the derivatives of its combined valuation adjustments.
     Sensitivities,
     /// Signed, undiscounted cashflows. `true` selects payments strictly after
     /// evaluation; `false` includes the complete schedule from origination.
@@ -118,6 +121,7 @@ impl Request {
             Self::Cashflows(_) => 6,
             Self::FairRate(_) => 7,
             Self::AccruedAmount(_, _) => 8,
+            Self::XVA => 9,
         }
     }
 }
@@ -245,10 +249,10 @@ where
 /// Default cashflow reporting from resolved legs supplied by pricing state.
 ///
 /// `T` is the position and `S` supplies its legs. Floating fixings must already
-/// have been resolved by the pricer. The report preserves leg/cashflow order,
-/// applies leg-side signs and reverses disbursements. Positive amounts are
-/// receipts and negative amounts are payments. It does not filter payment dates
-/// or apply discounting.
+/// have been resolved by the pricer. Each row gives the holder's contractual
+/// payment side and signed, undiscounted amount in leg and cashflow order.
+/// Disbursements use the opposite side to repayments. Positive reported amounts
+/// are receipts and negative amounts are payments.
 pub trait HandleCashflows<T, S>
 where
     S: LegsProvider<Recorded>,
@@ -267,12 +271,11 @@ where
 
         for (leg_index, leg) in state.legs().iter().enumerate() {
             let currency = leg.currency();
-            let side = leg.side().sign();
-
             for cashflow in leg.cashflows() {
+                let side = cashflow.payment_side(leg.side());
                 match cashflow {
                     CashflowType::FixedRateCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
+                        let amount = coupon.amount()?.value();
                         let payment_date = coupon.payment_date();
                         let accrual_start = coupon.accrual_start_date();
                         let accrual_end = coupon.accrual_end_date();
@@ -284,6 +287,7 @@ where
                         cashflows_table.add_cashflow(
                             payment_date,
                             CashflowKind::FixedRateCoupon,
+                            side,
                             amount,
                             None,
                             accrual_period,
@@ -296,14 +300,14 @@ where
                             CouponDetails::new(
                                 accrual_start,
                                 accrual_end,
-                                coupon.notional() * side,
+                                coupon.notional(),
                                 coupon.rate().day_counter(),
                             )
                             .with_fixed_rate(coupon.rate().rate().value()),
                         );
                     }
                     CashflowType::FloatingRateCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
+                        let amount = coupon.amount()?.value();
                         let payment_date = coupon.payment_date();
                         let accrual_start = coupon.accrual_start_date();
                         let accrual_end = coupon.accrual_end_date();
@@ -315,6 +319,7 @@ where
                         cashflows_table.add_cashflow(
                             payment_date,
                             CashflowKind::FloatingRateCoupon,
+                            side,
                             amount,
                             fixing,
                             accrual_period,
@@ -327,7 +332,7 @@ where
                             CouponDetails::new(
                                 accrual_start,
                                 accrual_end,
-                                coupon.notional() * side,
+                                coupon.notional(),
                                 coupon.day_counter(),
                             )
                             .with_floating_rate(
@@ -346,7 +351,7 @@ where
                         );
                     }
                     CashflowType::OptionEmbeddedCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
+                        let amount = coupon.amount()?.value();
                         let payment_date = coupon.payment_date();
                         let accrual_start = coupon.accrual_start_date();
                         let accrual_end = coupon.accrual_end_date();
@@ -357,6 +362,7 @@ where
                         cashflows_table.add_cashflow(
                             payment_date,
                             CashflowKind::OptionEmbeddedCoupon,
+                            side,
                             amount,
                             fixing,
                             accrual_period,
@@ -369,7 +375,7 @@ where
                             CouponDetails::new(
                                 accrual_start,
                                 accrual_end,
-                                coupon.notional() * side,
+                                coupon.notional(),
                                 day_counter,
                             )
                             .with_floating_rate(
@@ -383,12 +389,13 @@ where
                         );
                     }
                     CashflowType::Redemption(cashflow) | CashflowType::ConstantAmount(cashflow) => {
-                        let amount = cashflow.amount()?.value() * side;
+                        let amount = cashflow.amount()?.value();
                         let payment_date = cashflow.payment_date();
 
                         cashflows_table.add_cashflow(
                             payment_date,
                             CashflowKind::Redemption,
+                            side,
                             amount,
                             None,
                             0.0,
@@ -399,12 +406,13 @@ where
                         );
                     }
                     CashflowType::Disbursement(cashflow) => {
-                        let amount = -cashflow.amount()?.value() * side;
+                        let amount = cashflow.amount()?.value();
                         let payment_date = cashflow.payment_date();
 
                         cashflows_table.add_cashflow(
                             payment_date,
                             CashflowKind::Disbursement,
+                            side,
                             amount,
                             None,
                             0.0,
@@ -429,19 +437,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{accrued_amount, HandleCashflows, LegsProvider, Request};
     use crate::{
         ad::Recorded,
-        core::{instrument::AssetClass, trade::Side},
+        core::{evaluationresults::CashflowKind, instrument::AssetClass, trade::Side},
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,
         instruments::cashflows::{
-            cashflow::SimpleCashflow, fixedratecoupon::FixedRateCoupon,
+            cashflow::SimpleCashflow, cashflowtype::CashflowType, fixedratecoupon::FixedRateCoupon,
             floatingratecoupon::FloatingRateCoupon, leg::Leg,
             optionembeddedcoupon::OptionEmbeddedCoupon, payoffops::PayoffOps,
         },
         rates::interestrate::InterestRate,
         time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::Result,
     };
 
     /// Mock trade type for testing
@@ -558,6 +567,20 @@ mod tests {
             for (amount, receipt) in table.amounts().iter().zip(expected_receipts) {
                 assert!((amount - receipt * side.sign()).abs() < 1e-10);
             }
+            assert_eq!(
+                table.sides(),
+                &[
+                    side,
+                    side,
+                    side,
+                    side,
+                    side.opposite(),
+                    side,
+                    side,
+                    side,
+                    side
+                ]
+            );
             assert_eq!(table.fixing()[1], Some(0.04));
             assert_eq!(table.fixing()[2], Some(0.05));
             assert_eq!(table.fixing()[6], Some(-0.02));

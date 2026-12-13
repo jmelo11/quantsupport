@@ -539,7 +539,7 @@ where
             }
             Request::OAS => callable,
             Request::ZSpread => !callable,
-            Request::FairRate(_) => false,
+            Request::FairRate(_) | Request::XVA => false,
         })
         .collect();
     let requests = supported.as_slice();
@@ -738,7 +738,7 @@ where
                     engine.handle_accrued_amount(trade, &mut state, *start, *end)?,
                 );
             }
-            Request::FairRate(_) => {}
+            Request::FairRate(_) | Request::XVA => {}
         }
     }
     Ok(results)
@@ -1436,7 +1436,14 @@ mod tests {
         assert!(short_scalar
             .into_contingent_claims("SHORT")?
             .iter()
-            .all(|claim| claim.side() == Side::PayShort));
+            .all(|claim| {
+                let expected = if claim.payment_date() == evaluation {
+                    Side::LongReceive // The short position receives the initial advance.
+                } else {
+                    Side::PayShort
+                };
+                claim.side() == expected
+            }));
         assert_eq!(base.instrument().leg().side(), Side::LongReceive);
         Ok(())
     }

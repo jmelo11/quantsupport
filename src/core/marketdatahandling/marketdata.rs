@@ -11,7 +11,7 @@ use crate::{
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    quotes::{fxstore::FxStore, quote::Level, quotestore::QuoteStore},
+    quotes::{fixingstore::FixingStore, fxstore::FxStore, quote::Level, quotestore::QuoteStore},
     time::date::Date,
     utils::errors::Result,
     volatility::modelcalibration::ModelCalibrationConfiguration,
@@ -26,7 +26,8 @@ pub struct MarketDataRequest {
     fixings_request: Option<Vec<FixingRequest>>,
     fx_request: Option<Vec<FxRequest>>,
     pricer_configuration_request: Option<Vec<InstrumentType>>,
-    calibration_request: Option<ModelCalibrationConfiguration>,
+    calibration_requests: Vec<ModelCalibrationConfiguration>,
+    fixing_history_requested: bool,
 }
 
 impl MarketDataRequest {
@@ -42,7 +43,8 @@ impl MarketDataRequest {
             fixings_request,
             fx_request,
             pricer_configuration_request: None,
-            calibration_request: None,
+            calibration_requests: Vec::new(),
+            fixing_history_requested: false,
         }
     }
 
@@ -105,14 +107,43 @@ impl MarketDataRequest {
     /// Returns the basket whose instrument quote details are required.
     #[must_use]
     pub const fn calibration_request(&self) -> Option<&ModelCalibrationConfiguration> {
-        self.calibration_request.as_ref()
+        self.calibration_requests.as_slice().first()
+    }
+
+    /// Returns the calibration baskets needed by the valuation's models.
+    #[must_use]
+    pub fn calibration_requests(&self) -> &[ModelCalibrationConfiguration] {
+        &self.calibration_requests
+    }
+
+    /// Requests the union of quote observations used by these calibrations.
+    #[must_use]
+    pub fn with_calibration_requests(
+        mut self,
+        requests: Vec<ModelCalibrationConfiguration>,
+    ) -> Self {
+        self.calibration_requests = requests;
+        self
+    }
+
+    /// Requests the fixing history used to resolve partially accrued exposure claims.
+    #[must_use]
+    pub const fn with_fixing_history(mut self) -> Self {
+        self.fixing_history_requested = true;
+        self
+    }
+
+    /// Whether the valuation needs the shared historical fixing store.
+    #[must_use]
+    pub const fn fixing_history_requested(&self) -> bool {
+        self.fixing_history_requested
     }
 
     /// Requests quote details for a model calibration basket. Its surface or
     /// cube and calibration curve must also be requested as constructed elements.
     #[must_use]
     pub fn with_calibration_request(mut self, request: ModelCalibrationConfiguration) -> Self {
-        self.calibration_request = Some(request);
+        self.calibration_requests = vec![request];
         self
     }
 }
@@ -122,6 +153,8 @@ impl MarketDataRequest {
 #[derive(Clone)]
 pub struct MarketData {
     base_currency: Option<Currency>,
+    base_index: Option<MarketIndex>,
+    fixing_history: Option<FixingStore>,
     fixings: HashMap<MarketIndex, BTreeMap<Date, f64>>,
     fx_store: Option<FxStore>,
     constructed_elements: ConstructedElementStore,
@@ -146,6 +179,8 @@ impl MarketData {
     ) -> Self {
         Self {
             base_currency: None,
+            base_index: None,
+            fixing_history: None,
             fixings,
             constructed_elements,
             fx_store: None,
@@ -180,6 +215,32 @@ impl MarketData {
     #[must_use]
     pub const fn with_base_currency(mut self, currency: Currency) -> Self {
         self.base_currency = Some(currency);
+        self
+    }
+
+    /// Returns the reporting currency's discount index.
+    #[must_use]
+    pub const fn base_index(&self) -> Option<&MarketIndex> {
+        self.base_index.as_ref()
+    }
+
+    /// Attaches the market's domestic discount index.
+    #[must_use]
+    pub fn with_base_index(mut self, index: MarketIndex) -> Self {
+        self.base_index = Some(index);
+        self
+    }
+
+    /// Returns the requested historical observations.
+    #[must_use]
+    pub const fn fixing_history(&self) -> Option<&FixingStore> {
+        self.fixing_history.as_ref()
+    }
+
+    /// Attaches a snapshot of historical observations for claim preprocessing.
+    #[must_use]
+    pub fn with_fixing_history(mut self, history: FixingStore) -> Self {
+        self.fixing_history = Some(history);
         self
     }
 

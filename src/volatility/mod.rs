@@ -11,6 +11,18 @@ pub mod interpolatedvolatilitysurface;
 pub mod modelcalibration;
 /// Reorients FX volatility requests between the canonical and requested currency pairs.
 pub mod orientedfxvolsurface;
+/// Evaluates the SABR implied-volatility smile and inverts its ATM volatility.
+pub mod sabr;
+/// Holds and interpolates the SABR inputs of one volatility-market node.
+pub mod sabrnode;
+/// Groups configured ATM volatility and SABR parameter quotes into nodes.
+pub mod sabrnodequotes;
+/// Provides the SABR volatility cube.
+pub mod sabrvolatilitycube;
+/// Provides the SABR volatility surface.
+pub mod sabrvolatilitysurface;
+/// Selects how configured volatility markets build their smiles.
+pub mod smilemodel;
 /// Defines the query interface for three-dimensional volatility data.
 pub mod volatilitycube;
 /// Constructs volatility cubes from market quotes and configuration.

@@ -80,7 +80,11 @@ factors.
 
 Volatility configurations set the market index, Black or Normal convention,
 smile coordinates, source quotes, and extrapolation policy. `Reject` is the
-default. Use `Flat` only if you want flat extrapolation.
+default. Use `Flat` only if you want flat extrapolation. The optional
+`smile_model` is `"Interpolated"` by default, or
+`{"Sabr": {"beta": 0.5, "shift": 0.0}}` for a SABR smile built from ATM
+volatility and `SabrRho`/`SabrNu` quotes; see
+[Volatility markets](../curves/volatility.md#sabr-smiles).
 
 ## Typed models and calibration sources
 
@@ -122,7 +126,8 @@ error; the library does not create interpolated calibration contracts.
 `PricerConfiguration` selects an instrument family, a pricing method, and model
 assignments.
 
-- Swaptions can use `HullWhiteClosedForm`.
+- Swaptions can use `BlackClosedForm` (Black or Bachelier from the cube's
+  volatility type) or `HullWhiteClosedForm`.
 - Callable bonds use `TreeBased` or `BackwardFourierEvolution`, with their
   numerical grids.
 

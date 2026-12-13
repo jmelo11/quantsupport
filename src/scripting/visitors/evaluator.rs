@@ -402,7 +402,7 @@ impl<'a> NodeConstVisitor for SingleScenarioEvaluator<'a> {
                             date,
                             data.currency,
                             current_value,
-                            value,
+                            market_data.reporting_value(value),
                         ));
                     }
                 }

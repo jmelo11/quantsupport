@@ -78,6 +78,17 @@ fn parse_strike(id: &str, kind: &str, value: &str) -> Result<Strike> {
     }
 }
 
+/// Parses the strike of an FX option identifier: `StrikeKind_StrikeValue` or a bare `ATM`.
+fn parse_fx_option_strike(id: &str, parts: &[&str]) -> Result<Strike> {
+    match parts {
+        [_, _, _, kind] if kind.eq_ignore_ascii_case("atm") => Ok(Strike::Atm),
+        [_, _, _, kind, value] => parse_strike(id, kind, value),
+        _ => Err(QSError::InvalidValueErr(format!(
+            "FX option identifier requires `Expiry_StrikeKind_StrikeValue` or `Expiry_ATM`: {id}"
+        ))),
+    }
+}
+
 /// Quote level enumeration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
@@ -209,6 +220,21 @@ pub enum QuoteInstrument {
     CapFloor,
     /// Credit default swap (par-spread quote).
     Cds,
+    /// SABR smile parameter (`ρ` or `ν`) at one volatility-market node.
+    SabrParameter,
+}
+
+/// SABR smile parameter quoted at a volatility-market node.
+///
+/// The ATM volatility is quoted with the ordinary option identifier and an
+/// `ATM` strike, and `α` is implied from it. These quotes supply the other
+/// two parameters.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum SabrParameter {
+    /// Forward-volatility correlation `ρ`, strictly between -1 and 1.
+    Rho,
+    /// Volatility of volatility `ν`, per square-root year.
+    Nu,
 }
 
 /// Represents the strategy for which the volatility quotes.
@@ -344,6 +370,7 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// | `bond_calibration_strategy()` | Whether the bond quote supplies a yield or a price. |
 /// | `fx_forward_calibration_strategy()` | Whether the FX forward quote supplies forward points or an outright rate. |
 /// | `option_strategy()` | Caplet/floorlet quote strategy, such as `Straddle`. |
+/// | `sabr_parameter()` | Parameter (`Rho` or `Nu`) of a SABR parameter quote. |
 ///
 /// Tenors are relative periods. Builders use the market reference date and the
 /// instrument's conventions to resolve actual start, expiry and payment dates.
@@ -421,6 +448,8 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// EUR/USD forward whose quote is the outright rate.
 ///
 /// Equity and FX option identifiers accept `Absolute` and `Relative` strike kinds.
+/// An FX option identifier can also end in `ATM`, as in `FxCall_EURUSD_1Y_ATM`,
+/// to quote the at-the-money volatility used by a SABR surface.
 /// `EquityCall_USD_AAPL_6M_Absolute_150` identifies a six-month USD call on AAPL
 /// with a strike of 150. A relative strike is an offset from the forward.
 ///
@@ -442,6 +471,28 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// volatility. Volatilities use decimals: a Black value of
 /// `0.20` means 20%. The caplet/floorlet `Strategy` field accepts `Straddle`,
 /// `Strangle`, `RiskReversal` or `Butterfly`, as defined by `OptionStrategy`.
+///
+/// # SABR parameters
+///
+/// A SABR volatility market is described at each node by an at-the-money
+/// volatility and two parameter quotes. The ATM volatility uses the ordinary
+/// option identifier with an `ATM` strike, such as
+/// `Swaption_USD_SOFR_1Y_5Y_ATM_Normal`,
+/// `CapletFloorlet_USD_SOFR_3M_1Y_ATM_Straddle_Normal` or `FxCall_EURUSD_1Y_ATM`.
+/// The parameter quotes name the parameter, the option family and the node:
+///
+/// | Identifier | What it describes |
+/// | --- | --- |
+/// | `SabrRho_Swaption_CCY_Index_Expiry_SwapTenor` | Correlation `ρ` of a swaption-cube node. |
+/// | `SabrNu_Swaption_CCY_Index_Expiry_SwapTenor` | Volatility of volatility `ν` of a swaption-cube node. |
+/// | `SabrRho_CapletFloorlet_CCY_Index_IndexTenor_Expiry` | `ρ` of a caplet-surface expiry. |
+/// | `SabrNu_CapletFloorlet_CCY_Index_IndexTenor_Expiry` | `ν` of a caplet-surface expiry. |
+/// | `SabrRho_FxOption_PAIR_Expiry` | `ρ` of an FX-surface expiry. |
+/// | `SabrNu_FxOption_PAIR_Expiry` | `ν` of an FX-surface expiry. |
+///
+/// `ρ` is a decimal correlation, such as `-0.25`, and `ν` is per square-root
+/// year, such as `0.45`. For example, `SabrNu_Swaption_USD_SOFR_1Y_5Y` is the
+/// volatility of volatility of the one-year into five-year SOFR swaption node.
 ///
 /// # Day-count parameters
 ///
@@ -579,6 +630,9 @@ pub struct QuoteDetails {
     compounding: Option<Compounding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frequency: Option<Frequency>,
+    /// SABR parameter supplied by a `SabrRho`/`SabrNu` quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sabr_parameter: Option<SabrParameter>,
 }
 
 impl QuoteDetails {
@@ -618,6 +672,7 @@ impl QuoteDetails {
             yield_day_counter: None,
             compounding: None,
             frequency: None,
+            sabr_parameter: None,
         }
     }
 
@@ -819,10 +874,22 @@ impl QuoteDetails {
         self.yield_day_counter
     }
 
+    /// Returns the SABR parameter of a `SabrRho`/`SabrNu` quote.
+    #[must_use]
+    pub const fn sabr_parameter(&self) -> Option<SabrParameter> {
+        self.sabr_parameter
+    }
+
     // -----------------------------------------------------------------------
     // Builder setters
     // -----------------------------------------------------------------------
 
+    /// Sets the SABR parameter carried by a parameter quote.
+    #[must_use]
+    pub const fn with_sabr_parameter(mut self, parameter: SabrParameter) -> Self {
+        self.sabr_parameter = Some(parameter);
+        self
+    }
     /// Sets the option strategy.
     #[must_use]
     pub const fn with_option_strategy(mut self, s: OptionStrategy) -> Self {
@@ -1767,19 +1834,15 @@ impl QuoteDetails {
             .with_strike(strike))
     }
 
-    /// `{Instrument}_{CCYPAIR}_{Expiry}_{StrikeKind}_{Strike}` — e.g. `FxCall_EURUSD_1Y_Absolute_1.10`
+    /// `{Instrument}_{CCYPAIR}_{Expiry}_{StrikeKind}_{Strike}` — e.g. `FxCall_EURUSD_1Y_Absolute_1.10`,
+    /// or `{Instrument}_{CCYPAIR}_{Expiry}_ATM` for an at-the-money quote.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
     pub fn parse_fx_call(id: &str, parts: &[&str]) -> Result<Self> {
-        if parts.len() < 5 {
-            return Err(QSError::InvalidValueErr(format!(
-                "FxCall identifier too short: {id}"
-            )));
-        }
         let (base, quote_ccy) = parse_fx_pair(parts[1])?;
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
-        let strike = parse_strike(id, parts[3], parts[4])?;
+        let strike = parse_fx_option_strike(id, parts)?;
 
         Ok(Self::new(id.to_string(), QuoteInstrument::FxCall)
             .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
@@ -1790,19 +1853,15 @@ impl QuoteDetails {
             .with_strike(strike))
     }
 
-    /// `{Instrument}_{CCYPAIR}_{Expiry}_{StrikeKind}_{Strike}` — e.g. `FxPut_EURUSD_1Y_Absolute_1.10`
+    /// `{Instrument}_{CCYPAIR}_{Expiry}_{StrikeKind}_{Strike}` — e.g. `FxPut_EURUSD_1Y_Absolute_1.10`,
+    /// or `{Instrument}_{CCYPAIR}_{Expiry}_ATM` for an at-the-money quote.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
     pub fn parse_fx_put(id: &str, parts: &[&str]) -> Result<Self> {
-        if parts.len() < 5 {
-            return Err(QSError::InvalidValueErr(format!(
-                "FxPut identifier too short: {id}"
-            )));
-        }
         let (base, quote_ccy) = parse_fx_pair(parts[1])?;
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
-        let strike = parse_strike(id, parts[3], parts[4])?;
+        let strike = parse_fx_option_strike(id, parts)?;
 
         Ok(Self::new(id.to_string(), QuoteInstrument::FxPut)
             .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
@@ -1811,6 +1870,55 @@ impl QuoteDetails {
             .with_tenor(tenor)
             .with_option_expiry(tenor)
             .with_strike(strike))
+    }
+
+    /// SABR parameter quote at one node of a volatility surface or cube.
+    ///
+    /// The first field selects the parameter and the second the option family
+    /// whose node it describes:
+    ///
+    /// - `SabrRho_Swaption_CCY_Index_Expiry_SwapTenor` (cube node);
+    /// - `SabrRho_CapletFloorlet_CCY_Index_IndexTenor_Expiry` (surface node);
+    /// - `SabrRho_FxOption_PAIR_Expiry` (surface node).
+    ///
+    /// `SabrNu_...` uses the same layouts for the volatility of volatility.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown family or malformed node coordinates.
+    pub fn parse_sabr_parameter(
+        id: &str,
+        parts: &[&str],
+        parameter: SabrParameter,
+    ) -> Result<Self> {
+        let family = parts.get(1).map(|family| family.to_ascii_lowercase());
+        let details = Self::new(id.to_string(), QuoteInstrument::SabrParameter)
+            .with_sabr_parameter(parameter);
+        match (family.as_deref(), parts.len()) {
+            (Some("swaption"), 6) => Ok(details
+                .with_currency(parts[2].to_ascii_uppercase().parse()?)
+                .with_market_index(parts[3].parse()?)
+                .with_option_expiry(Period::from_str(&parts[4].to_ascii_uppercase())?)
+                .with_tenor(Period::from_str(&parts[5].to_ascii_uppercase())?)),
+            (Some("capletfloorlet"), 6) => Ok(details
+                .with_currency(parts[2].to_ascii_uppercase().parse()?)
+                .with_market_index(parts[3].parse()?)
+                .with_index_tenor(Period::from_str(&parts[4].to_ascii_uppercase())?)
+                .with_option_expiry(Period::from_str(&parts[5].to_ascii_uppercase())?)),
+            (Some("fxoption"), 4) => {
+                let (base, quote_ccy) = parse_fx_pair(parts[2])?;
+                let expiry = Period::from_str(&parts[3].to_ascii_uppercase())?;
+                Ok(details
+                    .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
+                    .with_pay_currency(base)
+                    .with_receive_currency(quote_ccy)
+                    .with_option_expiry(expiry))
+            }
+            _ => Err(QSError::InvalidValueErr(format!(
+                "SABR parameter identifier must be `Sabr{{Rho|Nu}}_Swaption_CCY_Index_Expiry_Tenor`, \
+                 `Sabr{{Rho|Nu}}_CapletFloorlet_CCY_Index_IndexTenor_Expiry` or \
+                 `Sabr{{Rho|Nu}}_FxOption_PAIR_Expiry`: {id}"
+            ))),
+        }
     }
 
     /// Parses a direct discount-factor or zero-rate pillar and its optional rate conventions.
@@ -1893,6 +2001,8 @@ impl QuoteDetails {
             "fxcall" => Self::parse_fx_call(s, &parts),
             "fxput" => Self::parse_fx_put(s, &parts),
             "cds" => Self::parse_cds(s, &parts),
+            "sabrrho" => Self::parse_sabr_parameter(s, &parts, SabrParameter::Rho),
+            "sabrnu" => Self::parse_sabr_parameter(s, &parts, SabrParameter::Nu),
             other => Err(QSError::InvalidValueErr(format!(
                 "Unknown instrument type in identifier: {other}"
             ))),
@@ -2124,6 +2234,11 @@ impl Quote {
             ))),
             QuoteInstrument::Cds => Err(QSError::NotImplementedErr(
                 "CDS quotes are consumed by the credit curve bootstrapper, not the \
+                 calibration-instrument builder"
+                    .into(),
+            )),
+            QuoteInstrument::SabrParameter => Err(QSError::NotImplementedErr(
+                "SABR parameter quotes are consumed by SABR volatility markets, not the \
                  calibration-instrument builder"
                     .into(),
             )),
@@ -3045,6 +3160,54 @@ mod tests {
         let det: QuoteDetails = "EquityPut_USD_SPX_1Y_Relative_0.05".parse().unwrap();
         assert_eq!(*det.instrument(), QuoteInstrument::EquityPut);
         assert_eq!(det.strike(), Some(Strike::Relative(0.05)));
+    }
+
+    #[test]
+    fn parse_sabr_parameter_and_atm_option_identifiers() -> Result<()> {
+        let swaption: QuoteDetails = "SabrRho_Swaption_USD_SOFR_1Y_5Y".parse()?;
+        assert_eq!(*swaption.instrument(), QuoteInstrument::SabrParameter);
+        assert_eq!(swaption.sabr_parameter(), Some(SabrParameter::Rho));
+        assert_eq!(swaption.market_index(), Some(&MarketIndex::SOFR));
+        assert_eq!(
+            swaption.option_expiry(),
+            Some(Period::new(1, TimeUnit::Years))
+        );
+        assert_eq!(swaption.tenor(), Some(Period::new(5, TimeUnit::Years)));
+
+        let caplet: QuoteDetails = "SabrNu_CapletFloorlet_EUR_EURIBOR6m_6M_2Y".parse()?;
+        assert_eq!(caplet.sabr_parameter(), Some(SabrParameter::Nu));
+        assert_eq!(caplet.market_index(), Some(&MarketIndex::EURIBOR6m));
+        assert_eq!(caplet.index_tenor(), Some(Period::new(6, TimeUnit::Months)));
+        assert_eq!(
+            caplet.option_expiry(),
+            Some(Period::new(2, TimeUnit::Years))
+        );
+
+        let fx: QuoteDetails = "SabrRho_FxOption_USDCOP_3M".parse()?;
+        assert_eq!(
+            fx.market_index(),
+            Some(&MarketIndex::FxPair(FxPair::new(
+                Currency::USD,
+                Currency::COP
+            )?))
+        );
+        assert_eq!(fx.option_expiry(), Some(Period::new(3, TimeUnit::Months)));
+
+        let atm: QuoteDetails = "FxPut_EURUSD_1Y_ATM".parse()?;
+        assert_eq!(atm.strike(), Some(Strike::Atm));
+        assert!("FxCall_EURUSD_1Y_Absolute".parse::<QuoteDetails>().is_err());
+        for invalid in [
+            "SabrRho_Swaption_USD_SOFR_1Y",
+            "SabrNu_Cap_USD_SOFR_1Y_5Y",
+            "SabrRho_FxOption_EURUSD_1Y_ATM",
+        ] {
+            assert!(invalid.parse::<QuoteDetails>().is_err(), "{invalid}");
+        }
+        let restored: QuoteDetails = serde_json::to_value(&swaption)
+            .and_then(serde_json::from_value)
+            .map_err(|error| QSError::SerializationErr(error.to_string()))?;
+        assert_eq!(restored.sabr_parameter(), Some(SabrParameter::Rho));
+        Ok(())
     }
 
     #[test]

@@ -347,10 +347,7 @@ impl<T: Scalar> MakeInstrument for MakeSwap<T> {
             .build()?;
 
         // Floating leg: opposite side
-        let floating_side = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
-        };
+        let floating_side = side.opposite();
 
         let mut floating_leg = MakeLeg::<T>::default()
             .with_leg_id(1)

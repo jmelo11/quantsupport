@@ -89,6 +89,8 @@ pub struct PricingContext {
     base_currency: Currency,
     /// Base collateral remuneration index used with the base currency; defaults to SOFR.
     base_index: MarketIndex,
+    /// Per-currency discount curves replacing `Collateral(currency, base)` curves.
+    collateral_curves: Vec<(Currency, MarketIndex)>,
     /// Requires stored index fixings strictly before evaluation when true (the default).
     /// Today and future observations are projected; false projects every observation.
     anchor_fixings: bool,
@@ -115,13 +117,20 @@ impl PricingContext {
         self.invalidate_market();
         self.base_currency = policy.base_currency();
         self.base_index = policy.collateral_index().clone();
+        self.collateral_curves = policy.collateral_curves().to_vec();
         self
     }
 
-    /// Returns the default collateral policy for derivative valuation.
+    /// Returns the default collateral policy for derivative valuation and
+    /// curve construction, including its per-currency collateral curves.
     #[must_use]
     pub fn csa_policy(&self) -> SingleCurveCSADiscountPolicy {
-        SingleCurveCSADiscountPolicy::new(self.base_index.clone(), self.base_currency)
+        let mut policy =
+            SingleCurveCSADiscountPolicy::new(self.base_index.clone(), self.base_currency);
+        for (currency, index) in &self.collateral_curves {
+            policy = policy.with_collateral_curve(*currency, index.clone());
+        }
+        policy
     }
 
     /// Creates a new pricing data context.
@@ -146,6 +155,7 @@ impl PricingContext {
             market_advancement_details: None,
             base_currency: Currency::USD, // Default base currency
             base_index: MarketIndex::SOFR,
+            collateral_curves: Vec::new(),
             anchor_fixings: true,
         }
     }
@@ -461,7 +471,7 @@ impl PricingContext {
         self.request_cache.clear();
         self.constructed_elements = self.supplied_elements.clone();
         // Bootstrap discount curves.
-        let policy = BootstrapDiscountPolicy::new(self.base_index.clone(), self.base_currency);
+        let policy = BootstrapDiscountPolicy::from_csa_policy(self.csa_policy());
         let bootstrapper = MultiCurveBootstrapper::new(self.curve_configurations.clone(), policy)
             .with_market_stores(&self.fx_store, &self.fixing_store);
         let (curves, snapshots) = bootstrapper
@@ -558,7 +568,7 @@ impl PricingContext {
         selector: &impl QuoteSelector,
     ) -> Result<HashMap<MarketIndex, crate::core::elements::curveelement::DividendCurveElement>>
     {
-        let policy = BootstrapDiscountPolicy::new(self.base_index.clone(), self.base_currency);
+        let policy = BootstrapDiscountPolicy::from_csa_policy(self.csa_policy());
         let curves =
             MultiCurveBootstrapper::new(self.dividend_curve_configurations.clone(), policy)
                 .with_market_stores(&self.fx_store, &self.fixing_store)
@@ -804,27 +814,27 @@ impl PricingContext {
             }
         }
 
-        let calibration_quotes = request
-            .calibration_request()
-            .map(|calibration| {
-                let mut quotes = QuoteStore::new(self.evaluation_date());
-                for identifier in calibration.resolve_instrument_ids(&constructed_elements)? {
-                    let quote = selector.select(&identifier).ok_or_else(|| {
-                        QSError::NotFoundErr(format!("Calibration quote not found: {identifier}"))
-                    })?;
-                    quotes.add_quote(quote);
-                }
-                Ok::<_, QSError>(quotes)
-            })
-            .transpose()?;
+        let mut calibration_quotes = QuoteStore::new(self.evaluation_date());
+        for basket in request.calibration_requests() {
+            for identifier in basket.resolve_instrument_ids(&constructed_elements)? {
+                let quote = selector.select(&identifier).ok_or_else(|| {
+                    QSError::NotFoundErr(format!("Calibration quote not found: {identifier}"))
+                })?;
+                calibration_quotes.add_quote(quote);
+            }
+        }
         let mut md = MarketData::new(fixings, constructed_elements)
             .with_base_currency(self.base_currency)
+            .with_base_index(self.base_index.clone())
             .with_anchor_fixings(self.anchor_fixings)
             .with_quote_level(self.quote_level)
             .with_fx_store(fx_store)
             .with_pricer_configurations(pricer_configurations);
-        if let Some(quotes) = calibration_quotes {
-            md = md.with_calibration_quotes(quotes);
+        if request.fixing_history_requested() {
+            md = md.with_fixing_history(self.fixing_store.clone());
+        }
+        if !request.calibration_requests().is_empty() {
+            md = md.with_calibration_quotes(calibration_quotes);
         }
 
         Ok(md)
@@ -1154,6 +1164,72 @@ mod tests {
             );
         }
         assert!((factor(&context)? - base).abs() < 1e-12);
+        Ok(())
+    }
+
+    /// Zero-basis setup: the EUR OIS curve discounts itself under a USD CSA.
+    #[test]
+    fn collateral_curve_lets_foreign_ois_curve_discount_itself() -> TestResult {
+        let mut quotes = QuoteStore::new(Date::new(2026, 2, 24));
+        let mut usd = Vec::new();
+        let mut eur = Vec::new();
+        for (tenor, rate) in [("1Y", 0.036), ("2Y", 0.035), ("5Y", 0.034)] {
+            for (identifier, value, list) in [
+                (format!("OIS_USD_SOFR_{tenor}"), rate, &mut usd),
+                (format!("OIS_EUR_ESTR_{tenor}"), rate - 0.015, &mut eur),
+            ] {
+                quotes.add_quote(Quote::new(
+                    identifier.parse()?,
+                    QuoteLevels::with_mid(value),
+                ));
+                list.push(identifier);
+            }
+        }
+        let curve = |index, identifiers: &Vec<String>| {
+            CurveConfiguration::new(
+                index,
+                DayCounter::Actual360,
+                Interpolator::LogLinear,
+                true,
+                identifiers.clone(),
+            )
+        };
+        let configurations = vec![
+            curve(MarketIndex::SOFR, &usd),
+            curve(MarketIndex::ESTR, &eur),
+        ];
+        let base = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
+        let mut missing = PricingContext::new()
+            .with_quote_store(quotes.clone())
+            .with_curve_configurations(configurations.clone())
+            .with_csa_policy(&base);
+        assert!(missing.initialize().is_err());
+
+        let policy = base.with_collateral_curve(Currency::EUR, MarketIndex::ESTR);
+        let mut context = PricingContext::new()
+            .with_quote_store(quotes)
+            .with_curve_configurations(configurations)
+            .with_csa_policy(&policy);
+        context.initialize()?;
+        assert_eq!(
+            context
+                .csa_policy()
+                .discount_index_for_currency(Currency::EUR),
+            MarketIndex::ESTR
+        );
+        assert!(context
+            .constructed_elements()
+            .discount_curve(&MarketIndex::ESTR)
+            .is_some());
+        let snapshot =
+            MarketSnapshot::from_context(DateTime::new(2026, 2, 24, 18, 0, 0)?, &context)?;
+        let restored: MarketSnapshot = serde_json::from_value(serde_json::to_value(&snapshot)?)?;
+        assert_eq!(
+            restored
+                .csa_policy()
+                .discount_index_for_currency(Currency::EUR),
+            MarketIndex::ESTR
+        );
         Ok(())
     }
 }

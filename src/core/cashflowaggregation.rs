@@ -1,7 +1,14 @@
 //! Preserve coupon economics while compressing compatible cashflows.
 
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    core::evaluationresults::{CashflowKind, CashflowsTable},
+    core::{
+        evaluationresults::{CashflowKind, CashflowsTable},
+        trade::Side,
+    },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::{
@@ -20,8 +27,15 @@ use crate::{
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
     utils::errors::{QSError, Result},
 };
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+/// Basis of the principal stored in serialized coupon details.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum NotionalBasis {
+    // Reports written before payment sides were explicit stored a signed principal.
+    #[default]
+    PositionSigned,
+    Contractual,
+}
 
 /// Owned numeric contractual terms of a reported coupon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,7 +48,7 @@ pub struct CouponDetails {
     fixing_date: Option<Date>,
     /// Effective floating index; absent for fixed coupons.
     market_index: Option<MarketIndex>,
-    /// Signed contractual principal, including the position/leg direction.
+    /// Principal expressed in `notional_basis`.
     notional: f64,
     /// Annual decimal fixed coupon rate, when fixed.
     rate: Option<f64>,
@@ -46,10 +60,12 @@ pub struct CouponDetails {
     overnight_conventions: Option<OvernightCouponConventions>,
     /// Original option payoff; distinct payoffs remain separate.
     payoff: Option<PayoffOps>,
+    #[serde(default)]
+    notional_basis: NotionalBasis,
 }
 
 impl CouponDetails {
-    /// Starts contractual metadata for one accrual period and signed principal.
+    /// Starts contractual metadata for one accrual period and principal before applying the payment side.
     #[must_use]
     pub const fn new(
         accrual_start: Date,
@@ -68,7 +84,20 @@ impl CouponDetails {
             day_counter,
             overnight_conventions: None,
             payoff: None,
+            notional_basis: NotionalBasis::Contractual,
         }
+    }
+
+    /// Converts principal in a saved report to contractual principal using the
+    /// holder's payment side. Tables apply this conversion when attaching terms.
+    /// Calling it again preserves the contractual principal.
+    #[must_use]
+    pub const fn into_contractual_terms(mut self, side: Side) -> Self {
+        if matches!(self.notional_basis, NotionalBasis::PositionSigned) {
+            self.notional *= side.sign();
+            self.notional_basis = NotionalBasis::Contractual;
+        }
+        self
     }
 
     /// Records the contractual fixing date of a term-rate coupon.
@@ -116,7 +145,7 @@ impl CouponDetails {
         self
     }
 
-    /// Computes an annual rate from reported interest and a supplied convention.
+    /// Computes an annual rate from contractual interest before applying the payment side.
     ///
     /// The compound factor is `1 + interest / notional`; the convention's day
     /// counter measures this coupon's accrual dates. Contractual quotes are unchanged.
@@ -183,7 +212,8 @@ impl CouponDetails {
         self.accrual_end
     }
 
-    /// Returns the signed contractual principal.
+    /// Returns the coupon principal before applying the payment side. For standalone
+    /// details read from an older signed report, call [`Self::into_contractual_terms`] first.
     #[must_use]
     pub const fn notional(&self) -> f64 {
         self.notional
@@ -226,6 +256,7 @@ impl CouponDetails {
     }
 
     /// Reconstructs an equivalent numeric coupon from reported contractual terms.
+    /// Apply the report row's side to its payment to recover the holder's signed amount.
     /// The supplied fixing may be replaced when repricing at another market date.
     ///
     /// # Errors
@@ -310,7 +341,7 @@ pub trait CashflowAggregator {
 
 /// Preserves separate payment and receipt positions while merging compatible coupons.
 ///
-/// Gross reports retain native payment signs and never offset opposing positions.
+/// Gross reports group by the contractual payment side, including for zero and negative coupons.
 #[derive(Default)]
 pub struct GrossCashflowAggregator {
     compressor: CashflowCompressor,
@@ -329,7 +360,10 @@ impl CashflowAggregator for GrossCashflowAggregator {
 /// Nets compatible payments and receipts, deriving coupon quotes from total interest.
 ///
 /// Principal advances and repayments retain their contractual kinds. Compatible
-/// signed payments are netted within each kind and reported leg.
+/// payments are netted within each kind and reported leg. A group with one side
+/// retains it. For opposing sides the net principal determines a coupon's side.
+/// Otherwise, the settlement balance determines the side, with a fully offset
+/// balance reported as [`Side::LongReceive`].
 /// If net principal is zero, interest is retained without synthetic coupon terms;
 /// an implied rate is undefined for that row.
 #[derive(Default)]
@@ -375,7 +409,7 @@ struct CashflowIdentity {
     currency: Currency,
     kind: CashflowKind,
     leg: usize,
-    direction: Option<bool>,
+    side: Option<Side>,
     coupon: Option<CouponIdentity>,
     fixing: Option<u64>,
     accrual: u64,
@@ -392,10 +426,81 @@ struct CashflowGroup {
     floor: Option<f64>,
     cap: Option<f64>,
     details: Option<CouponDetails>,
+    common_side: Option<Side>,
     amount: CompensatedSum,
     notional: CompensatedSum,
     equivalent_rate: bool,
     equivalent_spread: bool,
+}
+
+impl CashflowGroup {
+    /// Converts the signed totals to contractual terms on the resulting side.
+    fn append_to(mut self, result: &mut CashflowsTable) -> Result<()> {
+        let signed_amount = self.amount.total();
+        let signed_principal = self.notional.total();
+        let side = self.common_side.unwrap_or_else(|| {
+            let balance = if signed_principal == 0.0 {
+                signed_amount
+            } else {
+                signed_principal
+            };
+            Side::from_net_amount(balance)
+        });
+        let amount = signed_amount * side.sign();
+        if let Some(details) = &mut self.details {
+            details.notional = signed_principal * side.sign();
+            if details.notional == 0.0 {
+                // Gross zero positions still have known coupon dates and
+                // conventions. Net cancellation cannot retain an equivalent
+                // quote when its principal vanishes.
+                if self.identity.side.is_none() || amount != 0.0 {
+                    self.details = None;
+                }
+            } else if self.equivalent_rate || self.equivalent_spread {
+                let accrual = details
+                    .day_counter
+                    .year_fraction(details.accrual_start, details.accrual_end);
+                let denominator = details.notional * accrual;
+                let rate = amount / denominator;
+                if !denominator.is_finite() || accrual <= 0.0 || !rate.is_finite() {
+                    return Err(QSError::InvalidValueErr(
+                        "Invalid equivalent coupon accrual or interest".into(),
+                    ));
+                }
+                if self.equivalent_rate {
+                    details.rate = Some(rate);
+                }
+                if self.equivalent_spread {
+                    let fixing = self
+                        .fixing
+                        .ok_or_else(|| QSError::ValueNotSetErr("Floating coupon fixing".into()))?;
+                    let spread = rate - fixing;
+                    if !spread.is_finite() {
+                        return Err(QSError::InvalidValueErr(
+                            "Nonfinite equivalent coupon spread".into(),
+                        ));
+                    }
+                    details.spread = Some(spread);
+                }
+            }
+        }
+        result.add_cashflow(
+            self.identity.date,
+            self.identity.kind,
+            side,
+            amount,
+            self.fixing,
+            self.accrual,
+            self.identity.currency,
+            self.floor,
+            self.cap,
+            self.identity.leg,
+        );
+        if let Some(details) = self.details {
+            result.set_last_coupon_details(details);
+        }
+        Ok(())
+    }
 }
 
 /// Shared grouping engine containing owned numeric values only.
@@ -449,12 +554,8 @@ impl CashflowCompressor {
                 currency: flow.currency,
                 kind,
                 leg: flow.leg_index,
-                direction: match grouping {
-                    Grouping::Gross => Some(
-                        details
-                            .map_or(flow.amount, |terms| terms.notional)
-                            .is_sign_negative(),
-                    ),
+                side: match grouping {
+                    Grouping::Gross => Some(flow.side),
                     Grouping::Net => None,
                 },
                 coupon,
@@ -475,6 +576,7 @@ impl CashflowCompressor {
                     floor: flow.floorlet_strike,
                     cap: flow.caplet_strike,
                     details: details.cloned(),
+                    common_side: Some(flow.side),
                     amount: CompensatedSum::default(),
                     notional: CompensatedSum::default(),
                     equivalent_rate,
@@ -484,9 +586,10 @@ impl CashflowCompressor {
                 index
             };
             let group = &mut self.groups[index];
+            group.common_side = group.common_side.filter(|side| *side == flow.side);
             group.amount.add(flow.amount)?;
             if let Some(terms) = details {
-                group.notional.add(terms.notional)?;
+                group.notional.add(terms.notional * flow.side.sign())?;
             }
         }
         Ok(())
@@ -509,59 +612,8 @@ impl CashflowCompressor {
                 ))
         });
         let mut result = CashflowsTable::new();
-        for mut group in self.groups {
-            let amount = group.amount.total();
-            if let Some(details) = &mut group.details {
-                details.notional = group.notional.total();
-                if details.notional == 0.0 {
-                    // Gross zero positions still have known coupon dates and
-                    // conventions. Net cancellation cannot retain an equivalent
-                    // quote when its principal vanishes.
-                    if group.identity.direction.is_none() || amount != 0.0 {
-                        group.details = None;
-                    }
-                } else if group.equivalent_rate || group.equivalent_spread {
-                    let accrual = details
-                        .day_counter
-                        .year_fraction(details.accrual_start, details.accrual_end);
-                    let denominator = details.notional * accrual;
-                    let rate = amount / denominator;
-                    if !denominator.is_finite() || accrual <= 0.0 || !rate.is_finite() {
-                        return Err(QSError::InvalidValueErr(
-                            "Invalid equivalent coupon accrual or interest".into(),
-                        ));
-                    }
-                    if group.equivalent_rate {
-                        details.rate = Some(rate);
-                    }
-                    if group.equivalent_spread {
-                        let fixing = group.fixing.ok_or_else(|| {
-                            QSError::ValueNotSetErr("Floating coupon fixing".into())
-                        })?;
-                        let spread = rate - fixing;
-                        if !spread.is_finite() {
-                            return Err(QSError::InvalidValueErr(
-                                "Nonfinite equivalent coupon spread".into(),
-                            ));
-                        }
-                        details.spread = Some(spread);
-                    }
-                }
-            }
-            result.add_cashflow(
-                group.identity.date,
-                group.identity.kind,
-                amount,
-                group.fixing,
-                group.accrual,
-                group.identity.currency,
-                group.floor,
-                group.cap,
-                group.identity.leg,
-            );
-            if let Some(details) = group.details {
-                result.set_last_coupon_details(details);
-            }
+        for group in self.groups {
+            group.append_to(&mut result)?;
         }
         Ok(result)
     }
@@ -569,26 +621,45 @@ impl CashflowCompressor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{core::portfolio::summarize_cashflows, instruments::cashflows::cashflow::Cashflow};
+    use super::{
+        CashflowAggregator, CouponDetails, GrossCashflowAggregator, NetCashflowAggregator,
+    };
+    use crate::{
+        core::{
+            evaluationresults::{CashflowKind, CashflowsTable},
+            portfolio::summarize_cashflows,
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, payoffops::PayoffOps},
+            rates::oisconventions::OvernightCouponConventions,
+        },
+        rates::{compounding::Compounding, interestrate::RateDefinition},
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::{QSError, Result},
+    };
 
     fn terms(index: Option<MarketIndex>, notional: f64, quote: f64) -> CouponDetails {
-        let floating = index.is_some();
-        CouponDetails {
-            fixing_date: None,
-            accrual_start: Date::new(2026, 1, 15),
-            accrual_end: Date::new(2027, 1, 15),
-            market_index: index,
+        let terms = CouponDetails::new(
+            Date::new(2026, 1, 15),
+            Date::new(2027, 1, 15),
             notional,
-            rate: (!floating).then_some(quote),
-            spread: floating.then_some(quote),
-            day_counter: DayCounter::Actual360,
-            overnight_conventions: None,
-            payoff: None,
+            DayCounter::Actual360,
+        );
+        match index {
+            Some(index) => terms.with_floating_rate(index, quote),
+            None => terms.with_fixed_rate(quote),
         }
     }
 
-    fn add(flows: &mut CashflowsTable, details: CouponDetails, fixing: Option<f64>) -> Result<()> {
+    fn add(
+        flows: &mut CashflowsTable,
+        side: Side,
+        details: CouponDetails,
+        fixing: Option<f64>,
+    ) -> Result<()> {
         let payment = Date::new(2027, 1, 17);
         let coupon = details.to_coupon(payment, fixing)?;
         let (kind, amount) = match coupon {
@@ -602,6 +673,7 @@ mod tests {
         flows.add_cashflow(
             payment,
             CashflowKind::try_from(kind)?,
+            side,
             amount,
             fixing,
             details
@@ -619,16 +691,22 @@ mod tests {
     #[test]
     fn gross_zero_notional_coupons_retain_their_accrual_terms() -> Result<()> {
         let mut flows = CashflowsTable::new();
-        add(&mut flows, terms(None, 0.0, 0.04), None)?;
+        add(&mut flows, Side::LongReceive, terms(None, 0.0, 0.04), None)?;
+        add(&mut flows, Side::PayShort, terms(None, 0.0, 0.04), None)?;
         add(
             &mut flows,
+            Side::LongReceive,
             terms(Some(MarketIndex::SOFR), 0.0, 0.001),
             Some(0.03),
         )?;
         let mut aggregator = GrossCashflowAggregator::default();
         aggregator.accumulate_cashflows(&flows)?;
         let result = aggregator.into_cashflows_table()?;
-        assert_eq!(result.amounts(), &[0.0, 0.0]);
+        assert_eq!(result.amounts(), &[0.0, 0.0, 0.0]);
+        assert_eq!(
+            result.sides(),
+            &[Side::LongReceive, Side::PayShort, Side::LongReceive]
+        );
         for terms in result.coupon_details() {
             let terms = terms
                 .as_ref()
@@ -644,20 +722,33 @@ mod tests {
     fn weighted_coupons_preserve_types_indices_amounts_and_reprice_from_the_same_index(
     ) -> Result<()> {
         let mut flows = CashflowsTable::new();
-        add(&mut flows, terms(None, 100.0, 0.04), None)?;
-        add(&mut flows, terms(None, 300.0, 0.06), None)?;
         add(
             &mut flows,
+            Side::LongReceive,
+            terms(None, 100.0, 0.04),
+            None,
+        )?;
+        add(
+            &mut flows,
+            Side::LongReceive,
+            terms(None, 300.0, 0.06),
+            None,
+        )?;
+        add(
+            &mut flows,
+            Side::LongReceive,
             terms(Some(MarketIndex::SOFR), 100.0, 0.001),
             Some(0.03),
         )?;
         add(
             &mut flows,
+            Side::LongReceive,
             terms(Some(MarketIndex::SOFR), 300.0, 0.003),
             Some(0.03),
         )?;
         add(
             &mut flows,
+            Side::LongReceive,
             terms(Some(MarketIndex::ESTR), 100.0, 0.002),
             Some(0.03),
         )?;
@@ -702,34 +793,32 @@ mod tests {
     fn different_periods_conventions_directions_and_payoffs_do_not_merge() -> Result<()> {
         let mut flows = CashflowsTable::new();
         let base = terms(Some(MarketIndex::SOFR), 100.0, 0.001);
-        add(&mut flows, base.clone(), Some(0.03))?;
+        add(&mut flows, Side::LongReceive, base.clone(), Some(0.03))?;
         let mut changed = base.clone();
         changed.accrual_start = Date::new(2026, 2, 15);
-        add(&mut flows, changed, Some(0.03))?;
-        let mut changed = base.clone();
-        changed.notional = -100.0;
-        add(&mut flows, changed, Some(0.03))?;
+        add(&mut flows, Side::LongReceive, changed, Some(0.03))?;
+        add(&mut flows, Side::PayShort, base.clone(), Some(0.03))?;
         let mut changed = base.clone();
         changed.day_counter = DayCounter::Actual365;
-        add(&mut flows, changed, Some(0.03))?;
+        add(&mut flows, Side::LongReceive, changed, Some(0.03))?;
         let mut changed = base.clone();
         changed.market_index = Some(MarketIndex::ESTR);
         assert_eq!(changed.market_index(), Some(&MarketIndex::ESTR));
-        add(&mut flows, changed, Some(0.03))?;
+        add(&mut flows, Side::LongReceive, changed, Some(0.03))?;
         let mut changed = base.clone();
         changed.fixing_date = Some(Date::new(2026, 1, 13));
-        add(&mut flows, changed, Some(0.03))?;
+        add(&mut flows, Side::LongReceive, changed, Some(0.03))?;
         let mut changed = base.clone();
         changed.overnight_conventions =
             Some(OvernightCouponConventions::new().with_lookback_days(2));
-        add(&mut flows, changed, Some(0.03))?;
+        add(&mut flows, Side::LongReceive, changed, Some(0.03))?;
         for cap in [0.04, 0.06, 0.04] {
             let mut changed = base.clone();
             changed.payoff = Some(PayoffOps::Min(
                 Box::new(PayoffOps::Index),
                 Box::new(PayoffOps::Const(cap)),
             ));
-            add(&mut flows, changed, Some(0.05))?;
+            add(&mut flows, Side::LongReceive, changed, Some(0.05))?;
         }
         let mut compressor = GrossCashflowAggregator::default();
         compressor.accumulate_cashflows(&flows)?;
@@ -745,12 +834,13 @@ mod tests {
             let mut coupon = terms(Some(MarketIndex::SOFR), 100.0, spread);
             coupon.overnight_conventions =
                 Some(OvernightCouponConventions::new().with_compound_spread_daily(true));
-            add(&mut flows, coupon, Some(0.03))?;
+            add(&mut flows, Side::LongReceive, coupon, Some(0.03))?;
         }
         for _ in 0..2 {
             flows.add_cashflow(
                 Date::new(2027, 1, 17),
                 CashflowKind::FloatingRateCoupon,
+                Side::LongReceive,
                 3.0,
                 Some(0.03),
                 1.0,
@@ -768,16 +858,21 @@ mod tests {
     #[test]
     fn gross_preserves_opposing_positions_and_net_uses_actual_interest() -> Result<()> {
         let mut flows = CashflowsTable::new();
-        add(&mut flows, terms(None, 100.0, 0.04), None)?;
-        add(&mut flows, terms(None, -50.0, 0.06), None)?;
+        add(
+            &mut flows,
+            Side::LongReceive,
+            terms(None, 100.0, 0.04),
+            None,
+        )?;
+        add(&mut flows, Side::PayShort, terms(None, 50.0, 0.06), None)?;
         let mut gross = GrossCashflowAggregator::default();
         gross.accumulate_cashflows(&flows)?;
         let gross = gross.into_cashflows_table()?;
-        assert_eq!(gross.payment_dates().len(), 2);
+        assert_eq!(gross.sides(), &[Side::LongReceive, Side::PayShort]);
         let mut net = NetCashflowAggregator::default();
         net.accumulate_cashflows(&flows)?;
         let net = net.into_cashflows_table()?;
-        assert_eq!(net.payment_dates().len(), 1);
+        assert_eq!(net.sides(), &[Side::LongReceive]);
         let details = net.coupon_details()[0]
             .as_ref()
             .ok_or_else(|| QSError::ValueNotSetErr("net coupon".into()))?;
@@ -793,15 +888,103 @@ mod tests {
     }
 
     #[test]
+    fn net_coupon_uses_outstanding_payer_principal_even_when_interest_is_received() -> Result<()> {
+        let mut flows = CashflowsTable::new();
+        add(&mut flows, Side::PayShort, terms(None, 200.0, -0.02), None)?;
+        add(
+            &mut flows,
+            Side::LongReceive,
+            terms(None, 100.0, 0.04),
+            None,
+        )?;
+        let mut net = NetCashflowAggregator::default();
+        net.accumulate_cashflows(&flows)?;
+        let net = net.into_cashflows_table()?;
+        let row = net
+            .rows()
+            .next()
+            .ok_or_else(|| QSError::ValueNotSetErr("net coupon".into()))?;
+        let terms = row
+            .coupon_details
+            .ok_or_else(|| QSError::ValueNotSetErr("coupon terms".into()))?;
+        assert_eq!(row.side, Side::PayShort);
+        assert_eq!(terms.notional(), 100.0);
+        let rate = terms
+            .rate()
+            .ok_or_else(|| QSError::ValueNotSetErr("equivalent rate".into()))?;
+        assert!((rate + 0.08).abs() < 1e-14);
+        assert!((row.amount - 8.0 * 365.0 / 360.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn negative_contractual_payments_group_by_side_and_keep_it_after_compression() -> Result<()> {
+        let mut flows = CashflowsTable::new();
+        let payment = Date::new(2027, 1, 17);
+        for (side, amount) in [
+            (Side::LongReceive, -10.0),
+            (Side::PayShort, 20.0),
+            (Side::LongReceive, 5.0),
+        ] {
+            flows.add_cashflow(
+                payment,
+                CashflowKind::Redemption,
+                side,
+                amount,
+                None,
+                0.0,
+                Currency::USD,
+                None,
+                None,
+                0,
+            );
+        }
+        let mut gross = GrossCashflowAggregator::default();
+        gross.accumulate_cashflows(&flows)?;
+        let gross = gross.into_cashflows_table()?;
+        assert_eq!(gross.sides(), &[Side::LongReceive, Side::PayShort]);
+        assert_eq!(gross.amounts(), &[-5.0, -20.0]);
+        let mut net = NetCashflowAggregator::default();
+        net.accumulate_cashflows(&gross)?;
+        let net = net.into_cashflows_table()?;
+        assert_eq!(net.sides(), &[Side::PayShort]);
+        assert_eq!(net.amounts(), &[-25.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn fully_offset_payments_use_the_same_side_in_either_order() -> Result<()> {
+        for first in [Side::PayShort, Side::LongReceive] {
+            let mut flows = CashflowsTable::new();
+            for side in [first, first.opposite()] {
+                add(&mut flows, side, terms(None, 100.0, 0.03), None)?;
+            }
+            let mut net = NetCashflowAggregator::default();
+            net.accumulate_cashflows(&flows)?;
+            let net = net.into_cashflows_table()?;
+            assert_eq!(net.amounts(), &[0.0]);
+            assert_eq!(net.sides(), &[Side::LongReceive]);
+            assert!(net.coupon_details()[0].is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn zero_net_principal_preserves_residual_interest_without_an_implied_rate() -> Result<()> {
         let mut flows = CashflowsTable::new();
-        add(&mut flows, terms(None, 100.0, 0.04), None)?;
-        add(&mut flows, terms(None, -100.0, 0.06), None)?;
+        add(
+            &mut flows,
+            Side::LongReceive,
+            terms(None, 100.0, 0.04),
+            None,
+        )?;
+        add(&mut flows, Side::PayShort, terms(None, 100.0, 0.06), None)?;
         let interest = flows.amounts().iter().sum::<f64>();
         let mut net = NetCashflowAggregator::default();
         net.accumulate_cashflows(&flows)?;
         let net = net.into_cashflows_table()?;
         assert_eq!(net.amounts(), &[interest]);
+        assert_eq!(net.sides(), &[Side::PayShort]);
         assert_eq!(net.cashflow_types(), &[CashflowKind::FixedRateCoupon]);
         assert!(net.coupon_details()[0].is_none());
         assert_eq!(net.implied_rates(RateDefinition::default())?, vec![None]);
@@ -825,6 +1008,7 @@ mod tests {
             flows.add_cashflow(
                 Date::new(2027, 1, 17),
                 kind,
+                Side::LongReceive,
                 amount,
                 fixing,
                 365.0 / 360.0,
@@ -861,8 +1045,8 @@ mod tests {
             Box::new(PayoffOps::Index),
             Box::new(PayoffOps::Const(0.04)),
         ));
-        add(&mut flows, capped, Some(0.10))?;
-        add(&mut flows, terms(None, -200.0, -0.03), None)?;
+        add(&mut flows, Side::LongReceive, capped, Some(0.10))?;
+        add(&mut flows, Side::PayShort, terms(None, 200.0, -0.03), None)?;
         for day_counter in [DayCounter::Actual360, DayCounter::Actual365] {
             for compounding in [
                 Compounding::Simple,
@@ -880,7 +1064,8 @@ mod tests {
                     let details = flows.coupon_details()[row]
                         .as_ref()
                         .ok_or_else(|| QSError::ValueNotSetErr("coupon".into()))?;
-                    let growth = 1.0 + flows.amounts()[row] / details.notional();
+                    let growth =
+                        1.0 + flows.amounts()[row] * flows.sides()[row].sign() / details.notional();
                     assert_eq!(rate.rate_definition(), convention);
                     assert!(
                         (rate.compound_factor(details.accrual_start(), details.accrual_end())
@@ -909,14 +1094,30 @@ mod tests {
     #[test]
     fn net_aggregation_preserves_advances_repayments_and_currencies() -> Result<()> {
         let mut flows = CashflowsTable::new();
-        for (kind, amount, currency) in [
-            (CashflowKind::Redemption, 100.0, Currency::USD),
-            (CashflowKind::Disbursement, -80.0, Currency::USD),
-            (CashflowKind::Disbursement, -10.0, Currency::EUR),
+        for (kind, side, amount, currency) in [
+            (
+                CashflowKind::Redemption,
+                Side::LongReceive,
+                100.0,
+                Currency::USD,
+            ),
+            (
+                CashflowKind::Disbursement,
+                Side::PayShort,
+                80.0,
+                Currency::USD,
+            ),
+            (
+                CashflowKind::Disbursement,
+                Side::PayShort,
+                10.0,
+                Currency::EUR,
+            ),
         ] {
             flows.add_cashflow(
                 Date::new(2027, 1, 17),
                 kind,
+                side,
                 amount,
                 None,
                 0.0,

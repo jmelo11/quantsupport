@@ -11,12 +11,13 @@ use std::cmp::min;
 use crate::{
     ad::{scalar::Scalar, Recorded},
     math::probability::{
-        norm_pdf::norm_pdf,
+        norm_pdf::{norm_pdf, FRAC_1_SQRT_2PI},
         normcdf::{norm_cdf, NormCDF},
     },
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
+    volatility::volatilityindexing::VolatilityType,
 };
 
 // ---------------------------------------------------------------------------
@@ -219,6 +220,106 @@ pub fn black_put_scalar<T: Scalar + NormCDF>(fwd: T, strike: f64, vol: T, tau: f
         .sub_val(fwd.mul_val(d1.neg_val().norm_cdf())))
 }
 
+/// Undiscounted Bachelier call for eager scalars and compiled pricing kernels:
+/// `(F − K)·Φ(d) + σ√τ·φ(d)` with `d = (F − K)/(σ√τ)`.
+///
+/// Forward and volatility retain their dependencies; strike and expiry are
+/// constants. `vol` is in forward units per square-root year.
+///
+/// # Errors
+/// Returns an error if `tau` is not positive.
+pub fn bachelier_call_scalar<T: Scalar + NormCDF>(
+    fwd: T,
+    strike: f64,
+    vol: T,
+    tau: f64,
+) -> Result<T> {
+    let (intrinsic, width, d) = bachelier_terms(fwd, strike, vol, tau)?;
+    Ok(intrinsic
+        .mul_val(d.norm_cdf())
+        .add_val(width.mul_val(scalar_norm_pdf(d))))
+}
+
+/// Undiscounted Bachelier put for eager scalars and compiled pricing kernels:
+/// `(K − F)·Φ(−d) + σ√τ·φ(d)`.
+///
+/// # Errors
+/// Returns an error if `tau` is not positive.
+pub fn bachelier_put_scalar<T: Scalar + NormCDF>(
+    fwd: T,
+    strike: f64,
+    vol: T,
+    tau: f64,
+) -> Result<T> {
+    let (intrinsic, width, d) = bachelier_terms(fwd, strike, vol, tau)?;
+    Ok(intrinsic
+        .neg_val()
+        .mul_val(d.neg_val().norm_cdf())
+        .add_val(width.mul_val(scalar_norm_pdf(d))))
+}
+
+/// Returns `F − K`, `σ√τ` and `d = (F − K)/(σ√τ)` for the Bachelier formulas.
+fn bachelier_terms<T: Scalar>(fwd: T, strike: f64, vol: T, tau: f64) -> Result<(T, T, T)> {
+    if tau <= 0.0 {
+        return Err(QSError::InvalidValueErr(
+            "time to expiry must be positive".into(),
+        ));
+    }
+    let intrinsic = fwd.sub_val(T::scalar(strike));
+    let width = vol.mul_val(T::scalar(tau.sqrt()));
+    Ok((intrinsic, width, intrinsic.div_val(width)))
+}
+
+/// Standard normal density `exp(−x²/2)/√(2π)` with scalar dependencies.
+fn scalar_norm_pdf<T: Scalar>(x: T) -> T {
+    x.mul_val(x)
+        .mul_val(T::scalar(-0.5))
+        .exp()
+        .mul_val(T::scalar(FRAC_1_SQRT_2PI))
+}
+
+/// Undiscounted European option on a forward, priced with the formula that
+/// matches the volatility quote convention.
+///
+/// [`VolatilityType::Black`] uses Black-76 on `fwd + shift` and
+/// `strike + shift` (a zero shift gives the plain Black formula).
+/// [`VolatilityType::Normal`] uses Bachelier on the unshifted inputs, as a
+/// normal volatility is invariant to a displacement. When the option has
+/// expired (`tau ≤ 0`) or the volatility is zero, the intrinsic value
+/// `max(±(F − K), 0)` is returned.
+///
+/// # Errors
+/// Propagates the domain errors of the selected formula, such as a
+/// non-positive shifted strike for Black.
+pub fn forward_option_price<T: Scalar + NormCDF>(
+    is_call: bool,
+    fwd: T,
+    strike: f64,
+    vol: T,
+    tau: f64,
+    volatility_type: &VolatilityType,
+    shift: f64,
+) -> Result<T> {
+    if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
+        let payoff = if is_call {
+            fwd.sub_val(T::scalar(strike))
+        } else {
+            T::scalar(strike).sub_val(fwd)
+        };
+        return Ok(payoff.max_val(T::zero()));
+    }
+    match (volatility_type, is_call) {
+        (VolatilityType::Black, true) => {
+            black_call_scalar(fwd.add_val(T::scalar(shift)), strike + shift, vol, tau)
+        }
+        (VolatilityType::Black, false) => {
+            black_put_scalar(fwd.add_val(T::scalar(shift)), strike + shift, vol, tau)
+        }
+        (VolatilityType::Normal, true) => bachelier_call_scalar(fwd, strike, vol, tau),
+        (VolatilityType::Normal, false) => bachelier_put_scalar(fwd, strike, vol, tau),
+    }
+}
+
 /// Computes the swap annuity (sum of discount factors times year fractions)
 /// for annual payment dates from `start` to `end`.
 ///
@@ -248,6 +349,26 @@ pub fn swap_annuity_from_curve(
 mod tests {
     use super::*;
     use std::f64::consts::PI;
+
+    #[test]
+    fn forward_option_price_selects_formula_by_volatility_type() -> Result<()> {
+        let (fwd, strike, tau) = (0.012, 0.015, 1.5);
+        let normal =
+            forward_option_price(true, fwd, strike, 0.009, tau, &VolatilityType::Normal, 0.03)?;
+        assert!((normal - bachelier_call(fwd, strike, 0.009, tau)?).abs() < 1e-16);
+        let normal_put =
+            forward_option_price(false, fwd, strike, 0.009, tau, &VolatilityType::Normal, 0.0)?;
+        assert!((normal - normal_put - (fwd - strike)).abs() < 1e-16);
+        let shifted =
+            forward_option_price(true, fwd, strike, 0.2, tau, &VolatilityType::Black, 0.03)?;
+        assert!((shifted - black_call(fwd + 0.03, strike + 0.03, 0.2, tau)?).abs() < 1e-16);
+        let shifted_put =
+            forward_option_price(false, fwd, strike, 0.2, tau, &VolatilityType::Black, 0.03)?;
+        assert!((shifted - shifted_put - (fwd - strike)).abs() < 1e-15);
+        let expired = forward_option_price(true, fwd, 0.01, 0.2, 0.0, &VolatilityType::Black, 0.0)?;
+        assert!((expired - 0.002).abs() < 1e-16);
+        Ok(())
+    }
 
     #[test]
     fn bachelier_call_atm_matches_closed_form() -> Result<()> {
