@@ -543,6 +543,42 @@ mod tests {
         Ok(())
     }
 
+    /// A forward-starting CDS pays only for defaults during its protection period.
+    #[test]
+    fn forward_starting_cds_excludes_defaults_before_coverage() -> Result<()> {
+        let trade_date = Date::new(2025, 1, 6);
+        let (hazard_rate, recovery, notional) = (0.05, 0.4, 1_000_000.0);
+        let provider = flat_provider(trade_date, 0.0, hazard_rate)?;
+        let contract = CreditDefaultSwap::new(
+            "CDS-1Y-FORWARD-1Y".into(),
+            MarketIndex::Credit("CORPORATE-A".into()),
+            MarketIndex::SOFR,
+            Currency::USD,
+            Date::new(2026, 1, 6),
+            Date::new(2027, 1, 6),
+            0.0,
+            recovery,
+            Frequency::Quarterly,
+            DC,
+        )?;
+        let trade = CdsTrade::new(contract, trade_date, notional, Side::LongReceive);
+        let price = CdsPricer::new()
+            .evaluate(&trade, &[Request::Value], &provider)?
+            .price()
+            .ok_or_else(|| QSError::UnexpectedErr("missing CDS price".into()))?;
+
+        // With zero rates and zero premium, the covered default probability is
+        // S(start) - S(end). The two dates are 365 and 730 days from trade on ACT/360.
+        let survival_at_start = (-hazard_rate * 365.0 / 360.0).exp();
+        let survival_at_end = (-hazard_rate * 730.0 / 360.0).exp();
+        let expected = notional * (1.0 - recovery) * (survival_at_start - survival_at_end);
+        assert!(
+            (price - expected).abs() < 1e-8,
+            "forward CDS protection value {price} vs expected loss {expected}"
+        );
+        Ok(())
+    }
+
     /// Without defaults the buyer pays only the risk-free quarterly premiums.
     #[test]
     fn zero_hazard_limit() -> Result<()> {

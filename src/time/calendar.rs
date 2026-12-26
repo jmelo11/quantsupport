@@ -540,6 +540,21 @@ mod test {
     }
 
     #[test]
+    fn half_month_modified_following_keeps_the_fifteenth_in_the_first_half() {
+        let calendar = Calendar::WeekendsOnly(WeekendsOnly::new());
+        let convention = Some(BusinessDayConvention::HalfMonthModifiedFollowing);
+        // Saturday 15 March rolls back to Friday. Sunday 16 March rolls forward.
+        assert_eq!(
+            calendar.adjust(Date::new(2025, 3, 15), convention),
+            Date::new(2025, 3, 14)
+        );
+        assert_eq!(
+            calendar.adjust(Date::new(2025, 3, 16), convention),
+            Date::new(2025, 3, 17)
+        );
+    }
+
+    #[test]
     fn business_day_lists_apply_local_closures_and_reopenings() {
         let closed = Date::new(2026, 3, 4);
         let reopened = Date::new(2026, 3, 7);

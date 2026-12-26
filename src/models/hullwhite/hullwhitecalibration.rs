@@ -897,6 +897,17 @@ mod tests {
     }
 
     #[test]
+    fn volatility_lookup_changes_at_the_start_of_the_new_interval() -> Result<()> {
+        // A point lookup at a knot describes the interval about to start.
+        // Integrating a past step up to that knot uses the previous interval.
+        let schedule = HullWhiteTimeDependentVolatility::new(vec![(0.0, 0.01), (1.0, 0.02)]);
+        assert!((schedule.vol(1.0 - 1e-8)? - 0.01).abs() < 1e-14);
+        assert!((schedule.vol(1.0)? - 0.02).abs() < 1e-14);
+        assert!((schedule.vol(1.0 + 1e-8)? - 0.02).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
     fn interval_volatilities_include_the_previous_quote_in_risk() -> Result<()> {
         for alpha in [0.0, 0.1] {
             let fits = [(0.5, 0.01, 1.0), (1.0, 0.012, 1.0), (1.5, 0.012, 1.0)];

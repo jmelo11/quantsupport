@@ -58,7 +58,11 @@ mod test {
     #[test]
     fn accrual_excludes_end_and_handles_reversed_dates() {
         let friday = Date::new(2026, 1, 9);
+        let saturday = Date::new(2026, 1, 10);
         let monday = Date::new(2026, 1, 12);
+        // Splitting at Saturday assigns Friday's accrual to the first interval.
+        assert_eq!(Business252::day_count(friday, saturday), 1);
+        assert_eq!(Business252::day_count(saturday, monday), 0);
         assert_eq!(Business252::day_count(friday, monday), 1);
         assert_eq!(Business252::day_count(monday, friday), -1);
         assert_eq!(Business252::day_count(friday, friday), 0);

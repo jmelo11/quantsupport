@@ -638,6 +638,57 @@ mod tests {
     }
 
     #[test]
+    fn drift_reflects_the_forward_slope_and_gaussian_variance() -> Result<()> {
+        // Sample a linear instantaneous forward f(0,t) = RATE + slope*t
+        // at the three daily points used to approximate its slope at one year.
+        let today = Date::new(2025, 1, 2);
+        let slope = 0.003;
+        let dates = vec![today, today + 364, today + 365, today + 366];
+        let discounts = dates
+            .iter()
+            .map(|&date| {
+                let time = DayCounter::Actual365.year_fraction(today, date);
+                (-(RATE + 0.5 * slope * time) * time).exp()
+            })
+            .collect();
+        let curve = DiscountTermStructure::new(
+            dates,
+            discounts,
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            false,
+        )?;
+        let model = HullWhite::new(ALPHA, &curve);
+        let expected = slope
+            + ALPHA * (RATE + slope)
+            + SIGMA.powi(2) * (1.0 - (-2.0 * ALPHA).exp()) / (2.0 * ALPHA);
+        // The one-day forward averages over the next day, shifting the drift
+        // by alpha*slope/(2*365). Allow for rounding in the log differences.
+        let tolerance = ALPHA * slope / 730.0 + 1e-9;
+        assert!((model.theta(1.0, SIGMA, &curve)? - expected).abs() < tolerance);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_draw_shift_is_positive_and_quadratic_in_volatility() -> Result<()> {
+        // At fixed maturity the deterministic adjustment scales with sigma².
+        // This checks the scaling only. The level requires a separate curve-fit test.
+        let curve = flat_curve()?;
+        let zero_draw_rate = |volatility| -> Result<f64> {
+            let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(volatility);
+            let mut rate = [0.0];
+            model.generate(&[2.0], &[0.0], &mut rate)?;
+            Ok(rate[0])
+        };
+        let forward = zero_draw_rate(0.0)?;
+        let shift = zero_draw_rate(SIGMA)? - forward;
+        let doubled = zero_draw_rate(2.0 * SIGMA)? - forward;
+        assert!(shift > 0.0);
+        assert!((doubled - 4.0 * shift).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
     fn analytic_factor_limits() {
         let curve = flat_curve().expect("curve");
         let hw = HullWhite::new(ALPHA, &curve);

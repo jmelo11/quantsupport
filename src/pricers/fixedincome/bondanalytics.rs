@@ -265,7 +265,81 @@ pub(super) fn solve_yield(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::daycounter::DayCounter;
+    use crate::{
+        core::makeinstrument::MakeInstrument, currencies::currency::Currency,
+        instruments::fixedincome::makefixedratebond::MakeFixedRateBond,
+        time::daycounter::DayCounter,
+    };
+
+    /// A 6% coupon accrues 90 days of ACT/360 interest by 1 April.
+    /// The seller receives 1,500 on 100,000 face, or 1.50 per 100 quoted.
+    #[test]
+    fn clean_price_adds_accrued_interest_per_hundred_at_settlement() -> Result<()> {
+        let principal = 100_000.0;
+        let bond = MakeFixedRateBond::<Recorded>::default()
+            .with_identifier("USD-6PCT".into())
+            .with_start_date(Date::new(2026, 1, 1))
+            .with_maturity_date(Date::new(2027, 1, 1))
+            .with_currency(Currency::USD)
+            .with_notional(principal)
+            .with_units(100.0)
+            .with_rate(0.06)
+            .with_payment_frequency(Frequency::Semiannual)
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual360,
+                Compounding::Simple,
+                Frequency::Semiannual,
+            ))
+            .build()?;
+        let dirty = quoted_dirty_price(
+            BondPricingAnchor::CleanPrice(98.25),
+            bond.leg(),
+            bond.units(),
+            Date::new(2026, 4, 1),
+            principal,
+        )?;
+        assert!(
+            dirty.is_some_and(|price| (price - 99.75).abs() < 1e-12),
+            "{dirty:?}"
+        );
+        Ok(())
+    }
+
+    /// Reprice a two-year zero-coupon bond around a 6% yield. Simple interest
+    /// accrues once over two years, while semiannual compounding spans four periods.
+    #[test]
+    fn nonzero_yield_derivative_matches_repricing_under_both_conventions() -> Result<()> {
+        let settlement = Date::new(2025, 1, 2);
+        let redemption = [ResolvedCashflow {
+            payment_date: Date::new(2027, 1, 2),
+            amount: 100.0,
+        }];
+        let yield_rate = 0.06;
+        let bump = 1e-5;
+        for convention in [Compounding::Simple, Compounding::Compounded] {
+            let definition =
+                RateDefinition::new(DayCounter::Actual365, convention, Frequency::Semiannual);
+            let reprice = |rate: f64| {
+                if convention == Compounding::Simple {
+                    100.0 / rate.mul_add(2.0, 1.0)
+                } else {
+                    100.0 / (1.0 + rate / 2.0).powi(4)
+                }
+            };
+            let slope = (reprice(yield_rate + bump) - reprice(yield_rate - bump)) / (2.0 * bump);
+            let (price, derivative) =
+                yield_price_and_derivative(&redemption, settlement, definition, yield_rate)?;
+            assert!(
+                (price - reprice(yield_rate)).abs() < 1e-12,
+                "{convention:?}: {price}"
+            );
+            assert!(
+                (derivative - slope).abs() < 1e-7,
+                "{convention:?}: {derivative} vs {slope}"
+            );
+        }
+        Ok(())
+    }
 
     /// A 20-year annual coupon bond under ACT/360 extends past the pole at
     /// -5% simple yield. At zero yield, its price equals all cashflows paid.

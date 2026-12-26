@@ -943,6 +943,22 @@ mod tests {
     }
 
     #[test]
+    fn monthly_target_schedule_uses_the_last_business_day_before_easter() -> Result<()> {
+        let start = Date::new(2024, 2, 29);
+        let maturity = Date::new(2024, 4, 30);
+        let schedule = MakeSchedule::new(start, maturity)
+            .with_frequency(Frequency::Monthly)
+            .with_calendar(Calendar::TARGET(TARGET::new()))
+            .with_convention(BusinessDayConvention::ModifiedFollowing)
+            .end_of_month(true)
+            .build()?;
+
+        // TARGET closed on Good Friday (29 March), followed by the weekend.
+        assert_eq!(schedule.dates, [start, Date::new(2024, 3, 28), maturity]);
+        Ok(())
+    }
+
+    #[test]
     fn twentieth_rule_rejects_end_of_month_adjustment() {
         let result = MakeSchedule::new(Date::new(2022, 1, 1), Date::new(2022, 3, 1))
             .with_tenor(Period::new(1, TimeUnit::Months))
