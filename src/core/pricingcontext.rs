@@ -105,7 +105,7 @@ impl PricingContext {
     fn invalidate_market(&mut self) {
         self.snapshot_timestamp = None;
         self.market_advancement_details = None;
-        self.request_cache = MarketCache::default();
+        self.request_cache = MarketCache::for_context();
         self.constructed_elements = self.supplied_elements.clone();
     }
 
@@ -140,7 +140,7 @@ impl PricingContext {
             simulation_configurations: Vec::new(),
             pricer_configurations: Vec::new(),
             constructed_elements: ConstructedElementStore::default(),
-            request_cache: MarketCache::default(),
+            request_cache: MarketCache::for_context(),
             supplied_elements: ConstructedElementStore::default(),
             snapshot_timestamp: None,
             market_advancement_details: None,
@@ -285,7 +285,7 @@ impl PricingContext {
         constructed_elements: ConstructedElementStore,
     ) -> Self {
         self.snapshot_timestamp = None;
-        self.request_cache = MarketCache::default();
+        self.request_cache = MarketCache::for_context();
         self.supplied_elements = constructed_elements.clone();
         self.constructed_elements = constructed_elements;
         self
@@ -428,7 +428,7 @@ impl PricingContext {
     /// Returns a mutable reference to the constructed elements store.
     pub fn constructed_elements_mut(&mut self) -> &mut ConstructedElementStore {
         self.snapshot_timestamp = None;
-        self.request_cache.clear();
+        self.request_cache = MarketCache::for_context();
         &mut self.constructed_elements
     }
 
@@ -458,7 +458,7 @@ impl PricingContext {
     /// curve, volatility, or simulation construction.
     pub fn initialize(&mut self) -> Result<()> {
         self.validate()?;
-        self.request_cache.clear();
+        self.request_cache = MarketCache::for_context();
         self.constructed_elements = self.supplied_elements.clone();
         // Bootstrap discount curves.
         let policy = BootstrapDiscountPolicy::new(self.base_index.clone(), self.base_currency);

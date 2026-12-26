@@ -32,7 +32,7 @@ pub struct QuoteRecord {
 /// `{"reference_date": "2025-11-11", "quotes": [{"identifier": ..., "mid": ...}, ...]}`.
 ///
 /// Deserializable from JSON files or Python dicts, and convertible into a
-/// [`QuoteStore`] via [`TryFrom`].
+/// [`QuoteStore`] via [`TryFrom`]. Duplicate identifiers are rejected regardless of case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuoteStoreRecords {
     /// Reference date of the quotes.
@@ -49,7 +49,7 @@ impl TryFrom<QuoteStoreRecords> for QuoteStore {
         for rec in records.quotes {
             let details = QuoteDetails::from_str(&rec.identifier)?;
             let levels = QuoteLevels::new(rec.mid, rec.bid, rec.ask);
-            store.add_quote(Quote::new(details, levels));
+            store.import_quote(Quote::new(details, levels))?;
         }
         Ok(store)
     }
@@ -74,13 +74,9 @@ impl<'de> Deserialize<'de> for QuoteStore {
         let stored = StoredQuotes::deserialize(deserializer)?;
         let mut result = Self::new(stored.reference_date);
         for quote in stored.quotes.into_values() {
-            let identifier = quote.details().identifier().to_ascii_lowercase();
-            if result.identifiers.contains_key(&identifier) {
-                return Err(serde::de::Error::custom(format!(
-                    "duplicate quote identifier (case insensitive): {identifier}"
-                )));
-            }
-            result.add_quote(quote);
+            result
+                .import_quote(quote)
+                .map_err(serde::de::Error::custom)?;
         }
         Ok(result)
     }
@@ -102,7 +98,19 @@ impl QuoteStore {
         self.reference_date
     }
 
-    /// Adds a market quote to the provider, indexed by its identifier.
+    fn import_quote(&mut self, quote: Quote) -> Result<(), QSError> {
+        let identifier = quote.details().identifier();
+        if self.quote(&identifier).is_some() {
+            return Err(QSError::InvalidValueErr(format!(
+                "duplicate quote identifier (case insensitive): {identifier}"
+            )));
+        }
+        self.add_quote(quote);
+        Ok(())
+    }
+
+    /// Replaces the complete quote, including bid and ask, for this identifier.
+    /// Omitted levels in an explicit replacement clear their previous values.
     pub fn add_quote(&mut self, quote: Quote) {
         let id = quote.details().identifier();
         if let Some(previous) = self.identifiers.insert(id.to_ascii_lowercase(), id.clone()) {
@@ -205,32 +213,45 @@ mod tests {
     }
 
     #[test]
-    fn record_inputs_replace_case_variants_and_native_maps_reject_duplicates() {
-        let store = QuoteStore::try_from(QuoteStoreRecords {
-            reference_date: Date::new(2026, 1, 15),
-            quotes: vec![
-                QuoteRecord {
-                    identifier: "OIS_USD_SOFR_1Y".into(),
-                    mid: Some(0.03),
-                    bid: None,
-                    ask: None,
-                },
-                QuoteRecord {
-                    identifier: "ois_usd_sofr_1y".into(),
-                    mid: Some(0.04),
-                    bid: None,
-                    ask: None,
-                },
-            ],
+    fn imports_reject_duplicates_in_either_order_but_updates_replace_all_levels() {
+        let reference_date = Date::new(2026, 1, 15);
+        let original = QuoteRecord {
+            identifier: "OIS_USD_SOFR_1Y".into(),
+            mid: Some(0.03),
+            bid: Some(0.029),
+            ask: Some(0.031),
+        };
+        for identifier in ["ois_usd_sofr_1y", "OIS_USD_SOFR_1Y"] {
+            let replacement = QuoteRecord {
+                identifier: identifier.into(),
+                mid: Some(0.043),
+                bid: None,
+                ask: None,
+            };
+            for quotes in [
+                vec![original.clone(), replacement.clone()],
+                vec![replacement, original.clone()],
+            ] {
+                assert!(QuoteStore::try_from(QuoteStoreRecords {
+                    reference_date,
+                    quotes
+                })
+                .is_err());
+            }
+        }
+        let mut store = QuoteStore::try_from(QuoteStoreRecords {
+            reference_date,
+            quotes: vec![original],
         })
         .unwrap();
-        assert_eq!(store.quotes().len(), 1);
+        store.add_quote(quote("ois_usd_sofr_1y", 0.04));
+        let levels = store.quote("OIS_USD_SOFR_1Y").unwrap().levels();
         assert_eq!(
-            store.quote("OIS_USD_SOFR_1Y").unwrap().levels().mid(),
-            Some(0.04)
+            (levels.mid(), levels.bid(), levels.ask()),
+            (Some(0.04), None, None)
         );
         let mut encoded = serde_json::to_value(&store).unwrap();
-        encoded["quotes"]["OIS_USD_SOFR_1Y"] =
+        encoded["quotes"]["duplicate"] =
             serde_json::to_value(quote("OIS_USD_SOFR_1Y", 0.05)).unwrap();
         assert!(serde_json::from_value::<QuoteStore>(encoded).is_err());
     }

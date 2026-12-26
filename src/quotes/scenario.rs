@@ -1,18 +1,18 @@
 //! Combined market shocks applied through an independent, request-driven view.
 //!
-//! A shock target first checks identifier equality, then falls back to
+//! [`Shock::exact`](crate::quotes::scenario::Shock::exact) selects one complete identifier, ignoring ASCII case.
+//! [`Shock::new`](crate::quotes::scenario::Shock::new) checks identifier equality and then falls back to
 //! case-insensitive, underscore-separated token membership. Every target token
 //! must occur in the identifier, but token order and multiplicity are ignored.
-//! Supplying a full identifier does not restrict matching to that exact quote:
-//! a repeated `3M` tenor/expiry token can also match a `3M`/`6M` identifier.
+//! This default family mode can match more than one full identifier.
+//! A repeated `3M` tenor/expiry token can also match a `3M`/`6M` identifier.
 //! For example, `EURIBOR12m` selects its deposit and swap quotes.
 //! `OTHER:FUNDINGSPREAD` selects every quote of that spread curve. Absolute changes use native input
 //! units: `0.01` means 100 bp for decimal rates, but is a price-point change
 //! for futures or a raw FX-point change for FX points. Relative changes
 //! multiply by `1 + value`. Overlapping
 //! shocks compose in their supplied order without deduplication. One shock per
-//! full identifier can therefore bump a quote repeatedly when token sets
-//! overlap; use one family selector when a single family-wide bump is intended.
+//! family can therefore bump a quote repeatedly when token sets overlap.
 //!
 //! ```
 //! use quantsupport::prelude::*;
@@ -58,14 +58,15 @@ impl FromStr for ScenarioType {
 
 /// A shock targeting market quote inputs.
 ///
-/// The `target` is an underscore-token selector, even when it contains a full
-/// quote identifier. Exact equality succeeds immediately; otherwise matching
-/// ignores token order and multiplicity (see the [module documentation](self)).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// [`Shock::new`](crate::quotes::scenario::Shock::new) and existing serialized shocks use family matching.
+/// [`Shock::exact`](crate::quotes::scenario::Shock::exact) or `"exact": true` restricts the target to one identifier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shock {
-    /// Underscore-token selector; a full identifier is not an exact-only selector.
+    /// Quote identifier or underscore-token selector.
     target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exact: bool,
     /// Shock size: native input units for absolute, fraction for relative.
     value: f64,
     /// How the shock is applied.
@@ -74,17 +75,33 @@ pub struct Shock {
 }
 
 impl Shock {
-    /// Creates a market shock.
+    /// Creates a family shock using unordered underscore tokens.
     #[must_use]
     pub fn new(target: impl Into<String>, value: f64, shock_type: ScenarioType) -> Self {
         Self {
             target: target.into(),
+            exact: false,
             value,
             kind: shock_type,
         }
     }
 
-    /// Returns the underscore-token selector, which has no exact-only mode.
+    /// Targets only the supplied quote identifier, ignoring ASCII case.
+    #[must_use]
+    pub fn exact(identifier: impl Into<String>, value: f64, shock_type: ScenarioType) -> Self {
+        Self {
+            exact: true,
+            ..Self::new(identifier, value, shock_type)
+        }
+    }
+
+    /// Whether matching requires a full quote identifier.
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    /// Returns the quote identifier or family selector.
     #[must_use]
     pub fn target(&self) -> &str {
         &self.target
@@ -104,8 +121,9 @@ impl Shock {
 
     /// Returns `true` if the scenario targets the given quote identifier.
     ///
-    /// Exact string equality succeeds first. Otherwise every underscore-separated
-    /// target token must occur in the identifier, case-insensitively. Order and
+    /// Exact mode compares the complete identifier ignoring ASCII case. Family
+    /// mode also matches when every underscore-separated target token occurs
+    /// in the identifier, case-insensitively. Order and
     /// repeated-token counts are ignored, so a full identifier can match other
     /// identifiers too. Overlapping shocks are applied separately, not deduplicated.
     ///
@@ -117,6 +135,9 @@ impl Shock {
     ///
     /// let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
     /// let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
+    /// let exact = Shock::exact(short, 0.01, ScenarioType::Absolute);
+    /// assert!(exact.matches(short));
+    /// assert!(!exact.matches(longer));
     /// let short_shock = Shock::new(short, 0.01, ScenarioType::Absolute);
     /// assert!(short_shock.matches(short));
     /// assert!(short_shock.matches(longer)); // One `3M` satisfies both target tokens.
@@ -133,6 +154,9 @@ impl Shock {
     pub fn matches(&self, identifier: &str) -> bool {
         if self.target.eq_ignore_ascii_case(identifier) {
             return true;
+        }
+        if self.exact {
+            return false;
         }
         let segments: Vec<&str> = identifier.split('_').collect();
         self.target.split('_').all(|part| {
@@ -156,7 +180,7 @@ impl Shock {
 ///
 /// Applying a scenario borrows the base inputs and creates an independent cache.
 /// Curves, volatility markets and simulations are resolved only when requested.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     shocks: Vec<Shock>,
@@ -264,6 +288,49 @@ mod tests {
         assert!(scenario.matches("OIS_USD_SOFR_1Y"));
         assert!(scenario.matches("ois_usd_sofr_1y"));
         assert!(!scenario.matches("OIS_USD_SOFR_2Y"));
+    }
+
+    #[test]
+    fn exact_shocks_isolate_repeated_tenors_and_compose_in_order() {
+        let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
+        let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
+        let short_shock = Shock::exact(short.to_ascii_lowercase(), 0.01, ScenarioType::Absolute);
+        assert!(short_shock.is_exact());
+        assert_eq!(
+            [short, longer]
+                .into_iter()
+                .filter(|id| short_shock.matches(id))
+                .collect::<Vec<_>>(),
+            vec![short]
+        );
+        assert!(Shock::new(short, 0.01, ScenarioType::Absolute).matches(longer));
+
+        let quotes = store_with(&[(short, 0.20), (longer, 0.20)]);
+        let scenario = Scenario::new(vec![
+            short_shock,
+            Shock::exact(longer, 0.01, ScenarioType::Absolute),
+            Shock::exact(short, 0.10, ScenarioType::Relative),
+        ]);
+        for (identifier, expected) in [(short, 0.231), (longer, 0.21)] {
+            let quote = quotes.quote(identifier).expect("stored caplet quote");
+            let shocked = scenario.shock_quote(quote);
+            assert!((shocked.levels().mid().expect("mid") - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn shock_serialization_preserves_family_default_and_exact_opt_in() {
+        let legacy = serde_json::json!({"target":"SOFR","type":"Absolute","value":0.01});
+        let family: Shock = serde_json::from_value(legacy.clone()).expect("legacy shock");
+        assert!(!family.is_exact());
+        assert_eq!(serde_json::to_value(family).expect("family shock"), legacy);
+        let exact = Shock::exact("OIS_USD_SOFR_1Y", 0.01, ScenarioType::Absolute);
+        let serialized = serde_json::to_value(&exact).expect("exact shock");
+        assert_eq!(serialized["exact"], true);
+        assert_eq!(
+            serde_json::from_value::<Shock>(serialized).expect("exact shock"),
+            exact
+        );
     }
 
     #[test]
