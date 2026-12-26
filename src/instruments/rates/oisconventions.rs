@@ -124,8 +124,8 @@ impl OvernightCouponConventions {
 
 /// Contractual OIS conventions, configurable per instrument or quote identifier.
 ///
-/// `Default` follows neutral QuantLib-style settings (two settlement days,
-/// zero payment lag). `for_index` supplies the common SOFR two-day payment lag.
+/// `Default` sets two settlement days and zero payment lag.
+/// `for_index` supplies the common SOFR two-day payment lag.
 /// These presets are not a substitute for a vendor's curve specification.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -304,7 +304,7 @@ impl OisConventions {
         Ok(self)
     }
 
-    /// Creates neutral QuantLib-style OIS conventions.
+    /// Creates OIS conventions with two settlement days and zero payment lag.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

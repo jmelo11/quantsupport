@@ -1,4 +1,4 @@
-//! NIBOR conventions, checked against QuantLib 5f4811e7e03b.
+//! NIBOR conventions.
 
 use serde::{Deserialize, Serialize};
 

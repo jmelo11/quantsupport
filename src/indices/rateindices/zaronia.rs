@@ -1,4 +1,4 @@
-//! ZARONIA conventions, checked against QuantLib 5f4811e7e03b.
+//! ZARONIA conventions.
 
 use serde::{Deserialize, Serialize};
 

@@ -1,4 +1,4 @@
-//! BBSW conventions, checked against QuantLib 5f4811e7e03b.
+//! BBSW conventions.
 
 use serde::{Deserialize, Serialize};
 

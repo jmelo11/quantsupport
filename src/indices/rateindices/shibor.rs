@@ -1,4 +1,4 @@
-//! SHIBOR conventions, checked against QuantLib 5f4811e7e03b.
+//! SHIBOR conventions.
 
 use serde::{Deserialize, Serialize};
 

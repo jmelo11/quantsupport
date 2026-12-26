@@ -16,17 +16,18 @@ use crate::{
 
 /// Prices a caplet or floorlet using the Hull-White one-factor model.
 ///
-/// A caplet is a put on a zero-coupon bond and a floorlet is a call.
+/// For a future fixing the index must quote simple interest. A caplet
+/// is a put on a zero-coupon bond and a floorlet is a call.
 /// For an index accrual fraction `tau` and decimal strike `K`, the bond
 /// strike is `1 / (1 + tau * K)`. Multiply the bond option price by
 /// `1 + tau * K` for the value per unit of notional. A coupon day-count
 /// override scales that value by the ratio of coupon to index accrual.
 ///
 /// The fixing date determines when the payoff becomes intrinsic. For a
-/// future fixing, the bond option expires at the accrual start and the bond
-/// matures at the accrual end. For delayed settlement the payment-forward
-/// measure changes the expected rate through the covariance of the accrual
-/// and payment bonds. Model times use the index day-count convention.
+/// future fixing, the bond option expires on the fixing date. The volatility
+/// of the accrual return depends on both accrual dates. For delayed settlement
+/// the payment-forward measure changes the expected rate through the covariance
+/// of the accrual and payment bonds. Model times use the index day count.
 ///
 /// A relative strike `p` means `forward * (1 + p)`. Mean reversion `alpha`
 /// is positive and measured in inverse years. Short-rate volatility `sigma`
@@ -63,13 +64,17 @@ impl ClosedFormHullWhiteCapletPricer {
 fn payment_measure_parameters(
     alpha: f64,
     sigma: f64,
-    reset: f64,
+    fixing: f64,
+    accrual_start: f64,
     accrual_end: f64,
     payment: f64,
 ) -> (f64, f64) {
-    let loading = |maturity: f64| -(-alpha * (maturity - reset)).exp_m1() / alpha;
-    let variance_time = -(-2.0 * alpha * reset).exp_m1() / (2.0 * alpha);
-    let state_std_dev = sigma * variance_time.sqrt();
+    // B(fixing, maturity) - B(fixing, start) equals the loading from
+    // accrual start multiplied by the decay from fixing to accrual start.
+    let loading = |maturity: f64| -(-alpha * (maturity - accrual_start)).exp_m1() / alpha;
+    let variance_time = -(-2.0 * alpha * fixing).exp_m1() / (2.0 * alpha);
+    let decay = (-alpha * (accrual_start - fixing)).exp();
+    let state_std_dev = sigma * variance_time.sqrt() * decay;
     let bond_volatility = loading(accrual_end) * state_std_dev;
     let payment_volatility = loading(payment) * state_std_dev;
     let adjustment = (bond_volatility * (bond_volatility - payment_volatility)).exp();
@@ -111,18 +116,24 @@ pub(super) fn hull_white_value(
     let coupon = inputs.coupon;
     let index_day_counter = inputs.index_day_counter;
     let start_date = coupon.start_accrual_date();
-    let time_to_accrual_start = index_day_counter.year_fraction(market.today, start_date);
-    let time_to_payment = index_day_counter.year_fraction(market.today, coupon.payment_date());
-    if time_to_accrual_start <= 0.0 || sigma == 0.0 {
+    if coupon.fixing_date() > start_date || coupon.payment_date() < coupon.fixing_date() {
+        return Err(QSError::InvalidValueErr(
+            "Hull-White fixing must be on or before accrual start and payment".into(),
+        ));
+    }
+    let time = |date| index_day_counter.year_fraction(market.today, date);
+    let time_to_fixing = time(coupon.fixing_date());
+    if time_to_fixing <= 0.0 || sigma == 0.0 {
         return inputs.intrinsic_value(market);
     }
     let end_date = coupon.end_accrual_date();
     let (volatility, adjustment) = payment_measure_parameters(
         alpha,
         sigma,
-        time_to_accrual_start,
-        index_day_counter.year_fraction(market.today, end_date),
-        time_to_payment,
+        time_to_fixing,
+        time(start_date),
+        time(end_date),
+        time(coupon.payment_date()),
     );
     let index_accrual_fraction =
         index_day_counter.year_fraction(start_date, coupon.end_accrual_date());
@@ -247,6 +258,66 @@ mod tests {
         assert!(
             (price(CapletFloorletType::Floorlet, 0.03)? - NOTIONAL_USD * floorlet).abs() < 1e-6
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compounded_index_cannot_be_replicated_by_a_caplet_bond_option() {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 4, 2);
+        let option = CapletFloorlet::new(
+            "compound".into(),
+            MarketIndex::CDI,
+            Currency::BRL,
+            start,
+            start,
+            end,
+            end,
+            CapletFloorletType::Caplet,
+            Strike::Absolute(0.04),
+        );
+        let trade = CapletFloorletTrade::new(option, today(), 1_000_000.0, Side::LongReceive);
+        let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
+        let error = engine
+            .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("simple interest index"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn earlier_fixing_shortens_the_option_and_reduces_the_bond_loading() -> Result<()> {
+        let fixing = Date::new(2025, 7, 2);
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 4, 2);
+        let option = CapletFloorlet::new(
+            "early reset".into(),
+            MarketIndex::TermSOFR3m,
+            Currency::USD,
+            fixing,
+            start,
+            end,
+            end,
+            CapletFloorletType::Caplet,
+            Strike::Atm,
+        );
+        let trade = CapletFloorletTrade::new(option, today(), NOTIONAL_USD, Side::LongReceive);
+        let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
+        let actual = engine
+            .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
+            .price()
+            .unwrap();
+
+        // At the money the gross return equals the repayment factor. The
+        // option has 181 days to fixing and bonds mature 184 and 274 days later.
+        let loading = |days: f64| (1.0 - (-MEAN_REVERSION * days / 360.0).exp()) / MEAN_REVERSION;
+        let deviation =
+            SHORT_RATE_VOL * (loading(362.0) / 2.0).sqrt() * (loading(274.0) - loading(184.0));
+        let expected = NOTIONAL_USD * discount(start) * (2.0 * (deviation / 2.0).norm_cdf() - 1.0);
+        assert!((actual - expected).abs() < 1e-6);
         Ok(())
     }
 

@@ -18,7 +18,7 @@ use crate::{
 /// for the single-period formula.
 ///
 /// For each future fixing, the index day-count convention determines
-/// time to accrual start and time to payment. A coupon day-count override
+/// time to fixing, both accrual dates and payment. A coupon day-count override
 /// changes only the accrual fraction used to scale the payoff. Relative
 /// strikes are proportional to each coupon's forward rate.
 ///

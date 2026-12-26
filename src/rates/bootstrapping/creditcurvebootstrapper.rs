@@ -5,7 +5,8 @@
 //! interpolation assigns default probability uniformly over each interval.
 //! The CDS premium and protection legs use the same interpolation as the curve.
 //! The resulting [term structure](crate::rates::yieldtermstructure::discounttermstructure::DiscountTermStructure) returns the probability
-//! of survival to each date through its discount factor method.
+//! of survival to each date through its discount factor method. Extrapolation
+//! fails if the result falls outside the probability range.
 //!
 //! The curve retains the quoted spreads and the derivatives of the fitted
 //! probabilities with respect to those spreads. Calling `register_pillars`
@@ -15,7 +16,10 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
     ad::{scalar::Scalar, CompiledFunction, DerivativeOrder, ImplicitDerivatives, Recorded},
-    core::elements::curveelement::{CreditCurveElement, DiscountCurveElement},
+    core::{
+        elements::curveelement::{ADCurveElement, CreditCurveElement, DiscountCurveElement},
+        pillars::Pillars,
+    },
     indices::marketindex::MarketIndex,
     math::{
         interpolation::interpolator::Interpolator,
@@ -30,6 +34,7 @@ use crate::{
             bootstraputils::{require_convergence, CALIBRATION_TOLERANCE},
             creditcurveconfiguration::CreditCurveConfiguration,
         },
+        compounding::Compounding,
         yieldtermstructure::{
             discounttermstructure::DiscountTermStructure,
             interestratestermstructure::InterestRatesTermStructure, primalcurve::PrimalCurve,
@@ -149,8 +154,95 @@ impl CreditCurveBootstrapper {
         Ok(CreditCurveElement::new(
             spec.market_index().clone(),
             spec.recovery(),
-            Rc::new(RefCell::new(curve)),
+            Rc::new(RefCell::new(SurvivalCurve(Box::new(curve)))),
         ))
+    }
+}
+
+/// A survival probability is bounded even when the underlying interpolation
+/// permits extrapolation. Reject invalid values instead of clipping the curve
+/// and changing its sensitivities.
+struct SurvivalCurve(Box<dyn ADCurveElement>);
+
+impl SurvivalCurve {
+    fn checked(probability: Recorded) -> Result<Recorded> {
+        // Record both bounds so a cached pricing trace also checks the domain.
+        if !(Recorded::zero()..=Recorded::one()).contains(&probability) {
+            let value = probability.value();
+            return Err(QSError::InvalidValueErr(format!(
+                "Survival probability {value} is outside [0, 1]. Check credit curve coverage."
+            )));
+        }
+        Ok(probability)
+    }
+}
+
+impl InterestRatesTermStructure<Recorded> for SurvivalCurve {
+    fn reference_date(&self) -> Date {
+        self.0.reference_date()
+    }
+
+    fn day_counter(&self) -> Option<DayCounter> {
+        self.0.day_counter()
+    }
+
+    fn nodes(&self) -> Option<Vec<(Date, Recorded)>> {
+        self.0.nodes()
+    }
+
+    fn discount_factor(&self, date: Date) -> Result<Recorded> {
+        Self::checked(self.0.discount_factor(date)?)
+    }
+
+    fn discount_factor_from_time(&self, time: f64) -> Result<Recorded> {
+        Self::checked(self.0.discount_factor_from_time(time)?)
+    }
+
+    fn forward_rate(
+        &self,
+        start: Date,
+        end: Date,
+        compounding: Compounding,
+        frequency: Frequency,
+    ) -> Result<Recorded> {
+        self.discount_factor(start)?;
+        self.discount_factor(end)?;
+        self.0.forward_rate(start, end, compounding, frequency)
+    }
+
+    fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<Recorded> {
+        self.discount_factor_from_time(start)?;
+        self.discount_factor_from_time(end)?;
+        self.0.forward_rate_from_time(start, end)
+    }
+
+    fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<Recorded> {
+        self.discount_factor_from_time(maturity)?;
+        self.0.as_ref().instantaneous_forward_from_time(maturity)
+    }
+}
+
+impl Pillars<Recorded> for SurvivalCurve {
+    fn pillars(&self) -> Option<Vec<(String, &Recorded)>> {
+        self.0.pillars()
+    }
+
+    fn pillar_labels(&self) -> Option<Vec<String>> {
+        self.0.pillar_labels()
+    }
+
+    fn register_pillars(&mut self) {
+        self.0.register_pillars();
+    }
+}
+
+impl ADCurveElement for SurvivalCurve {
+    fn clone_curve(&self) -> Result<Box<dyn ADCurveElement>> {
+        Ok(Box::new(Self(self.0.clone_curve()?)))
+    }
+
+    fn ift_sensitivities(&self) -> Option<&[Vec<f64>]> {
+        self.0.ift_sensitivities()
     }
 }
 
@@ -818,6 +910,29 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// With unit ACT/360 premium accrual, a 20% spread and 40% recovery
+    /// imply S(1) = 5/7. Extending the same slope to year four gives -1/7.
+    #[test]
+    fn linear_extrapolation_rejects_negative_survival_by_date_and_time() -> Result<()> {
+        let reference = Date::new(2026, 2, 24);
+        let (curves, _) = bootstrap_with_conventions(
+            reference,
+            &[("Cds_CORPORATE-A_USD_360D", 0.20)],
+            0.4,
+            Frequency::Annual,
+            Interpolator::Linear,
+        )?;
+        let curve = get_corporate_curve(&curves)?.curve();
+        let one_year = reference.advance(360, TimeUnit::Days)?;
+        let four_years = reference.advance(1440, TimeUnit::Days)?;
+        assert!((curve.discount_factor(one_year)?.value() - 5.0 / 7.0).abs() < 1e-10);
+        assert!((curve.discount_factor_from_time(2.0)?.value() - 3.0 / 7.0).abs() < 1e-10);
+        assert!(curve.discount_factor(four_years).is_err());
+        assert!(curve.discount_factor_from_time(4.0).is_err());
+        assert!(curve.clone_curve()?.discount_factor(four_years).is_err());
         Ok(())
     }
 

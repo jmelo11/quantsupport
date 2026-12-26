@@ -249,10 +249,14 @@ impl OptionletMarket {
     }
 
     fn unit_value(&self, coupon: &CapletFloorlet, model: Model) -> Result<Recorded> {
-        let index_rate = self
-            .projection_index
-            .rate_index_details()?
-            .rate_definition();
+        let index_rate =
+            if matches!(model, Model::HullWhite { .. }) && coupon.fixing_date() > self.today {
+                super::simple_index_definition(&self.projection_index)?
+            } else {
+                self.projection_index
+                    .rate_index_details()?
+                    .rate_definition()
+            };
         let rate = self.observed_or_projected_rate(coupon, index_rate)?;
         // A relative rate-option strike is a proportional offset. Freeze the
         // resolved strike for the derivative of this valuation.

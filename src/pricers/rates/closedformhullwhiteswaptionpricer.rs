@@ -54,7 +54,8 @@ use std::collections::{BTreeMap, HashSet};
 /// curve, the ratio of projected to collateralized gross forward rates is
 /// deterministic for each floating coupon. Both legs enter the exercise
 /// condition. The model assumes a single exercise boundary and floating
-/// payments at the end of each accrual period.
+/// payments at the end of each accrual period. The floating index must
+/// quote simple interest.
 pub struct ClosedFormHullWhiteSwaptionPricer {
     alpha: f64,
     parameter_source: GaussianRateParameterSource,
@@ -325,9 +326,9 @@ impl ClosedFormHullWhiteSwaptionPricer {
         } else {
             forward_index.clone()
         };
+        let rate_definition = super::simple_index_definition(&forward_index)?;
         let forward_curve = state.get_discount_curve_element(&forward_index)?.curve();
         let reference_date = forward_curve.reference_date();
-        let rate_definition = forward_index.rate_index_details()?.rate_definition();
         let model_day_counter = parameters
             .day_counter()
             .or_else(|| forward_curve.day_counter())
@@ -1280,6 +1281,34 @@ mod tests {
                 "{label}: sensitivity {sensitivity}, central difference {difference}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compounded_index_cannot_be_replicated_by_a_swaption_bond_portfolio() -> Result<()> {
+        let expiry = Date::new(2026, 2, 24);
+        let option = MakeSwaption::<Recorded>::default()
+            .with_identifier("compound".into())
+            .with_expiry(expiry)
+            .with_swap_tenor_date(Date::new(2027, 2, 24))
+            .with_strike(STRIKE)
+            .with_notional(NOTIONAL)
+            .with_market_index(MarketIndex::CDI)
+            .with_currency(Currency::BRL)
+            .with_fixed_leg_frequency(Frequency::Annual)
+            .with_floating_leg_frequency(Frequency::Annual)
+            .build()?;
+        let trade =
+            EuropeanSwaptionTrade::new(option, reference_date(), NOTIONAL, Side::LongReceive);
+        let pricer = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, SIGMA);
+        let error = pricer
+            .evaluate(&trade, &[Request::Value], &provider(RATE))
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("simple interest index"),
+            "{error}"
+        );
         Ok(())
     }
 
