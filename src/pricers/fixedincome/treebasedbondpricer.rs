@@ -27,13 +27,17 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Callable bond pricer with a recombining trinomial tree.
+/// Prices issuer-call bonds on a recombining trinomial tree.
+///
+/// The option-adjusted spread is an annual decimal added to the short rate.
+/// A spread of `0.0075` represents 75 basis points. A quoted price is per
+/// bond unit, while the returned value includes trade size and side.
 #[derive(Default)]
 pub struct TreeBasedBondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 impl TreeBasedBondPricer {
-    /// Creates a reusable engine; quote and settlement terms belong to each trade.
+    /// Creates an engine that reads quote and settlement terms from each trade.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -411,16 +415,13 @@ impl Pricer for TreeBasedBondPricer {
 /// Shared fixtures for callable-bond tree tests.
 #[cfg(test)]
 pub mod test_support {
-    use super::super::bondpricer::test_support::{policy, TestProvider, FACE};
+    use super::super::bondpricer::test_support::{policy, TestProvider, ALPHA, FACE, SIGMA};
     use super::TreeBasedBondPricer;
     use crate::prelude::*;
     use crate::{
         currencies::currency::Currency,
-        instruments::{
-            cashflows::makeleg::PaymentStructure,
-            fixedincome::{
-                callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
-            },
+        instruments::fixedincome::{
+            callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
         },
         time::enums::Frequency,
     };
@@ -437,7 +438,6 @@ pub mod test_support {
         evaluation_date: Date,
         maturity_date: Date,
         coupon: f64,
-        _structure: PaymentStructure,
         call_schedule: Vec<CallScheduleEntry>,
     ) -> SteppedCouponBondTrade<Recorded> {
         let pricing_anchor = if call_schedule.is_empty() {
@@ -467,6 +467,23 @@ pub mod test_support {
         )
     }
 
+    /// Two-year principal repayment less a one-year call struck at 95 per 100.
+    pub fn callable_zero_coupon(
+        curve: &FlatForwardTermStructure<f64>,
+    ) -> Result<(SteppedCouponBondTrade<Recorded>, f64)> {
+        let strike = 0.95;
+        let trade = bond(
+            curve.reference_date(),
+            Date::new(2027, 1, 1),
+            0.0,
+            vec![CallScheduleEntry::new(Date::new(2026, 1, 1), strike * FACE)],
+        );
+        let option =
+            HullWhite::new(ALPHA, curve).bond_call_price(1.0, 2.0, strike, SIGMA, curve)?;
+        let benchmark = FACE * (curve.discount_factor_from_time(2.0)? - option);
+        Ok((trade, benchmark))
+    }
+
     /// Returns a bond's tree value, panicking if evaluation fails.
     pub fn value(
         pricer: &TreeBasedBondPricer,
@@ -493,7 +510,7 @@ mod tests {
         bondpricer::{
             test_support::{
                 fixed_bond, fixed_pricer, fixed_value, provider, provider_with_method,
-                TestProvider, ALPHA, FACE, RATE, SIGMA,
+                TestProvider, ALPHA, FACE, RATE,
             },
             BondPricer,
         },
@@ -509,11 +526,8 @@ mod tests {
             pricingcontext::PricingContext,
         },
         currencies::currency::Currency,
-        instruments::{
-            cashflows::makeleg::PaymentStructure,
-            fixedincome::{
-                callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
-            },
+        instruments::fixedincome::{
+            callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
         },
         models::{
             hullwhite::{
@@ -643,37 +657,6 @@ mod tests {
             }
             self.context.handle_request(request)
         }
-    }
-
-    /// Returns lattice and analytic values for a callable zero-coupon test bond.
-    fn callable_zero_coupon_value(steps_per_year: usize) -> (f64, f64) {
-        let evaluation_date = Date::new(2025, 1, 1);
-        let call_date = Date::new(2026, 1, 1);
-        let maturity_date = Date::new(2027, 1, 1);
-        let (provider, curve) = provider(evaluation_date, steps_per_year);
-        let strike = 0.95;
-        let trade = bond(
-            evaluation_date,
-            maturity_date,
-            0.0,
-            PaymentStructure::Zero,
-            vec![CallScheduleEntry::new(call_date, strike * FACE)],
-        );
-        let lattice = value(
-            &tree_pricer(),
-            &trade.with_pricing_anchor(BondPricingAnchor::OAS(0.0)),
-            &provider,
-        );
-        let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
-        let option = model
-            .bond_call_price(1.0, 2.0, strike, SIGMA, &curve)
-            .unwrap_or_else(|error| panic!("closed-form bond call: {error}"));
-        let benchmark = FACE
-            * (curve
-                .discount_factor_from_time(2.0)
-                .unwrap_or_else(|error| panic!("discount factor: {error}"))
-                - option);
-        (lattice, benchmark)
     }
 
     #[test]
@@ -820,7 +803,6 @@ mod tests {
                 evaluation,
                 evaluation + 6 * 365,
                 0.05,
-                PaymentStructure::Bullet,
                 vec![CallScheduleEntry::window(
                     evaluation + 3 * 365,
                     evaluation + 5 * 365,
@@ -893,7 +875,6 @@ mod tests {
                 );
             }
             let finite_difference = (bumped_prices[0] - bumped_prices[1]) / (2.0 * bump);
-            eprintln!("Calibrated HullWhite Fourier={use_fourier}: PV={price:.8}, caplet AD={derivative:.8}, rebuilt-market bump={finite_difference:.8}");
             assert!(
                 (derivative - finite_difference).abs() < 0.03 * finite_difference.abs().max(0.01),
                 "Fourier={use_fourier}: AD {derivative} vs rebuilt surface bump {finite_difference}"
@@ -976,7 +957,6 @@ mod tests {
                 evaluation,
                 evaluation + 4 * 365,
                 0.05,
-                PaymentStructure::Bullet,
                 vec![CallScheduleEntry::new(evaluation + 3 * 365, 100.0)],
             );
             let results = if use_fourier {
@@ -1047,7 +1027,7 @@ mod tests {
         };
         let expected = FACE * (-0.08_f64 * 2.0).exp();
         let straight = fixed_bond(evaluation, maturity, 0.0);
-        let stepped = bond(evaluation, maturity, 0.0, PaymentStructure::Zero, vec![]);
+        let stepped = bond(evaluation, maturity, 0.0, vec![]);
         let mut fixed = BondPricer::new();
         let mut tree = TreeBasedBondPricer::new();
         let mut fourier = BackwardFourierEvolutionBondPricer::new();
@@ -1131,12 +1111,17 @@ mod tests {
     }
 
     #[test]
-    fn callable_zero_coupon_matches_hull_white_bond_option_formula() {
-        let (lattice, benchmark) = callable_zero_coupon_value(192);
-        assert!(
-            (lattice - benchmark).abs() < 0.08,
-            "{lattice} vs {benchmark}"
-        );
+    fn tree_refinement_improves_the_callable_zero_coupon_price() -> Result<()> {
+        let evaluation_date = Date::new(2025, 1, 1);
+        let (coarse_market, curve) = provider(evaluation_date, 12);
+        let (fine_market, _) = provider(evaluation_date, 192);
+        let (trade, benchmark) = callable_zero_coupon(&curve)?;
+        let engine = tree_pricer();
+        let coarse = value(&engine, &trade, &coarse_market);
+        let fine = value(&engine, &trade, &fine_market);
+        assert!((fine - benchmark).abs() < (coarse - benchmark).abs());
+        assert!((fine - benchmark).abs() < 0.08, "{fine} vs {benchmark}");
+        Ok(())
     }
 
     #[test]
@@ -1149,7 +1134,6 @@ mod tests {
             evaluation,
             maturity,
             0.045,
-            PaymentStructure::Bullet,
             vec![
                 CallScheduleEntry::new(first, 100.0),
                 CallScheduleEntry::new(last, 100.0),
@@ -1159,7 +1143,6 @@ mod tests {
             evaluation,
             maturity,
             0.045,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::window(first, last, 100.0)],
         );
         let (tree_market, _) = provider(evaluation, 96);
@@ -1211,7 +1194,6 @@ mod tests {
             evaluation_date,
             Date::new(2032, 1, 1),
             0.045,
-            PaymentStructure::Bullet,
             vec![
                 CallScheduleEntry::new(Date::new(2028, 1, 1), 101.0),
                 CallScheduleEntry::new(Date::new(2030, 1, 1), 100.0),
@@ -1289,7 +1271,6 @@ mod tests {
             evaluation_date,
             Date::new(2030, 1, 1),
             0.05,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(Date::new(2027, 1, 1), 100.0)],
         );
         let result = TreeBasedBondPricer::new().evaluate(
@@ -1314,14 +1295,6 @@ mod tests {
     }
 
     #[test]
-    fn lattice_ladder_converges_towards_closed_form() {
-        let (coarse, benchmark) = callable_zero_coupon_value(12);
-        let (fine, _) = callable_zero_coupon_value(192);
-        assert!((fine - benchmark).abs() < (coarse - benchmark).abs());
-        assert!((fine - benchmark).abs() < 0.15);
-    }
-
-    #[test]
     fn call_boundaries_and_extreme_oas_are_monotone() {
         let evaluation_date = Date::new(2025, 1, 1);
         let call_date = Date::new(2027, 1, 1);
@@ -1331,14 +1304,12 @@ mod tests {
             evaluation_date,
             maturity_date,
             0.05,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(call_date, 70.0)],
         );
         let high_call = bond(
             evaluation_date,
             maturity_date,
             0.05,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(call_date, 200.0)],
         );
         let low_call_value = value(
@@ -1380,7 +1351,6 @@ mod tests {
             evaluation_date,
             Date::new(2030, 1, 1),
             0.05,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(Date::new(2027, 1, 1), 100.0)],
         );
         let oas = 0.0075;
@@ -1444,13 +1414,7 @@ mod tests {
     fn rejects_mismatched_spread_family_and_bad_call_terms() {
         let evaluation_date = Date::new(2025, 1, 1);
         let (provider, _) = provider(evaluation_date, 24);
-        let straight = bond(
-            evaluation_date,
-            Date::new(2028, 1, 1),
-            0.04,
-            PaymentStructure::Bullet,
-            Vec::new(),
-        );
+        let straight = bond(evaluation_date, Date::new(2028, 1, 1), 0.04, Vec::new());
         assert!(tree_pricer()
             .evaluate(
                 &straight.with_pricing_anchor(BondPricingAnchor::OAS(0.0)),
@@ -1470,7 +1434,6 @@ mod tests {
             evaluation,
             Date::new(2027, 1, 1),
             0.04,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(Date::new(2026, 1, 1), 99.0)],
         )
         .with_pricing_anchor(BondPricingAnchor::OAS(0.003));

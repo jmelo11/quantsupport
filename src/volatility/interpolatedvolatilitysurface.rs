@@ -19,18 +19,17 @@ type SurfaceMap<T> = BTreeMap<Period, BTreeMap<F64Key, T>>;
 
 type SurfaceGrid = PreparedGrid<(Period, F64Key), 2>;
 
-/// Represents an interpolated volatility surface.
+/// Interpolates quoted volatility across smile coordinates and expiries.
 ///
-/// Interpolates each expiry's smile before interpolating along expiry. Smiles
-/// may have different strike grids. Out-of-range queries are rejected unless
-/// [`Self::with_extrapolation_policy`] selects flat extrapolation.
-/// Interpolation is linear in volatility, not total variance. Expiry coordinates
-/// use `Period::period_in_year`; date queries consequently use calendar days/365.
-/// Smile keys are used as supplied: metadata does not convert strikes to delta
-/// or log-moneyness.
+/// Each expiry may have its own smile grid. The surface interpolates linearly
+/// in volatility within each smile, then between expiries. Date queries use
+/// elapsed calendar days divided by 365. The default policy rejects queries
+/// outside the grid. [`Self::with_extrapolation_policy`] can select flat
+/// extrapolation instead.
 ///
-/// ## Generics
-/// - `T`: Numeric type for the volatility values (e.g., `f64`, `Recorded`).
+/// Supply the key in the same units as the stored smile. For example, an
+/// absolute 4% rate strike uses `0.04`. The surface uses the key directly,
+/// without converting between strike, delta and log-moneyness.
 #[derive(Clone)]
 pub struct InterpolatedVolatilitySurface<T: Scalar> {
     reference_date: Date,
@@ -99,9 +98,9 @@ impl<T: Scalar> InterpolatedVolatilitySurface<T> {
 
     /// Attaches one sensitivity label to each differentiable grid value.
     ///
-    /// These labels identify adjoints returned by automatic differentiation.
-    /// They may differ from the source option identifiers used to select
-    /// calibration instruments.
+    /// Supply labels in map order, first by expiry and then by smile key.
+    /// These labels identify the inputs in sensitivity reports. Calibration
+    /// may use separate instrument identifiers.
     #[must_use]
     pub fn with_labels(mut self, labels: &[String]) -> Self {
         self.labels = Some(labels.to_owned());
@@ -210,11 +209,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::{
-        ad::{Recorded, Recording},
+        ad::{scalar::Scalar, Recorded, Recording, RecordingScope},
         core::pillars::Pillars,
         indices::marketindex::MarketIndex,
         math::interpolation::extrapolation::ExtrapolationPolicy,
         time::{date::Date, enums::TimeUnit, period::Period},
+        utils::errors::{QSError, Result},
         volatility::{
             interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
             volatilityindexing::{F64Key, SmileType, VolatilityType},
@@ -222,91 +222,70 @@ mod tests {
         },
     };
 
-    #[test]
-    fn interpolated_surface_returns_bilinear_value_for_f64() {
-        let mut points = BTreeMap::new();
-
-        points.insert(
-            Period::new(6, TimeUnit::Months),
-            BTreeMap::from([(F64Key::new(90.0), 0.20), (F64Key::new(110.0), 0.30)]),
-        );
-        points.insert(
-            Period::new(12, TimeUnit::Months),
-            BTreeMap::from([(F64Key::new(90.0), 0.22), (F64Key::new(110.0), 0.34)]),
-        );
-
-        let surface = InterpolatedVolatilitySurface::new(
+    fn equity_surface<T: Scalar>() -> InterpolatedVolatilitySurface<T> {
+        let smile = |lower, upper| {
+            BTreeMap::from([
+                (F64Key::new(90.0), T::scalar(lower)),
+                (F64Key::new(110.0), T::scalar(upper)),
+            ])
+        };
+        InterpolatedVolatilitySurface::new(
             Date::new(2025, 1, 1),
-            MarketIndex::Equity("SPX".to_string()),
-            points,
+            MarketIndex::Equity("SPX".into()),
+            BTreeMap::from([
+                (Period::new(6, TimeUnit::Months), smile(0.20, 0.30)),
+                (Period::new(12, TimeUnit::Months), smile(0.22, 0.34)),
+            ]),
             VolatilityType::Black,
             SmileType::Strike,
-        );
-
-        let vol = surface
-            .volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)
-            .expect("surface interpolation should work");
-
-        assert!((vol - 0.265).abs() < 1e-12);
+        )
     }
 
     #[test]
-    fn interpolated_surface_returns_bilinear_value_for_adreal() {
+    fn interpolated_surface_returns_bilinear_value_for_f64() -> Result<()> {
+        let surface = equity_surface::<f64>();
+        let midpoint = surface.volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)?;
+        assert!((midpoint - 0.265).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_midpoint_assigns_equal_risk_to_all_four_quotes() -> Result<()> {
+        let _scope = RecordingScope::new();
+        let labels = ["SPX.6M.90", "SPX.6M.110", "SPX.12M.90", "SPX.12M.110"].map(str::to_owned);
+        let mut surface = equity_surface::<Recorded>().with_labels(&labels);
         Recording::start();
+        surface.register_pillars();
 
-        let mut points = BTreeMap::new();
-        points.insert(
-            Period::new(6, TimeUnit::Months),
-            BTreeMap::from([
-                (F64Key::new(90.0), Recorded::from(0.20)),
-                (F64Key::new(110.0), Recorded::from(0.30)),
-            ]),
-        );
-        points.insert(
-            Period::new(12, TimeUnit::Months),
-            BTreeMap::from([
-                (F64Key::new(90.0), Recorded::from(0.22)),
-                (F64Key::new(110.0), Recorded::from(0.34)),
-            ]),
-        );
-
-        let surface = InterpolatedVolatilitySurface::new(
-            Date::new(2025, 1, 1),
-            MarketIndex::Equity("SPX".to_string()),
-            points,
-            VolatilityType::Black,
-            SmileType::Strike,
-        );
-
-        let vol = surface
-            .volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)
-            .expect("surface interpolation should work");
-
-        assert!((vol.value() - 0.265).abs() < 1e-12);
+        // Nine months and a strike of 100 lie halfway along both axes.
+        let midpoint = surface.volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)?;
+        assert!((midpoint.value() - 0.265).abs() < 1e-12);
+        midpoint.differentiate()?;
+        let pillars = surface.pillars().expect("labelled SPX quotes");
+        assert_eq!(pillars.len(), labels.len());
+        let quotes = labels.into_iter().zip([0.20, 0.30, 0.22, 0.34]);
+        for ((label, input), (expected_label, quoted_vol)) in pillars.into_iter().zip(quotes) {
+            assert_eq!(label, expected_label);
+            assert_eq!(input.value(), quoted_vol, "{label}");
+            let weight = input.derivative()?.value();
+            assert!((weight - 0.25).abs() < 1e-12, "{label} weight {weight}");
+        }
+        Ok(())
     }
 
     #[test]
     fn interpolated_surface_out_of_grid_returns_error() {
-        let mut points = BTreeMap::new();
-        points.insert(
-            Period::new(6, TimeUnit::Months),
-            BTreeMap::from([(F64Key::new(90.0), 0.20), (F64Key::new(110.0), 0.30)]),
-        );
-        points.insert(
-            Period::new(12, TimeUnit::Months),
-            BTreeMap::from([(F64Key::new(90.0), 0.22), (F64Key::new(110.0), 0.34)]),
-        );
-
-        let surface = InterpolatedVolatilitySurface::new(
-            Date::new(2025, 1, 1),
-            MarketIndex::Equity("SPX".to_string()),
-            points,
-            VolatilityType::Black,
-            SmileType::Strike,
-        );
-
-        let vol = surface.volatility_from_period(Period::new(3, TimeUnit::Months), 100.0);
-        assert!(vol.is_err());
+        let surface = equity_surface::<f64>();
+        for (months, strike) in [(3, 100.0), (15, 100.0), (9, 80.0), (9, 120.0)] {
+            let expiry = Period::new(months, TimeUnit::Months);
+            assert!(
+                matches!(
+                    surface.volatility_from_period(expiry, strike),
+                    Err(QSError::InterpolationErr(_))
+                ),
+                "expiry {expiry}, strike {strike}"
+            );
+        }
     }
 
     #[test]
@@ -385,6 +364,7 @@ mod tests {
 
     #[test]
     fn sparse_surface_preserves_quote_weights_after_input_registration() {
+        let _scope = RecordingScope::new();
         Recording::start();
         let mut surface = InterpolatedVolatilitySurface::new(
             Date::new(2025, 1, 1),
@@ -448,15 +428,16 @@ mod tests {
                 .volatility_from_period(expiry, key)
                 .expect("sparse surface query");
             assert!((value.value() - expected_value).abs() < 1e-12);
-            value.differentiate().expect("surface differentiate sweep");
-            for ((_, pillar), weight) in surface
-                .pillars()
-                .expect("labelled pillars")
-                .iter()
-                .zip(expected_weights)
-            {
+            value
+                .differentiate()
+                .expect("differentiate interpolated volatility");
+            let pillars = surface.pillars().expect("labelled pillars");
+            assert_eq!(pillars.len(), expected_weights.len());
+            for ((label, pillar), weight) in pillars.into_iter().zip(expected_weights) {
+                let actual = pillar.derivative().expect("quote derivative").value();
                 assert!(
-                    (pillar.derivative().expect("quote derivative").value() - weight).abs() < 1e-12
+                    (actual - weight).abs() < 1e-12,
+                    "{label} weight {actual}, expected {weight}"
                 );
             }
         }

@@ -23,7 +23,7 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// State struct for storing intermediate values during Monte Carlo pricing of an equity option.
+/// Keeps the discounted payoff and the market inputs used to value it.
 #[derive(Default)]
 struct MonteCarloState {
     value: Option<Recorded>,
@@ -40,22 +40,17 @@ impl PricerState for MonteCarloState {
     }
 }
 
-/// A Monte Carlo pricer for European equity options.
+/// Prices European equity calls and puts from simulated prices at expiry.
 ///
-/// The pricer consumes a pre-generated simulation of the underlying (built by
-/// the [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)
-/// from a model configuration, e.g. Brownian motion with a constant or
-/// surface-implied volatility) and averages the discounted payoff over the
-/// simulated spot levels on the exact expiry date. Missing dates are rejected.
-/// The strike for ATM/relative specifications is resolved from the mean
-/// terminal spot. Discounting still uses the exact expiry date.
+/// The simulation must include the exact expiry date. The mean spot on
+/// that date sets the at-the-money strike. A relative strike adds its
+/// offset to this mean. Each path uses the same strike.
 ///
-/// Sensitivities report discount-curve pillars and any spot FX conversion risk.
-/// Materialized paths do not retain derivatives through spot, model volatility, or calibration;
-/// storing them as `Recorded` does not provide those risks.
-///
-/// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
-/// for payment discounting instead of the instrument's `market_index` curve.
+/// The pricer averages the payoffs and discounts the result to today.
+/// A [`DiscountPolicy`] selects the collateral curve for discounting.
+/// Sensitivities cover this discounting and any FX conversion. The stored
+/// paths are fixed, so the result excludes equity spot, model volatility
+/// and calibration sensitivities.
 pub struct BlackMCEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }

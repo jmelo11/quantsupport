@@ -58,21 +58,20 @@ impl Discountable for CurrencyDiscountable {
     }
 }
 
-/// A pricer for European FX options using the Garman-Kohlhagen model
-/// (Black-Scholes adapted for FX).
+/// Prices European currency options with the Garman–Kohlhagen formula.
 ///
-/// The forward rate is computed as
-/// `F = S * DF_base(T) / DF_quote(T)`,
-/// and the undiscounted price is obtained via the closed-form Black formula.
-/// The NPV is then
-/// `NPV = DF_quote(T) * BlackPrice(F, K, σ, τ) * N * side`.
+/// For EUR/USD, quote spot and strike in USD per EUR and give the notional
+/// in EUR. The forward is `spot * EUR discount / USD discount`. Multiply the
+/// Black option value on this forward by the USD discount, EUR notional and
+/// trade sign to obtain the value in USD.
 ///
-/// A [`DiscountPolicy`] is required and resolves curves for both currencies.
-/// Spot/strike are quote currency per base unit; notional is in base units.
-/// The formula above gives quote-currency PV; the policy can select a reporting
-/// currency for value and sensitivities, including spot FX conversion risk.
-/// Expiry time uses the instrument day count from the market evaluation date. Black pricing requires a positive-forward/strike domain;
-/// the volatility surface is not automatically converted from normal quotes.
+/// The [discount policy](DiscountPolicy) selects both currency curves.
+/// When the market specifies another reporting currency, the pricer converts
+/// the result at spot and includes the conversion in the sensitivities.
+///
+/// Time to expiry uses the option day count from the base curve's reference
+/// date. Supply positive forward and strike values and Black volatilities.
+/// At expiry or zero volatility the payoff is the discounted intrinsic value.
 pub struct FxEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -404,11 +403,7 @@ mod tests {
 
     impl MarketDataProvider for SimpleMarketDataProvider {
         fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
-            Ok(MarketData::new(
-                self.market_data.fixings().clone(),
-                self.market_data.constructed_elements().clone(),
-            )
-            .with_fx_store(self.market_data.fx_store().cloned().unwrap_or_default()))
+            Ok(self.market_data.clone())
         }
 
         fn evaluation_date(&self) -> Date {
@@ -417,31 +412,29 @@ mod tests {
     }
 
     /// Build market data for an FX option test.
-    #[allow(clippy::too_many_arguments)]
-    fn setup_fx_option_market_data(
+    const EUR_NOTIONAL: f64 = 1_000_000.0;
+    const EUR_RATE: f64 = 0.03;
+    const USD_RATE: f64 = 0.05;
+    const USD_PER_EUR: f64 = 1.10;
+
+    fn eur_usd_market(
         trade_date: Date,
         expiry_date: Date,
-        base_index: &MarketIndex,
-        quote_index: &MarketIndex,
-        underlying_index: &MarketIndex,
+        pair: &MarketIndex,
         spot: f64,
-        base_rate: f64,
-        quote_rate: f64,
-        base_ccy: Currency,
-        quote_ccy: Currency,
-    ) -> Result<MarketData> {
+    ) -> MarketData {
         let days_to_expiry = expiry_date - trade_date;
 
         let base_curve = FlatForwardTermStructure::new(
             trade_date,
-            Recorded::from(base_rate),
+            Recorded::from(EUR_RATE),
             RateDefinition::default(),
         )
         .with_pillar_label("base_rate".to_string());
 
         let quote_curve = FlatForwardTermStructure::new(
             trade_date,
-            Recorded::from(quote_rate),
+            Recorded::from(USD_RATE),
             RateDefinition::default(),
         )
         .with_pillar_label("quote_rate".to_string());
@@ -477,7 +470,7 @@ mod tests {
         let vol_surface = Rc::new(RefCell::new(
             InterpolatedVolatilitySurface::new(
                 trade_date,
-                underlying_index.clone(),
+                pair.clone(),
                 surface_points,
                 VolatilityType::Black,
                 SmileType::Strike,
@@ -487,467 +480,157 @@ mod tests {
 
         let mut constructed_elements = ConstructedElementStore::default();
         constructed_elements.discount_curves_mut().insert(
-            base_index.clone(),
-            DiscountCurveElement::new(base_index.clone(), Rc::new(RefCell::new(base_curve))),
+            MarketIndex::ESTR,
+            DiscountCurveElement::new(MarketIndex::ESTR, Rc::new(RefCell::new(base_curve))),
         );
         constructed_elements.discount_curves_mut().insert(
-            quote_index.clone(),
-            DiscountCurveElement::new(quote_index.clone(), Rc::new(RefCell::new(quote_curve))),
+            MarketIndex::SOFR,
+            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(quote_curve))),
         );
         constructed_elements.volatility_surfaces_mut().insert(
-            underlying_index.clone(),
-            VolatilitySurfaceElement::new(underlying_index.clone(), vol_surface),
+            pair.clone(),
+            VolatilitySurfaceElement::new(pair.clone(), vol_surface),
         );
 
         let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(base_ccy, quote_ccy, Recorded::new(spot));
+        fx_store.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(spot));
 
-        let market_data =
-            MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store);
-
-        Ok(market_data)
+        MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store)
     }
 
-    #[test]
-    fn fx_option_call_price_is_positive() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
-        let base_ccy = Currency::EUR;
-        let quote_ccy = Currency::USD;
-        let base_index = MarketIndex::Other("EUR_DISC".to_string());
-        let quote_index = MarketIndex::Other("USD_DISC".to_string());
-        let fx_pair = FxPair::new(base_ccy, quote_ccy).unwrap();
-        let underlying_index = MarketIndex::FxPair(fx_pair);
-
-        let spot = 1.10;
-        let strike = 1.12;
-        let notional = 1_000_000.0;
-        let base_rate = 0.03;
-        let quote_rate = 0.05;
-
-        let market_data = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            base_rate,
-            quote_rate,
-            base_ccy,
-            quote_ccy,
-        )?;
-
-        let option = FxEuropeanOption::new(
-            "EURUSD-CALL".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Call,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let trade = FxEuropeanOptionTrade::new(option, trade_date, notional, Side::LongReceive);
-
+    fn price_eur_usd(
+        kind: EuroOptionType,
+        strike: f64,
+        side: Side,
+        notional: f64,
+        spot: f64,
+        requests: &[Request],
+    ) -> Result<super::EvaluationResults> {
+        let today = Date::new(2025, 1, 2);
+        let expiry = today + Period::new(6, TimeUnit::Months);
+        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
         let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
+            evaluation_date: today,
+            market_data: eur_usd_market(today, expiry, &pair, spot),
         };
-
-        let mut pricer = FxEuropeanOptionPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
-            base_index,
-            base_currency: base_ccy,
-            quote_index,
-            quote_currency: quote_ccy,
-        }));
-
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".into()))?;
-
-        assert!(
-            price > 0.0,
-            "Call option price should be positive, got {price}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn fx_option_put_price_is_positive() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
-        let base_ccy = Currency::EUR;
-        let quote_ccy = Currency::USD;
-        let base_index = MarketIndex::Other("EUR_DISC".to_string());
-        let quote_index = MarketIndex::Other("USD_DISC".to_string());
-        let fx_pair = FxPair::new(base_ccy, quote_ccy).unwrap();
-        let underlying_index = MarketIndex::FxPair(fx_pair);
-
-        let spot = 1.10;
-        let strike = 1.08;
-        let notional = 1_000_000.0;
-
-        let market_data = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            0.03,
-            0.05,
-            base_ccy,
-            quote_ccy,
-        )?;
-
         let option = FxEuropeanOption::new(
-            "EURUSD-PUT".to_string(),
-            underlying_index.clone(),
-            expiry_date,
+            "EURUSD-6M".into(),
+            pair,
+            expiry,
             Strike::Absolute(strike),
-            EuroOptionType::Put,
-            base_ccy,
-            quote_ccy,
+            kind,
+            Currency::EUR,
+            Currency::USD,
             DayCounter::Actual360,
         );
-        let trade = FxEuropeanOptionTrade::new(option, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
+        let trade = FxEuropeanOptionTrade::new(option, today, notional, side);
         let mut pricer = FxEuropeanOptionPricer::new();
         pricer.set_discount_policy(Box::new(FxDiscountPolicy {
-            base_index,
-            base_currency: base_ccy,
-            quote_index,
-            quote_currency: quote_ccy,
+            base_index: MarketIndex::ESTR,
+            base_currency: Currency::EUR,
+            quote_index: MarketIndex::SOFR,
+            quote_currency: Currency::USD,
         }));
+        pricer.evaluate(&trade, requests, &provider)
+    }
 
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".into()))?;
-
-        assert!(
-            price > 0.0,
-            "Put option price should be positive, got {price}"
-        );
+    #[test]
+    fn eur_usd_put_call_parity_discounting_each_currency_separately() -> Result<()> {
+        // Six months from January 2 to July 2 span 181 days in 2025.
+        let years = 181.0 / 360.0;
+        let eur_discount = 1.0 / (1.0 + EUR_RATE * years);
+        let usd_discount = 1.0 / (1.0 + USD_RATE * years);
+        for strike in [1.08, 1.12] {
+            let premium = |kind| -> Result<f64> {
+                Ok(price_eur_usd(
+                    kind,
+                    strike,
+                    Side::LongReceive,
+                    1.0,
+                    USD_PER_EUR,
+                    &[Request::Value],
+                )?
+                .price()
+                .expect("premium in USD per EUR"))
+            };
+            let call = premium(EuroOptionType::Call)?;
+            let put = premium(EuroOptionType::Put)?;
+            assert!(call > 0.0 && put > 0.0);
+            let forward_value = USD_PER_EUR * eur_discount - strike * usd_discount;
+            assert!((call - put - forward_value).abs() < 1e-8);
+        }
         Ok(())
     }
 
     #[test]
-    fn fx_option_put_call_parity() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
-        let base_ccy = Currency::EUR;
-        let quote_ccy = Currency::USD;
-        let base_index = MarketIndex::Other("EUR_DISC".to_string());
-        let quote_index = MarketIndex::Other("USD_DISC".to_string());
-        let fx_pair = FxPair::new(base_ccy, quote_ccy).unwrap();
-        let underlying_index = MarketIndex::FxPair(fx_pair);
-
-        let spot = 1.10;
-        let strike = 1.12;
-        let notional = 1.0;
-        let base_rate = 0.03;
-        let quote_rate = 0.05;
-
-        // Price call
-        let md_call = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            base_rate,
-            quote_rate,
-            base_ccy,
-            quote_ccy,
-        )?;
-
-        let call = FxEuropeanOption::new(
-            "EURUSD-CALL".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Call,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let call_trade = FxEuropeanOptionTrade::new(call, trade_date, notional, Side::LongReceive);
-
-        let call_provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data: md_call,
-        };
-
-        let mut pricer = FxEuropeanOptionPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
-            base_index: base_index.clone(),
-            base_currency: base_ccy,
-            quote_index: quote_index.clone(),
-            quote_currency: quote_ccy,
-        }));
-
-        let call_price = pricer
-            .evaluate(&call_trade, &[Request::Value], &call_provider)?
-            .price()
-            .unwrap();
-
-        // Price put
-        let md_put = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            base_rate,
-            quote_rate,
-            base_ccy,
-            quote_ccy,
-        )?;
-
-        let put = FxEuropeanOption::new(
-            "EURUSD-PUT".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Put,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let put_trade = FxEuropeanOptionTrade::new(put, trade_date, notional, Side::LongReceive);
-
-        let put_provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data: md_put,
-        };
-
-        let put_price = pricer
-            .evaluate(&put_trade, &[Request::Value], &put_provider)?
-            .price()
-            .unwrap();
-
-        // Put-call parity: C - P = DF_quote * (F - K)
-        // where F = S * DF_base / DF_quote
-        // Use simple compounding (ACT/360) to match FlatForwardTermStructure default
-        let tau = DayCounter::Actual360.year_fraction(trade_date, expiry_date);
-        let df_base = 1.0 / (1.0 + base_rate * tau);
-        let df_quote = 1.0 / (1.0 + quote_rate * tau);
-        let forward = spot * df_base / df_quote;
-        let expected_diff = df_quote * (forward - strike);
-
-        let actual_diff = call_price - put_price;
-        assert!(
-            (actual_diff - expected_diff).abs() < 1e-8,
-            "Put-call parity violation: C-P={actual_diff}, DF*(F-K)={expected_diff}"
-        );
-
+    fn selling_an_option_reverses_the_premium_and_each_market_sensitivity() -> Result<()> {
+        for (kind, strike) in [(EuroOptionType::Call, 1.12), (EuroOptionType::Put, 1.08)] {
+            let evaluate = |side| {
+                price_eur_usd(
+                    kind,
+                    strike,
+                    side,
+                    EUR_NOTIONAL,
+                    USD_PER_EUR,
+                    &[Request::Value, Request::Sensitivities],
+                )
+            };
+            let bought = evaluate(Side::LongReceive)?;
+            let sold = evaluate(Side::PayShort)?;
+            let premium = bought.price().expect("long premium");
+            assert!(premium > 0.0);
+            assert!((premium + sold.price().expect("short premium")).abs() < 1e-8);
+            let long = bought.sensitivities().expect("long risk");
+            let short = sold.sensitivities().expect("short risk");
+            assert_eq!(long.instrument_keys(), short.instrument_keys());
+            assert!(!long.exposure().is_empty());
+            for (buy_risk, sell_risk) in long.exposure().iter().zip(short.exposure()) {
+                assert!((buy_risk + sell_risk).abs() < 1e-8);
+            }
+        }
         Ok(())
     }
 
     #[test]
-    fn fx_option_sensitivities_are_computed() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
-        let base_ccy = Currency::EUR;
-        let quote_ccy = Currency::USD;
-        let base_index = MarketIndex::Other("EUR_DISC".to_string());
-        let quote_index = MarketIndex::Other("USD_DISC".to_string());
-        let fx_pair = FxPair::new(base_ccy, quote_ccy).unwrap();
-        let underlying_index = MarketIndex::FxPair(fx_pair);
-
-        let spot = 1.10;
-        let strike = 1.10;
-        let notional = 1_000_000.0;
-
-        let market_data = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            0.03,
-            0.05,
-            base_ccy,
-            quote_ccy,
-        )?;
-
-        let option = FxEuropeanOption::new(
-            "EURUSD-CALL".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Call,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let trade = FxEuropeanOptionTrade::new(option, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
+    fn call_delta_matches_repricing_and_vega_belongs_to_the_quoted_strike() -> Result<()> {
+        let evaluate = |spot, requests: &[Request]| {
+            price_eur_usd(
+                EuroOptionType::Call,
+                1.10,
+                Side::LongReceive,
+                EUR_NOTIONAL,
+                spot,
+                requests,
+            )
         };
-
-        let mut pricer = FxEuropeanOptionPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
-            base_index,
-            base_currency: base_ccy,
-            quote_index,
-            quote_currency: quote_ccy,
-        }));
-
-        let results =
-            pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)?;
-
-        let sensitivities = results
-            .sensitivities()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing sensitivities".into()))?;
-
-        // Should have non-empty sensitivities
-        assert!(
-            !sensitivities.instrument_keys().is_empty(),
-            "Sensitivities should not be empty"
-        );
-
-        // Should have FX spot sensitivity
-        let has_fx_sens = sensitivities
-            .instrument_keys()
-            .iter()
-            .any(|k| k.contains("EUR") && k.contains("USD"));
-        assert!(has_fx_sens, "Should have FX spot sensitivity");
-
-        // Should have discount curve sensitivities
-        let has_rate_sens = sensitivities
-            .instrument_keys()
-            .iter()
-            .any(|k| k.contains("rate"));
-        assert!(has_rate_sens, "Should have discount curve sensitivities");
-
-        // Should have vol sensitivities
-        let has_vol_sens = sensitivities
-            .instrument_keys()
-            .iter()
-            .any(|k| k.contains("vol"));
-        assert!(has_vol_sens, "Should have volatility sensitivities");
-
-        Ok(())
-    }
-
-    #[test]
-    fn fx_option_short_side_negates_price() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
-        let base_ccy = Currency::EUR;
-        let quote_ccy = Currency::USD;
-        let base_index = MarketIndex::Other("EUR_DISC".to_string());
-        let quote_index = MarketIndex::Other("USD_DISC".to_string());
-        let fx_pair = FxPair::new(base_ccy, quote_ccy).unwrap();
-        let underlying_index = MarketIndex::FxPair(fx_pair);
-        let spot = 1.10;
-        let strike = 1.12;
-        let notional = 1_000_000.0;
-
-        // Long trade
-        let md_long = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            0.03,
-            0.05,
-            base_ccy,
-            quote_ccy,
-        )?;
-        let option_long = FxEuropeanOption::new(
-            "EURUSD-CALL".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Call,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let long_trade =
-            FxEuropeanOptionTrade::new(option_long, trade_date, notional, Side::LongReceive);
-
-        let mut pricer = FxEuropeanOptionPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
-            base_index: base_index.clone(),
-            base_currency: base_ccy,
-            quote_index: quote_index.clone(),
-            quote_currency: quote_ccy,
-        }));
-
-        let long_price = pricer
-            .evaluate(
-                &long_trade,
-                &[Request::Value],
-                &SimpleMarketDataProvider {
-                    evaluation_date: trade_date,
-                    market_data: md_long,
-                },
-            )?
+        let result = evaluate(USD_PER_EUR, &[Request::Value, Request::Sensitivities])?;
+        let risk = result.sensitivities().expect("call sensitivities");
+        let derivative = |key: &str| {
+            let index = risk
+                .instrument_keys()
+                .iter()
+                .position(|label| label == key)
+                .unwrap_or_else(|| panic!("missing {key} in {risk:?}"));
+            risk.exposure()[index]
+        };
+        let bump = 1e-5;
+        let above = evaluate(USD_PER_EUR + bump, &[Request::Value])?
             .price()
-            .unwrap();
-
-        // Short trade
-        let md_short = setup_fx_option_market_data(
-            trade_date,
-            expiry_date,
-            &base_index,
-            &quote_index,
-            &underlying_index,
-            spot,
-            0.03,
-            0.05,
-            base_ccy,
-            quote_ccy,
-        )?;
-        let option_short = FxEuropeanOption::new(
-            "EURUSD-CALL".to_string(),
-            underlying_index.clone(),
-            expiry_date,
-            Strike::Absolute(strike),
-            EuroOptionType::Call,
-            base_ccy,
-            quote_ccy,
-            DayCounter::Actual360,
-        );
-        let short_trade =
-            FxEuropeanOptionTrade::new(option_short, trade_date, notional, Side::PayShort);
-
-        let short_price = pricer
-            .evaluate(
-                &short_trade,
-                &[Request::Value],
-                &SimpleMarketDataProvider {
-                    evaluation_date: trade_date,
-                    market_data: md_short,
-                },
-            )?
+            .expect("higher spot");
+        let below = evaluate(USD_PER_EUR - bump, &[Request::Value])?
             .price()
-            .unwrap();
-
-        assert!(
-            (long_price + short_price).abs() < 1e-8,
-            "Long + Short should be zero, got {long_price} + {short_price}"
-        );
-
+            .expect("lower spot");
+        let delta = (above - below) / (2.0 * bump);
+        assert!(delta > 0.0 && delta < EUR_NOTIONAL);
+        assert!((derivative("EUR/USD") - delta).abs() < 0.1);
+        assert!(derivative("base_rate") < 0.0);
+        assert!(derivative("quote_rate") > 0.0);
+        assert!(derivative("vol_6m_1.1") > 0.0);
+        for (label, amount) in risk.instrument_keys().iter().zip(risk.exposure()) {
+            if label.starts_with("vol_") && label != "vol_6m_1.1" {
+                assert!(amount.abs() < 1e-8, "unexpected vega for {label}");
+            }
+        }
         Ok(())
     }
 }

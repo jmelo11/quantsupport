@@ -418,7 +418,7 @@ impl CurveConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use crate::{
         currencies::currency::Currency,
@@ -430,7 +430,7 @@ mod tests {
         },
         rates::bootstrapping::bootstrapdiscountpolicy::BootstrapDiscountPolicy,
         time::{date::Date, daycounter::DayCounter},
-        utils::errors::Result,
+        utils::errors::{QSError, Result},
     };
 
     use super::CurveConfiguration;
@@ -455,12 +455,13 @@ mod tests {
     impl QuoteSelector for MapSelector {
         fn select(&self, identifier: &str) -> Option<Quote> {
             let rate = self.quotes.get(identifier)?;
-            let det: QuoteDetails = identifier.parse().ok()?;
-            let q = Quote::new(det, QuoteLevels::with_mid(*rate));
-            if q.build_instrument(self.reference_date, Level::Mid, None)
+            let details: QuoteDetails = identifier.parse().ok()?;
+            let quote = Quote::new(details, QuoteLevels::with_mid(*rate));
+            if quote
+                .build_instrument(self.reference_date, Level::Mid, None)
                 .is_ok()
             {
-                Some(q)
+                Some(quote)
             } else {
                 None
             }
@@ -471,11 +472,11 @@ mod tests {
     }
 
     fn make_selector(quotes: &[(&str, f64)]) -> MapSelector {
-        let mut sel = MapSelector::new(Date::new(2024, 1, 2));
+        let mut selector = MapSelector::new(Date::new(2024, 1, 2));
         for (id, rate) in quotes {
-            sel.add(id, *rate);
+            selector.add(id, *rate);
         }
-        sel
+        selector
     }
 
     fn resolve_config(
@@ -563,124 +564,84 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_empty_instruments_errors() -> Result<()> {
-        let selector = make_selector(&[]);
-        let cfg = resolve_config(MarketIndex::SOFR, vec![], &selector)?;
+    fn calibration_needs_at_least_one_instrument() -> Result<()> {
+        let config = resolve_config(MarketIndex::SOFR, vec![], &make_selector(&[]))?;
         let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        assert!(cfg.dependencies(&policy).is_err());
+        assert!(
+            matches!(config.dependencies(&policy), Err(QSError::NotFoundErr(message))
+            if message.contains("SOFR") && message.contains("no calibration instruments"))
+        );
         Ok(())
     }
 
     #[test]
-    fn dependencies_deposit() -> Result<()> {
-        let selector = make_selector(&[("FixedRateDeposit_USD_SOFR_6M", 0.05)]);
-        let cfg = resolve_config(
-            MarketIndex::SOFR,
-            vec!["FixedRateDeposit_USD_SOFR_6M".into()],
-            &selector,
-        )?;
+    fn domestic_deposits_swaps_and_futures_depend_only_on_sofr() -> Result<()> {
         let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        assert!(deps.contains(&MarketIndex::SOFR));
+        for (identifier, quote) in [
+            ("FixedRateDeposit_USD_SOFR_6M", 0.05),
+            ("OIS_USD_SOFR_1Y", 0.05),
+            ("Future_USD_SOFR_H5", 95.0),
+        ] {
+            let selector = make_selector(&[(identifier, quote)]);
+            let config = resolve_config(MarketIndex::SOFR, vec![identifier.into()], &selector)?;
+            assert_eq!(
+                config.dependencies(&policy)?,
+                HashSet::from([MarketIndex::SOFR]),
+                "{identifier}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn dependencies_ois_swap() -> Result<()> {
-        let selector = make_selector(&[("OIS_USD_SOFR_1Y", 0.05)]);
-        let cfg = resolve_config(MarketIndex::SOFR, vec!["OIS_USD_SOFR_1Y".into()], &selector)?;
+    fn cross_currency_and_basis_quotes_require_both_curves() -> Result<()> {
         let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        // OIS swap: self index + forward index + discount index
-        assert!(deps.contains(&MarketIndex::SOFR));
+        let euro_under_dollar_collateral = MarketIndex::Collateral(Currency::EUR, Currency::USD);
+        for (identifier, quote, curve, other_curve) in [
+            (
+                "OIS_EUR_ESTR_1Y",
+                0.03,
+                MarketIndex::ESTR,
+                euro_under_dollar_collateral.clone(),
+            ),
+            (
+                "BasisSwap_USD_SOFR_TermSOFR3m_1Y",
+                0.001,
+                MarketIndex::TermSOFR3m,
+                MarketIndex::SOFR,
+            ),
+            (
+                "FxForward_EURUSD_1M_AnchorForwardPoints",
+                0.001,
+                euro_under_dollar_collateral,
+                MarketIndex::SOFR,
+            ),
+        ] {
+            let selector = make_selector(&[(identifier, quote)]);
+            let config = resolve_config(curve.clone(), vec![identifier.into()], &selector)?;
+            assert_eq!(
+                config.dependencies(&policy)?,
+                HashSet::from([curve, other_curve]),
+                "{identifier}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn dependencies_ois_swap_cross_currency_discount() -> Result<()> {
-        let selector = make_selector(&[("OIS_EUR_ESTR_1Y", 0.03)]);
-        let cfg = resolve_config(MarketIndex::ESTR, vec!["OIS_EUR_ESTR_1Y".into()], &selector)?;
-        // CSA in USD, so EUR leg discount → Collateral(EUR, USD)
-        let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        assert!(deps.contains(&MarketIndex::ESTR));
-        assert!(deps.contains(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-        Ok(())
-    }
-
-    #[test]
-    fn dependencies_basis_swap() -> Result<()> {
-        let selector = make_selector(&[("BasisSwap_USD_SOFR_TermSOFR3m_1Y", 0.001)]);
-        let cfg = resolve_config(
-            MarketIndex::TermSOFR3m,
-            vec!["BasisSwap_USD_SOFR_TermSOFR3m_1Y".into()],
-            &selector,
-        )?;
-        let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        assert!(deps.contains(&MarketIndex::TermSOFR3m));
-        assert!(deps.contains(&MarketIndex::SOFR));
-        Ok(())
-    }
-
-    #[test]
-    fn dependencies_fx_forward() -> Result<()> {
-        let selector = make_selector(&[("FxForward_EURUSD_1M_AnchorForwardPoints", 0.001)]);
-        let cfg = resolve_config(
-            MarketIndex::Collateral(Currency::EUR, Currency::USD),
-            vec!["FxForward_EURUSD_1M_AnchorForwardPoints".into()],
-            &selector,
-        )?;
-        let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        // FxForward: discount indices for both base and quote currencies
-        assert!(deps.contains(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-        assert!(deps.contains(&MarketIndex::SOFR)); // USD discount
-        Ok(())
-    }
-
-    #[test]
-    fn dependencies_rate_futures() -> Result<()> {
-        let selector = make_selector(&[("Future_USD_SOFR_H5", 95.0)]);
-        let cfg = resolve_config(
-            MarketIndex::SOFR,
-            vec!["Future_USD_SOFR_H5".into()],
-            &selector,
-        )?;
-        let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        assert!(deps.contains(&MarketIndex::SOFR));
-        Ok(())
-    }
-
-    #[test]
-    fn dependencies_multiple_instruments() -> Result<()> {
-        let selector = make_selector(&[
+    fn several_quotes_on_one_curve_produce_one_dependency() -> Result<()> {
+        let quotes = [
             ("FixedRateDeposit_USD_SOFR_3M", 0.04),
             ("OIS_USD_SOFR_1Y", 0.05),
             ("OIS_USD_SOFR_2Y", 0.05),
-        ]);
-        let cfg = resolve_config(
-            MarketIndex::SOFR,
-            vec![
-                "FixedRateDeposit_USD_SOFR_3M".into(),
-                "OIS_USD_SOFR_1Y".into(),
-                "OIS_USD_SOFR_2Y".into(),
-            ],
-            &selector,
-        )?;
+        ];
+        let identifiers = quotes.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let config = resolve_config(MarketIndex::SOFR, identifiers, &make_selector(&quotes))?;
         let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let deps = cfg.dependencies(&policy)?;
-
-        assert!(deps.contains(&MarketIndex::SOFR));
-        // All instruments are USD/SOFR, so only SOFR should appear
-        assert_eq!(deps.len(), 1);
+        assert_eq!(
+            config.dependencies(&policy)?,
+            HashSet::from([MarketIndex::SOFR])
+        );
         Ok(())
     }
 }

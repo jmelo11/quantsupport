@@ -788,13 +788,17 @@ pub(super) fn bond_market_data_request(
     Some(request)
 }
 
-/// Deterministic bond valuation using the trade's price or Z-spread anchor.
+/// Prices a fixed-rate bond from its clean price, dirty price or Z-spread.
+///
+/// Prices are quoted per configured bond units. The Z-spread is a continuously
+/// compounded annual decimal, so `0.0125` adds 125 basis points to discounting.
+/// The reported value includes trade size and side.
 #[derive(Default)]
 pub struct BondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 impl BondPricer {
-    /// Creates a reusable pricer; quote and settlement terms belong to each trade.
+    /// Creates a pricer that reads quote and settlement terms from each trade.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -1192,7 +1196,6 @@ mod tests {
             origin,
             Date::new(2027, 1, 1),
             0.06,
-            crate::instruments::cashflows::makeleg::PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(Date::new(2026, 1, 1), FACE)],
         );
         let provider = TestProvider {

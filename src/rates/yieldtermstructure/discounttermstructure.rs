@@ -15,39 +15,30 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// A discount factors term structure.
+/// Discount factors by date, measured from the first date on the curve.
 ///
-/// ## Example
-/// ```rust
+/// Here USD 100 due in 180 days is worth USD 98 today. On an ACT/360
+/// basis the period is half a year, so the annual simple rate is twice
+/// the return over the period.
+///
+/// ```
 /// use quantsupport::prelude::*;
 ///
-/// let dates = vec![
-///     Date::new(2020, 1, 1),
-///     Date::new(2020, 4, 1),
-///     Date::new(2020, 7, 1),
-///     Date::new(2020, 10, 1),
-///     Date::new(2021, 1, 1),
-/// ];
-///
-/// let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-/// let day_counter = DayCounter::Actual360;
-///
-/// let discount_term_structure = DiscountTermStructure::<f64>::new(
-///    dates.clone(),
-///    discount_factors.clone(),
-///    day_counter,
-///    Interpolator::Linear,
-///    true).unwrap();
-///
-/// assert_eq!(
-///     discount_term_structure.dates().clone(),
-///     dates
-/// );
-/// assert_eq!(
-///     discount_term_structure.discount_factors().clone(),
-///     discount_factors
-/// );
-///  ```
+/// let today = Date::new(2025, 1, 1);
+/// let maturity = Date::new(2025, 6, 30);
+/// let curve = DiscountTermStructure::<f64>::new(
+///     vec![today, maturity],
+///     vec![1.0, 0.98],
+///     DayCounter::Actual360,
+///     Interpolator::Linear,
+///     false,
+/// )?;
+/// let present_value = 100.0 * curve.discount_factor(maturity)?;
+/// let annual_rate = curve.forward_rate(today, maturity, Compounding::Simple, Frequency::Annual)?;
+/// assert!((present_value - 98.0).abs() < 1e-12);
+/// assert!((annual_rate - (100.0 / 98.0 - 1.0) * 2.0).abs() < 1e-12);
+/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// ```
 #[derive(Clone)]
 pub struct DiscountTermStructure<T>
 where
@@ -614,6 +605,8 @@ mod tests {
         for (dates, discounts) in [
             (vec![], vec![]),
             (vec![date, date], vec![1.0, 0.99]),
+            (vec![date, date - 1], vec![1.0, 0.99]),
+            (vec![date, date + 1], vec![0.99, 1.0]),
             (vec![date, date + 1], vec![1.0, f64::NAN]),
             (vec![date, date + 1], vec![1.0, 0.0]),
         ] {
@@ -636,182 +629,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_year_fractions() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
-            Interpolator::Linear,
-            true,
-        )
-        .unwrap_or_else(|e| {
-            panic!("DiscountTermStructure::new should succeed in test_year_fractions: {e}")
-        });
-
-        assert_eq!(
-            discount_term_structure.dates(),
-            &vec![
+    fn quarterly_curve() -> Result<DiscountTermStructure<f64>> {
+        DiscountTermStructure::new(
+            vec![
                 Date::new(2020, 1, 1),
                 Date::new(2020, 4, 1),
                 Date::new(2020, 7, 1),
                 Date::new(2020, 10, 1),
-                Date::new(2021, 1, 1)
-            ]
-        );
-    }
-
-    #[test]
-    fn test_discount_dactors() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
+                Date::new(2021, 1, 1),
+            ],
+            vec![1.0, 0.99, 0.98, 0.97, 0.96],
+            DayCounter::Actual360,
             Interpolator::Linear,
             true,
         )
-        .unwrap_or_else(|e| {
-            panic!("DiscountTermStructure::new should succeed in test_discount_dactors: {e}")
-        });
-
-        assert_eq!(
-            discount_term_structure.discount_factors(),
-            &vec![1.0, 0.99, 0.98, 0.97, 0.96]
-        );
     }
 
     #[test]
-    fn test_reference_date() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
-            Interpolator::Linear,
-            true,
-        )
-        .unwrap_or_else(|e| {
-            panic!("DiscountTermStructure::new should succeed in test_reference_date: {e}")
-        });
-
-        assert_eq!(
-            discount_term_structure.reference_date(),
-            Date::new(2020, 1, 1)
-        );
+    fn quarterly_nodes_use_actual_days_in_a_leap_year() -> Result<()> {
+        let curve = quarterly_curve()?;
+        let reference = Date::new(2020, 1, 1);
+        assert_eq!(curve.reference_date(), reference);
+        for (index, days) in [0_i32, 91, 182, 274, 366].into_iter().enumerate() {
+            let date = reference + i64::from(days);
+            let expected = [1.0, 0.99, 0.98, 0.97, 0.96][index];
+            assert_eq!(curve.dates()[index], date);
+            assert_eq!(curve.discount_factors()[index], expected);
+            assert_eq!(curve.year_fractions[index], f64::from(days) / 360.0);
+            assert!((curve.discount_factor(date)? - expected).abs() < 1e-12);
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_interpolation() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
-            Interpolator::Linear,
-            true,
-        )
-        .unwrap_or_else(|e| {
-            panic!("DiscountTermStructure::new should succeed in test_interpolation: {e}")
-        });
-
-        let df = discount_term_structure
-            .discount_factor(Date::new(2020, 6, 1))
-            .unwrap_or_else(|e| panic!("discount_factor failed in test_interpolation: {e}"));
-        assert!((df - 0.9832967032967033).abs() < 1e-8);
+    fn linear_discount_interpolates_by_elapsed_days() -> Result<()> {
+        // June 1 is 61 days into the 91-day period between April 1 and July 1.
+        let expected = 0.99 + (0.98 - 0.99) * 61.0 / 91.0;
+        let discount = quarterly_curve()?.discount_factor(Date::new(2020, 6, 1))?;
+        assert!((discount - expected).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
-
-    fn test_forward_rate() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![1.0, 0.99, 0.98, 0.97, 0.96];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
-            Interpolator::Linear,
-            true,
-        )
-        .unwrap_or_else(|e| {
-            panic!("DiscountTermStructure::new should succeed in test_forward_rate: {e}")
-        });
-
-        let comp = Compounding::Simple;
-        let freq = Frequency::Annual;
-
-        let fwd = discount_term_structure
-            .forward_rate(Date::new(2020, 1, 1), Date::new(2020, 12, 31), comp, freq)
-            .unwrap_or_else(|e| panic!("forward_rate failed in test_forward_rate: {e}"));
-        assert!((fwd - 0.04097957689796514).abs() < 1e-8);
-        println!("forward_rate: {fwd}");
-    }
-
-    #[test]
-    fn order_dates() {
-        let dates = vec![
-            Date::new(2020, 1, 1),
-            Date::new(2020, 4, 1),
-            Date::new(2020, 7, 1),
-            Date::new(2020, 10, 1),
-            Date::new(2021, 1, 1),
-        ];
-        let discount_factors = vec![0.99, 0.98, 0.97, 0.96, 1.0];
-        let day_counter = DayCounter::Actual360;
-
-        let discount_term_structure = DiscountTermStructure::<f64>::new(
-            dates,
-            discount_factors,
-            day_counter,
-            Interpolator::Linear,
-            true,
-        );
-
-        assert!(discount_term_structure.is_err());
+    fn simple_forward_annualizes_the_discount_ratio_on_actual_360() -> Result<()> {
+        let curve = quarterly_curve()?;
+        let end = Date::new(2020, 12, 31);
+        let maturity_discount = 0.97 + (0.96 - 0.97) * 91.0 / 92.0;
+        let expected_rate = (1.0 / maturity_discount - 1.0) * 360.0 / 365.0;
+        let rate = curve.forward_rate(
+            curve.reference_date(),
+            end,
+            Compounding::Simple,
+            Frequency::Annual,
+        )?;
+        assert!((rate - expected_rate).abs() < 1e-12);
+        Ok(())
     }
 }

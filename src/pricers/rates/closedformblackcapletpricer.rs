@@ -21,45 +21,35 @@ use crate::{
 /// An explicit coupon day count overrides the payment accrual only.
 /// Rates and strikes are decimals. The surface must supply Black volatility.
 ///
-/// Option time runs from the evaluation date to fixing. Historical observations
-/// determine fixed-but-unpaid payoffs; payments before evaluation are settled.
+/// Option time runs from valuation to fixing. With historical fixings enabled,
+/// an observed fixing determines any unpaid payoff. Settled payments have
+/// zero value. A [`DiscountPolicy`] can select a separate payment curve.
 ///
-/// The effective strike is resolved from the instrument's `Strike` before
-/// querying the volatility surface.
-/// This pricer interprets `Strike::Relative(p)` multiplicatively as
-/// `K = F * (1+p)`, unlike `Strike::resolve`'s additive convention.
-/// Use `Strike::Absolute` when the contract specifies a strike rate directly.
-///
-/// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
-/// for payment discounting instead of the instrument's `market_index` curve.
+/// A relative strike of `0.01` means 101% of the projected rate. The pricer
+/// resolves this strike before querying the surface and keeps it fixed when
+/// calculating risk. Use a positive notional in the trade currency. The trade
+/// side determines the sign of both value and sensitivities.
 ///
 /// ## Example
-/// ```rust
+///
+/// This USD caplet pays on three-month Term SOFR above 4%. Pricing requires
+/// a projection curve and a Black volatility surface for the index.
+///
+/// ```
 /// use quantsupport::prelude::*;
 ///
-/// let pricer = ClosedFormBlackCapletPricer::new();
-///
-/// // Build a cap/floor strip:
-/// let cap = MakeCapFloor::default()
-///     .with_identifier("CAP-3Y".to_string())
-///     .with_start_date(Date::new(2024, 1, 1))
-///     .with_maturity_date(Date::new(2027, 1, 1))
-///     .with_strike(0.04)
-///     .with_notional(5_000_000.0)
-///     .with_market_index(MarketIndex::SOFR)
-///     .with_currency(Currency::USD)
-///     .with_cap_floor_type(CapFloorType::Cap)
-///     .with_frequency(Frequency::Quarterly)
-///     .build()
-///     .expect("failed to build cap");
-///
-/// // Each caplet in the strip is priced individually:
-/// //   let caplet_trade = CapletFloorletTrade::new(caplet, eval_date, notional);
-/// //   let results = pricer.evaluate(&caplet_trade, &[Request::Value], &ctx);
+/// let start = Date::new(2025, 7, 2);
+/// let end = Date::new(2025, 10, 2);
+/// let caplet = CapletFloorlet::new(
+///     "USD-3M".into(), MarketIndex::TermSOFR3m, Currency::USD,
+///     start, start, end, end, CapletFloorletType::Caplet, Strike::Absolute(0.04),
+/// );
+/// let trade = CapletFloorletTrade::new(
+///     caplet, Date::new(2025, 1, 2), 1_000_000.0, Side::LongReceive,
+/// );
+/// let request = ClosedFormBlackCapletPricer::new().market_data_request(&trade).unwrap();
+/// assert_eq!(request.constructed_elements_request().unwrap().len(), 2);
 /// ```
-///
-/// Supply a positive notional. The pricer applies the trade side once to
-/// both price and risk. Remove any external sign adjustment.
 pub struct ClosedFormBlackCapletPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -143,817 +133,177 @@ impl Pricer for ClosedFormBlackCapletPricer {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        collections::{BTreeMap, HashMap},
-        rc::Rc,
-    };
+    use crate::{prelude::*, pricers::rates::optionlet::test_support::*};
 
-    use crate::{
-        ad::Recorded,
-        core::{
-            elements::{
-                curveelement::DiscountCurveElement,
-                volatilitysurfaceelement::VolatilitySurfaceElement,
-            },
-            marketdatahandling::{
-                constructedelementstore::ConstructedElementStore,
-                marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
-            },
-            pricer::Pricer,
-            request::Request,
-            trade::Side,
-        },
-        currencies::currency::Currency,
-        indices::marketindex::MarketIndex,
-        instruments::rates::capletfloorlet::{
-            CapletFloorlet, CapletFloorletTrade, CapletFloorletType,
-        },
-        math::probability::normcdf::norm_cdf,
-        pricers::rates::closedformblackcapletpricer::ClosedFormBlackCapletPricer,
-        rates::{
-            compounding::Compounding,
-            interestrate::RateDefinition,
-            yieldtermstructure::{
-                flatforwardtermstructure::FlatForwardTermStructure,
-                interestratestermstructure::InterestRatesTermStructure,
-            },
-        },
-        time::{date::Date, enums::TimeUnit, period::Period},
-        utils::errors::{QSError, Result},
-        volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-            volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
-            volatilitysurface::VolatilitySurface,
-        },
-    };
-
-    use crate::{
-        core::evaluationresults::EvaluationResults,
-        instruments::rates::capfloor::{CapFloor, CapFloorTrade, CapFloorType},
-        pricers::rates::{
-            closedformblackcappricer::ClosedFormBlackCapPricer,
-            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
-            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
-        },
-    };
-
-    struct SimpleMarketDataProvider {
-        evaluation_date: Date,
-        market_data: MarketData,
+    fn trade(kind: CapletFloorletType, strike: Strike) -> CapletFloorletTrade {
+        let coupon = quarterly_coupon(Date::new(2025, 7, 2), kind, strike);
+        CapletFloorletTrade::new(coupon, today(), NOTIONAL_USD, Side::LongReceive)
     }
 
-    impl MarketDataProvider for SimpleMarketDataProvider {
-        fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
-            Ok(self.market_data.clone())
-        }
-
-        fn evaluation_date(&self) -> Date {
-            self.evaluation_date
-        }
-    }
-
-    /// Builds market data for caplet tests.
-    ///
-    /// The volatility surface is a 2x2 grid bracketing (start_date, anchor_strike)
-    /// so that bilinear interpolation succeeds.
-    ///
-    /// Returns `(MarketData, discount_curve, vol_surface)`.
-    fn setup_caplet_market_data(
-        trade_date: Date,
-        start_date: Date,
-        end_date: Date,
-        market_index: &MarketIndex,
-        risk_free_rate: f64,
-        flat_vol: f64,
-        anchor_strike: f64,
-    ) -> Result<(
-        MarketData,
-        FlatForwardTermStructure<Recorded>,
-        Rc<RefCell<InterpolatedVolatilitySurface<Recorded>>>,
-    )> {
-        let discount_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(risk_free_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("discount_rate".to_string());
-
-        let days_to_start = start_date - trade_date;
-        let days_before_start = days_to_start / 2;
-        let days_after_start = days_to_start + (end_date - start_date);
-
-        let strike_lo = anchor_strike * 0.5;
-        let strike_hi = anchor_strike * 1.5;
-
-        let mut surface_points = BTreeMap::new();
-        surface_points.insert(
-            Period::new(
-                i32::try_from(days_before_start).unwrap_or(0),
-                TimeUnit::Days,
-            ),
-            BTreeMap::from([
-                (F64Key::new(strike_lo), Recorded::from(flat_vol)),
-                (F64Key::new(strike_hi), Recorded::from(flat_vol)),
-            ]),
-        );
-        surface_points.insert(
-            Period::new(i32::try_from(days_after_start).unwrap_or(0), TimeUnit::Days),
-            BTreeMap::from([
-                (F64Key::new(strike_lo), Recorded::from(flat_vol)),
-                (F64Key::new(strike_hi), Recorded::from(flat_vol)),
-            ]),
-        );
-
-        let labels = vec![
-            "vol_t0_lo".to_string(),
-            "vol_t0_hi".to_string(),
-            "vol_t1_lo".to_string(),
-            "vol_t1_hi".to_string(),
-        ];
-
-        let vol_surface = Rc::new(RefCell::new(
-            InterpolatedVolatilitySurface::new(
-                trade_date,
-                market_index.clone(),
-                surface_points,
-                VolatilityType::Black,
-                SmileType::Strike,
-            )
-            .with_labels(&labels),
-        ));
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            market_index.clone(),
-            DiscountCurveElement::new(
-                market_index.clone(),
-                Rc::new(RefCell::new(discount_curve.clone())),
-            ),
-        );
-        constructed_elements.volatility_surfaces_mut().insert(
-            market_index.clone(),
-            VolatilitySurfaceElement::new(market_index.clone(), vol_surface.clone()),
-        );
-
-        let market_data = MarketData::new(HashMap::new(), constructed_elements);
-        Ok((market_data, discount_curve, vol_surface))
+    fn price(trade: &CapletFloorletTrade, volatility: f64) -> Result<f64> {
+        let market = black_market(SIMPLE_RATE, volatility);
+        Ok(ClosedFormBlackCapletPricer::new()
+            .evaluate(trade, &[Request::Value], &market)?
+            .price()
+            .unwrap())
     }
 
     #[test]
     fn black_caplet_price_matches_closed_form() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1_000_000.0;
-        let strike = 0.05;
-        let risk_free_rate = 0.04;
-        let flat_vol = 0.20;
-
-        let (market_data, discount_curve, vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            risk_free_rate,
-            flat_vol,
-            strike,
-        )?;
-
-        let rate_def = RateDefinition::default();
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_CAPLET".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Caplet,
-            Strike::Absolute(strike),
-        );
-        let trade =
-            CapletFloorletTrade::new(caplet.clone(), trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))?;
-
-        // Compute closed-form Black caplet price using curve.forward_rate
-        let tau = rate_def.day_counter().year_fraction(trade_date, start_date);
-        let alpha = rate_def.day_counter().year_fraction(start_date, end_date);
-        let df_pay = discount_curve.discount_factor(end_date)?.value();
-        let fwd = discount_curve
-            .forward_rate(
-                start_date,
-                end_date,
-                Compounding::Simple,
-                rate_def.frequency(),
-            )?
-            .value();
-        let vol = vol_surface
-            .borrow()
-            .volatility_from_date(start_date, strike)?
-            .value();
-        let vol_sqrt_tau = vol * tau.sqrt();
-        let d1 = ((fwd / strike).ln() + 0.5 * vol * vol * tau) / vol_sqrt_tau;
-        let d2 = d1 - vol_sqrt_tau;
-        let closed_form = notional * alpha * df_pay * (fwd * norm_cdf(d1) - strike * norm_cdf(d2));
-
-        println!("Pricer price: {price}");
-        println!("Closed-form price: {closed_form}");
-        assert!((price - closed_form).abs() < 1e-4);
-
+        let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(0.05));
+        let (expected, _) = black_price_and_vega(caplet.instrument(), 0.05);
+        assert!((price(&caplet, BLACK_VOL)? - expected).abs() < 1e-4);
         Ok(())
     }
 
     #[test]
-    fn caplet_accrual_override_scales_price_without_changing_forward_or_volatility_time(
-    ) -> Result<()> {
-        use crate::time::daycounter::DayCounter;
-        let reference = Date::new(2026, 10, 2);
-        let start = reference + Period::new(6, TimeUnit::Months);
-        let end = start + Period::new(3, TimeUnit::Months);
-        let index = MarketIndex::TermSOFR3m;
-        let (market_data, _, _) =
-            setup_caplet_market_data(reference, start, end, &index, 0.04, 0.2, 0.05)?;
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: reference,
-            market_data,
-        };
+    fn black_floorlet_matches_discounted_put() -> Result<()> {
+        let floorlet = trade(CapletFloorletType::Floorlet, Strike::Absolute(0.08));
+        let (expected, _) = black_price_and_vega(floorlet.instrument(), 0.08);
+        assert!((price(&floorlet, BLACK_VOL)? - expected).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn atm_and_relative_strikes_are_proportional_to_the_forward() -> Result<()> {
+        for (strike, multiple) in [(Strike::Atm, 1.0), (Strike::Relative(0.01), 1.01)] {
+            let caplet = trade(CapletFloorletType::Caplet, strike);
+            let coupon = caplet.instrument();
+            let (expected, _) = black_price_and_vega(coupon, multiple * forward(coupon));
+            assert!(
+                (price(&caplet, BLACK_VOL)? - expected).abs() < 1e-4,
+                "{strike:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coupon_day_count_changes_only_accrual_with_an_earlier_fixing() -> Result<()> {
+        let start = Date::new(2025, 7, 2);
+        let end = Date::new(2025, 10, 2);
         let caplet = CapletFloorlet::new(
-            "CAPLET-DC".into(),
-            index,
+            "EARLY-FIXING".into(),
+            MarketIndex::TermSOFR3m,
             Currency::USD,
-            start,
+            start - 2,
             start,
             end,
             end,
             CapletFloorletType::Caplet,
             Strike::Absolute(0.05),
         );
-        let mut prices = Vec::new();
-        for instrument in [
-            caplet.clone(),
+        let (expected, _) = black_price_and_vega(&caplet, 0.05);
+        let trade = CapletFloorletTrade::new(
             caplet.with_day_counter(DayCounter::Actual365),
-        ] {
-            let trade =
-                CapletFloorletTrade::new(instrument, reference, 1_000_000.0, Side::LongReceive);
-            let result = ClosedFormBlackCapletPricer::new().evaluate(
-                &trade,
-                &[Request::Value],
-                &provider,
-            )?;
-            prices.push(result.price().unwrap());
-        }
-        assert!(prices[0] > 0.0);
-        assert!((prices[1] / prices[0] - 360.0 / 365.0).abs() < 1e-12);
-        Ok(())
-    }
-
-    /// Verifies that the AD-computed sensitivities match:
-    ///   - **Vega** (closed-form): `N · α · df_pay · F · φ(d1) · √τ`
-    ///     (sum of all vol-pillar adjoints equals the total Black vega because the
-    ///     bilinear interpolation weights sum to 1 at any interior grid point)
-    ///   - **Rate sensitivity** (bump-and-reprice): finite-difference derivative
-    ///     of the price with respect to the flat discount rate `r`.
-    #[test]
-    fn black_caplet_sensitivities_match_closed_form() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1.0; // unit notional for easy comparison
-        let strike = 0.05;
-        let risk_free_rate = 0.04;
-        let flat_vol = 0.20;
-        let rate_def = RateDefinition::default();
-
-        // Price + AD sensitivities
-        let (market_data, discount_curve, vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            risk_free_rate,
-            flat_vol,
-            strike,
-        )?;
-
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_CAPLET".to_string(),
-            market_index.clone(),
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Caplet,
-            Strike::Absolute(strike),
+            today(),
+            NOTIONAL_USD,
+            Side::LongReceive,
         );
-        let trade =
-            CapletFloorletTrade::new(caplet.clone(), trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results =
-            pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)?;
-
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))?;
-        let sens = results
-            .sensitivities()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing sensitivities".to_string()))?;
-        let tau = rate_def.day_counter().year_fraction(trade_date, start_date);
-        let alpha = rate_def.day_counter().year_fraction(start_date, end_date);
-        let df_pay = discount_curve.discount_factor(end_date)?.value();
-        let fwd = discount_curve
-            .forward_rate(
-                start_date,
-                end_date,
-                Compounding::Simple,
-                rate_def.frequency(),
-            )?
-            .value();
-        let vol = vol_surface
-            .borrow()
-            .volatility_from_date(start_date, strike)?
-            .value();
-        let vol_sqrt_tau = vol * tau.sqrt();
-        let d1 = ((fwd / strike).ln() + 0.5 * vol * vol * tau) / vol_sqrt_tau;
-
-        // φ(d1) = standard-normal PDF
-        let phi_d1 = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
-        let closed_form_vega = notional * alpha * df_pay * fwd * phi_d1 * tau.sqrt();
-
-        // AD vega = sum over all vol-pillar adjoints
-        // (bilinear weights sum to 1, so the aggregated derivative equals total vega)
-        let ad_vega_total: f64 = ["vol_t0_lo", "vol_t0_hi", "vol_t1_lo", "vol_t1_hi"]
-            .iter()
-            .filter_map(|&k| {
-                sens.instrument_keys()
-                    .iter()
-                    .zip(sens.exposure().iter().copied())
-                    .find(|(key, _)| key.as_str() == k)
-                    .map(|(_, v)| v)
-            })
-            .sum();
-
-        println!("Closed-form vega: {closed_form_vega:.8}");
-        println!("AD vega (sum):    {ad_vega_total:.8}");
-        assert!(
-            (ad_vega_total - closed_form_vega).abs() < 1e-8,
-            "vega mismatch: ad={ad_vega_total}, cf={closed_form_vega}"
-        );
-
-        // ── Bump-and-reprice rate sensitivity ─────────────────────────────────
-        let bump = 1e-5_f64;
-
-        let (md_up, _, _) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            risk_free_rate + bump,
-            flat_vol,
-            strike,
-        )?;
-        let (md_dn, _, _) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            risk_free_rate - bump,
-            flat_vol,
-            strike,
-        )?;
-
-        let price_up = pricer
-            .evaluate(
-                &trade,
-                &[Request::Value],
-                &SimpleMarketDataProvider {
-                    evaluation_date: trade_date,
-                    market_data: md_up,
-                },
-            )?
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price_up".to_string()))?;
-
-        let price_dn = pricer
-            .evaluate(
-                &trade,
-                &[Request::Value],
-                &SimpleMarketDataProvider {
-                    evaluation_date: trade_date,
-                    market_data: md_dn,
-                },
-            )?
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price_dn".to_string()))?;
-
-        let fd_rate_sens = (price_up - price_dn) / (2.0 * bump);
-
-        let ad_rate_sens = sens
-            .instrument_keys()
-            .iter()
-            .zip(sens.exposure().iter().copied())
-            .find(|(k, _)| k.as_str() == "discount_rate")
-            .map(|(_, v)| v)
-            .ok_or_else(|| {
-                QSError::NotFoundErr("discount_rate sensitivity not found".to_string())
-            })?;
-
-        println!("FD rate sensitivity: {fd_rate_sens:.8}");
-        println!("AD rate sensitivity: {ad_rate_sens:.8}");
-        assert!(
-            (ad_rate_sens - fd_rate_sens).abs() < 1e-5,
-            "rate sensitivity mismatch: ad={ad_rate_sens}, fd={fd_rate_sens}"
-        );
-
-        // Sanity: price is positive and sensitivities were found
-        assert!(price > 0.0);
-
+        let adjusted = price(&trade, BLACK_VOL)?;
+        assert!((adjusted / expected - 360.0 / 365.0).abs() < 1e-10);
         Ok(())
     }
 
     #[test]
-    fn black_caplet_sensitivities_are_non_empty() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1_000_000.0;
-        let strike = 0.05;
-
-        let (market_data, _discount_curve, _vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            0.04,
-            0.20,
-            strike,
+    fn black_caplet_vega_matches_parallel_surface_shift() -> Result<()> {
+        let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(0.05));
+        let results = ClosedFormBlackCapletPricer::new().evaluate(
+            &caplet,
+            &[Request::Value, Request::Sensitivities],
+            &black_market(SIMPLE_RATE, BLACK_VOL),
         )?;
-
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_CAPLET".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Caplet,
-            Strike::Absolute(strike),
-        );
-        let trade = CapletFloorletTrade::new(caplet, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results =
-            pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)?;
-
-        assert!(results.price().is_some());
-        let sens = results
-            .sensitivities()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing sensitivities".to_string()))?;
-        assert_eq!(sens.instrument_keys().len(), sens.exposure().len());
-
+        let (_, expected) = black_price_and_vega(caplet.instrument(), 0.05);
+        assert!(results.price().unwrap() > 0.0);
+        assert!((parallel_vega(&results) - expected).abs() < 0.01);
         Ok(())
     }
 
     #[test]
-    fn black_floorlet_price_positive() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1_000_000.0;
-        // Strike above fwd so floor has intrinsic value
-        let strike = 0.08;
-
-        let (market_data, _discount_curve, _vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            0.04,
-            0.20,
-            strike,
-        )?;
-
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_FLOORLET".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Floorlet,
-            Strike::Absolute(strike),
-        );
-        let trade = CapletFloorletTrade::new(caplet, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))?;
-
-        println!("Floorlet price: {price}");
-        assert!(price > 0.0);
-
-        Ok(())
+    fn black_caplet_curve_risk_matches_central_difference() -> Result<()> {
+        let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(0.05));
+        check_curve_risk(&ClosedFormBlackCapletPricer::new(), &caplet, |rate| {
+            black_market(rate, BLACK_VOL)
+        })
     }
 
-    #[test]
-    fn black_caplet_atm_strike_prices_positive() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1_000_000.0;
-        let anchor_strike = 0.04; // approximately the forward rate at 4% flat
-        let risk_free_rate = 0.04;
-
-        let (market_data, _discount_curve, _vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            risk_free_rate,
-            0.20,
-            anchor_strike,
-        )?;
-
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_CAPLET_ATM".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Caplet,
-            Strike::Atm,
-        );
-        let trade = CapletFloorletTrade::new(caplet, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))?;
-
-        println!("ATM caplet price: {price}");
-        assert!(price > 0.0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn black_caplet_relative_strike_prices_positive() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-
-        let notional = 1_000_000.0;
-        // Spread over forward: effective strike = F + 0.01
-        // Forward is ~0.04, so effective strike ~0.05 which is in our grid
-        let spread = 0.01_f64;
-        let anchor_strike = 0.05; // centre the vol grid around the expected effective strike
-
-        let (market_data, _discount_curve, _vol_surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            0.04,
-            0.20,
-            anchor_strike,
-        )?;
-
-        let caplet = CapletFloorlet::new(
-            "SOFR3M_CAPLET_REL".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            CapletFloorletType::Caplet,
-            Strike::Relative(spread),
-        );
-        let trade = CapletFloorletTrade::new(caplet, trade_date, notional, Side::LongReceive);
-
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        let pricer = ClosedFormBlackCapletPricer::new();
-        let results = pricer.evaluate(&trade, &[Request::Value], &provider)?;
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))?;
-
-        println!("Relative-strike caplet price: {price}");
-        assert!(price > 0.0);
-
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Stress tests
-    // -----------------------------------------------------------------------
-
-    /// Prices a test caplet or floorlet for the supplied market and strike.
-    fn price_capletfloorlet(
-        kind: CapletFloorletType,
-        strike: f64,
-        flat_vol: f64,
-        anchor_strike: f64,
-    ) -> Result<f64> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let market_index = MarketIndex::TermSOFR3m;
-        let notional = 1_000_000.0;
-
-        let (market_data, _curve, _surface) = setup_caplet_market_data(
-            trade_date,
-            start_date,
-            end_date,
-            &market_index,
-            0.04,
-            flat_vol,
-            anchor_strike,
-        )?;
-        let instrument = CapletFloorlet::new(
-            "STRESS".to_string(),
-            market_index,
-            Currency::USD,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            kind,
-            Strike::Absolute(strike),
-        );
-        let trade = CapletFloorletTrade::new(instrument, trade_date, notional, Side::LongReceive);
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-        ClosedFormBlackCapletPricer::new()
-            .evaluate(&trade, &[Request::Value], &provider)?
-            .price()
-            .ok_or_else(|| QSError::UnexpectedErr("Missing price".to_string()))
-    }
-
-    /// Caplet - Floorlet must equal the discounted FRA value
-    /// `N * alpha * df_pay * (F - K)` for every strike and vol.
     #[test]
     fn caplet_floorlet_parity_matches_fra_value() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let notional = 1_000_000.0;
-        let rate_def = RateDefinition::default();
-
-        let discount_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(0.04),
-            RateDefinition::default(),
-        );
-        let alpha = rate_def.day_counter().year_fraction(start_date, end_date);
-        let df_pay = discount_curve.discount_factor(end_date)?.value();
-        let fwd = discount_curve
-            .forward_rate(
-                start_date,
-                end_date,
-                Compounding::Simple,
-                rate_def.frequency(),
-            )?
-            .value();
-
         for strike in [0.02, 0.04, 0.07] {
-            for vol in [0.05, 0.20, 0.80] {
-                let caplet = price_capletfloorlet(CapletFloorletType::Caplet, strike, vol, strike)?;
-                let floorlet =
-                    price_capletfloorlet(CapletFloorletType::Floorlet, strike, vol, strike)?;
-                let fra = notional * alpha * df_pay * (fwd - strike);
+            let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(strike));
+            let floorlet = trade(CapletFloorletType::Floorlet, Strike::Absolute(strike));
+            let coupon = caplet.instrument();
+            let accrual = DayCounter::Actual360
+                .year_fraction(coupon.start_accrual_date(), coupon.end_accrual_date());
+            let fra = NOTIONAL_USD
+                * accrual
+                * discount(coupon.payment_date())
+                * (forward(coupon) - strike);
+            for volatility in [0.05, 0.20, 0.80] {
+                let difference = price(&caplet, volatility)? - price(&floorlet, volatility)?;
                 assert!(
-                    (caplet - floorlet - fra).abs() < 1e-6,
-                    "parity violated at K={strike}, vol={vol}: C={caplet}, F={floorlet}, FRA={fra}"
+                    (difference - fra).abs() < 1e-6,
+                    "strike {strike}, volatility {volatility}, difference {difference}, FRA {fra}"
                 );
             }
         }
         Ok(())
     }
 
-    /// Low vol drives an ITM caplet to its intrinsic (discounted FRA) value
-    /// and an OTM caplet to zero; extreme vol keeps the price below the
-    /// no-arbitrage cap `N * alpha * df_pay * F`.
     #[test]
     fn caplet_boundary_conditions_at_extreme_vols() -> Result<()> {
-        let trade_date = Date::new(2025, 1, 2);
-        let start_date = trade_date + Period::new(6, TimeUnit::Months);
-        let end_date = start_date + Period::new(3, TimeUnit::Months);
-        let notional = 1_000_000.0;
-        let rate_def = RateDefinition::default();
-
-        let discount_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(0.04),
-            RateDefinition::default(),
-        );
-        let alpha = rate_def.day_counter().year_fraction(start_date, end_date);
-        let df_pay = discount_curve.discount_factor(end_date)?.value();
-        let fwd = discount_curve
-            .forward_rate(
-                start_date,
-                end_date,
-                Compounding::Simple,
-                rate_def.frequency(),
-            )?
-            .value();
-
-        // ITM caplet at tiny vol converges to intrinsic.
-        let itm_strike = 0.02;
-        let itm = price_capletfloorlet(CapletFloorletType::Caplet, itm_strike, 1e-6, itm_strike)?;
-        let intrinsic = notional * alpha * df_pay * (fwd - itm_strike);
-        assert!(
-            (itm - intrinsic).abs() / intrinsic < 1e-8,
-            "low-vol ITM caplet {itm} should equal intrinsic {intrinsic}"
-        );
-
-        // OTM caplet at tiny vol is worthless.
-        let otm = price_capletfloorlet(CapletFloorletType::Caplet, 0.08, 1e-6, 0.08)?;
-        assert!(otm.abs() < 1e-8, "low-vol OTM caplet {otm} should be zero");
-
-        // Extreme vol: price approaches (but never exceeds) the forward leg value.
-        let cap_bound = notional * alpha * df_pay * fwd;
-        let extreme = price_capletfloorlet(CapletFloorletType::Caplet, 0.04, 5.0, 0.04)?;
-        assert!(extreme > 0.9 * cap_bound && extreme <= cap_bound + 1e-6);
-
-        // Monotone in vol.
-        let mut prev = 0.0;
-        for vol in [0.05, 0.1, 0.2, 0.4, 0.8] {
-            let price = price_capletfloorlet(CapletFloorletType::Caplet, 0.04, vol, 0.04)?;
-            assert!(price > prev, "caplet price must increase in vol");
-            prev = price;
+        let caplet = |strike| trade(CapletFloorletType::Caplet, Strike::Absolute(strike));
+        let start_discount = discount(Date::new(2025, 7, 2));
+        let payment_discount = discount(Date::new(2025, 10, 2));
+        let cap_bound = NOTIONAL_USD * (start_discount - payment_discount);
+        let intrinsic = cap_bound - NOTIONAL_USD * (92.0 / 360.0) * payment_discount * 0.02;
+        for volatility in [0.0, 1e-6] {
+            assert!((price(&caplet(0.02), volatility)? - intrinsic).abs() / intrinsic < 1e-8);
+            assert!(price(&caplet(0.08), volatility)?.abs() < 1e-8);
         }
+        let extreme = price(&caplet(0.04), 5.0)?;
+        assert!(extreme > 0.9 * cap_bound && extreme <= cap_bound + 1e-6);
         Ok(())
     }
 
-    fn optionlet_provider() -> Result<SimpleMarketDataProvider> {
-        use crate::quotes::fxstore::{FxRateRecord, FxStore};
-        let today = Date::new(2025, 1, 2);
-        let start = Date::new(2025, 7, 2);
-        let end = Date::new(2025, 10, 2);
-        let (data, _, _) =
-            setup_caplet_market_data(today, start, end, &MarketIndex::TermSOFR3m, 0.04, 0.2, 0.04)?;
+    #[test]
+    fn caplet_premium_increases_with_black_volatility() -> Result<()> {
+        let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(0.04));
+        let mut previous = 0.0;
+        for volatility in [0.05, 0.1, 0.2, 0.4, 0.8] {
+            let premium = price(&caplet, volatility)?;
+            assert!(premium > previous, "volatility {volatility}");
+            previous = premium;
+        }
+        Ok(())
+    }
+}
+
+// Exercise the shared fixing, settlement and trade-side rules through both engines.
+#[cfg(test)]
+mod lifecycle_tests {
+    use crate::pricers::rates::optionlet::test_support::*;
+    use crate::{
+        prelude::*,
+        pricers::rates::{
+            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
+            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
+        },
+    };
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+    };
+
+    fn optionlet_provider() -> FlatMarket {
+        let mut provider = black_market(SIMPLE_RATE, BLACK_VOL);
         let fx = FxStore::from_records([FxRateRecord::new(Currency::USD, Currency::EUR, 0.9)]);
-        Ok(SimpleMarketDataProvider {
-            evaluation_date: today,
-            market_data: data.with_base_currency(Currency::EUR).with_fx_store(fx),
-        })
+        provider.market_data = provider
+            .market_data
+            .with_base_currency(Currency::EUR)
+            .with_fx_store(fx);
+        provider
     }
 
     fn optionlet(kind: CapletFloorletType, fixing: Date) -> CapletFloorlet {
@@ -990,7 +340,7 @@ mod tests {
     fn check_optionlet_sign_and_requests(
         single: &impl Pricer<Item = CapletFloorletTrade>,
         strip: &impl Pricer<Item = CapFloorTrade>,
-        provider: &SimpleMarketDataProvider,
+        provider: &FlatMarket,
     ) -> Result<()> {
         let today = provider.evaluation_date();
         let requests = [Request::Value, Request::Sensitivities];
@@ -1026,7 +376,7 @@ mod tests {
             assert_scale(&long, &short_strip, -2.0);
 
             let override_trade = CapletFloorletTrade::new(
-                coupon.with_day_counter(crate::time::daycounter::DayCounter::Actual365),
+                coupon.with_day_counter(DayCounter::Actual365),
                 today,
                 1_000_000.0,
                 Side::LongReceive,
@@ -1042,7 +392,7 @@ mod tests {
 
     #[test]
     fn both_engines_sign_price_and_each_risk_once_in_reporting_currency() -> Result<()> {
-        let provider = optionlet_provider()?;
+        let provider = optionlet_provider();
         check_optionlet_sign_and_requests(
             &ClosedFormBlackCapletPricer::new(),
             &ClosedFormBlackCapPricer::new(),
@@ -1056,7 +406,7 @@ mod tests {
     }
 
     fn check_fixings(pricer: &impl Pricer<Item = CapletFloorletTrade>) -> Result<()> {
-        let mut provider = optionlet_provider()?;
+        let mut provider = optionlet_provider();
         let today = provider.evaluation_date();
         let past = Date::new(2024, 12, 31);
         let trade = |fixing, side| {
@@ -1071,11 +421,9 @@ mod tests {
         let long = trade(past, Side::LongReceive);
         assert!(pricer.evaluate(&long, &requests, &provider).is_err());
         let today_trade = trade(today, Side::LongReceive);
-        assert!(pricer
-            .evaluate(&today_trade, &requests, &provider)?
-            .price()
-            .unwrap()
-            .is_finite());
+        let today_value = pricer.evaluate(&today_trade, &requests, &provider)?;
+        // The simple 4% curve projects a rate below the 4% strike.
+        assert_eq!(today_value.price(), Some(0.0));
         let data = &provider.market_data;
         provider.market_data = MarketData::new(
             HashMap::from([(MarketIndex::TermSOFR3m, BTreeMap::from([(past, 0.06)]))]),
@@ -1086,6 +434,10 @@ mod tests {
         let fixed = pricer.evaluate(&long, &requests, &provider)?;
         let short = pricer.evaluate(&trade(past, Side::PayShort), &requests, &provider)?;
         assert_scale(&fixed, &short, -1.0);
+        let payment = Date::new(2025, 10, 2);
+        let accrual = DayCounter::Actual360.year_fraction(Date::new(2025, 7, 2), payment);
+        let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment) * 0.9;
+        assert!((fixed.price().unwrap() - expected_eur).abs() < 1e-8);
         provider.evaluation_date = Date::new(2025, 10, 3);
         let settled = pricer.evaluate(&long, &requests, &provider)?;
         assert_eq!(settled.price(), Some(0.0));
@@ -1100,8 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_model_inputs_are_rejected_and_zero_volatility_is_finite() -> Result<()> {
-        let mut provider = optionlet_provider()?;
+    fn hull_white_rejects_invalid_parameters_and_handles_degenerate_limits() -> Result<()> {
+        let provider = optionlet_provider();
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let trade = CapletFloorletTrade::new(
             coupon,
@@ -1133,6 +485,15 @@ mod tests {
                 .iter()
                 .all(|value| value.is_finite()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn black_rejects_normal_volatility_even_for_a_valid_coupon() -> Result<()> {
+        let mut provider = optionlet_provider();
+        let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
+        let trade = CapletFloorletTrade::new(coupon, today(), NOTIONAL_USD, Side::LongReceive);
+        let requests = [Request::Value, Request::Sensitivities];
         let index = MarketIndex::TermSOFR3m;
         let normal = InterpolatedVolatilitySurface::new(
             provider.evaluation_date(),
@@ -1157,7 +518,7 @@ mod tests {
 
     #[test]
     fn held_curve_read_returns_an_error_and_allows_retry() -> Result<()> {
-        let provider = optionlet_provider()?;
+        let provider = optionlet_provider();
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let index = coupon.market_index();
         let curve = provider

@@ -1,20 +1,16 @@
-//! Time-dependent volatility adapters for market-data components.
+//! Volatility as a function of time to expiry.
 //!
-//! Components that directly consume volatility use the
-//! [`TimeDependentVolatility`](crate::models::montecarloengine::TimeDependentVolatility) trait. This module connects that trait to flat
-//! values and constructed volatility markets:
+//! Models use the [same interface](crate::models::montecarloengine::TimeDependentVolatility) for three sources.
 //!
-//! - [`ConstantVolatility`](crate::volatility::volatilitysource::ConstantVolatility) — a flat volatility, useful for debugging and
-//!   simple setups.
-//! - [`SurfaceTermVolatility`](crate::volatility::volatilitysource::SurfaceTermVolatility) — samples a constructed
-//!   [`VolatilitySurfaceElement`](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement) at a fixed smile key as a function of time.
-//! - [`CubeTermVolatility`](crate::volatility::volatilitysource::CubeTermVolatility) — samples a constructed [`VolatilityCubeElement`](crate::core::elements::volatilitycubelement::VolatilityCubeElement)
-//!   at a fixed tenor and smile key as a function of time.
+//! - A [constant volatility](crate::volatility::volatilitysource::ConstantVolatility) applies to every expiry.
+//! - A [surface lookup](crate::volatility::volatilitysource::SurfaceTermVolatility) holds the strike coordinate fixed
+//!   and varies the expiry on the [volatility surface](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement).
+//! - A [cube lookup](crate::volatility::volatilitysource::CubeTermVolatility) holds both tenor and strike coordinate
+//!   fixed on the [volatility cube](crate::core::elements::volatilitycubelement::VolatilityCubeElement).
 //!
-//! The serde-enabled [`VolatilitySourceConfiguration`](crate::volatility::volatilitysource::VolatilitySourceConfiguration) selects the source from
-//! JSON and is resolved against a
-//! [`ConstructedElementStore`](crate::core::marketdatahandling::constructedelementstore::ConstructedElementStore)
-//! once surfaces and cubes have been built.
+//! The [source configuration](crate::volatility::volatilitysource::VolatilitySourceConfiguration) selects one of
+//! these methods. The builder looks up any required surface or cube in the
+//! [market data store](crate::core::marketdatahandling::constructedelementstore::ConstructedElementStore) after construction.
 
 use serde::{Deserialize, Serialize};
 

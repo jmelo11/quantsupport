@@ -18,11 +18,11 @@ use crate::{
 
 /// Pricer for rate futures quotes.
 ///
-/// The model quote is computed as `100 - 100 * F`, where `F` is the forward
-/// rate implied by the reference discount curve over the contract accrual period.
-/// Value is a quoted price, not currency P&L: trade side, number of contracts,
-/// contract multiplier, and the stored entry price do not scale it. No
-/// futures/forward convexity adjustment is applied.
+/// The quoted price is `100 * (1 - F)`, where `F` is the annual forward rate
+/// in decimal units. A forward of 4.75% implies a quote of 95.25. The curve
+/// supplies discount factors and the contract supplies the accrual convention.
+/// This quote is independent of trade side, contract count, multiplier and
+/// entry price. The model omits the futures convexity adjustment.
 ///
 /// ## Example
 /// ```rust
@@ -30,7 +30,6 @@ use crate::{
 ///
 /// let pricer = RateFuturesPricer::new();
 ///
-/// // Build the instrument:
 /// let rate_futures = MakeRateFutures::default()
 ///     .with_identifier("SR3-M24".to_string())
 ///     .with_market_index(MarketIndex::SOFR)
@@ -43,7 +42,8 @@ use crate::{
 /// let trade = RateFuturesTrade::new(
 ///     rate_futures, Date::new(2024, 1, 1), 1.0, Side::LongReceive,
 /// );
-/// assert_eq!(trade.num_contracts(), 1.0);
+/// let request = pricer.market_data_request(&trade).unwrap();
+/// assert_eq!(request.constructed_elements_request().unwrap().len(), 1);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct RateFuturesPricer;
@@ -214,10 +214,7 @@ mod tests {
         instruments::rates::{makeratefutures::MakeRateFutures, ratefutures::RateFuturesTrade},
         rates::{
             interestrate::RateDefinition,
-            yieldtermstructure::{
-                flatforwardtermstructure::FlatForwardTermStructure,
-                interestratestermstructure::InterestRatesTermStructure,
-            },
+            yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
         time::date::Date,
         utils::errors::{QSError, Result},
@@ -357,19 +354,11 @@ mod tests {
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("Missing price".into()))?;
 
-        // Closed form: quote = 100 - 100 * F where F is the curve forward.
-        let futures = MakeRateFutures::default()
-            .with_identifier("SR3-TEST".to_string())
-            .with_market_index(MarketIndex::SOFR)
-            .with_start_date(start_date)
-            .with_end_date(end_date)
-            .with_futures_price(95.0)
-            .build()?;
-        let rd = futures.rate_definition();
-        let fwd = flat_curve(eval_date, rate)
-            .forward_rate(start_date, end_date, rd.compounding(), rd.frequency())?
-            .value();
-        let expected = 100.0f64.mul_add(-fwd, 100.0);
+        // A flat simple ACT/360 spot rate r gives F = r / (1 + r * start_time).
+        let start_time =
+            crate::time::daycounter::DayCounter::Actual360.year_fraction(eval_date, start_date);
+        let forward = rate / rate.mul_add(start_time, 1.0);
+        let expected = 100.0 * (1.0 - forward);
 
         assert!(
             (quote - expected).abs() < 1e-10,
@@ -378,7 +367,6 @@ mod tests {
         Ok(())
     }
 
-    /// Boundary test: a zero-rate curve must imply a par quote of exactly 100.
     #[test]
     fn zero_rate_curve_implies_par_quote() -> Result<()> {
         let eval_date = Date::new(2025, 1, 2);
@@ -399,8 +387,7 @@ mod tests {
         Ok(())
     }
 
-    /// Ladder test: across a ladder of curve levels, the AD rate sensitivity
-    /// must match a central finite-difference bump of the flat rate.
+    /// Check the derivative in price points per unit change in the decimal rate.
     #[test]
     fn rate_sensitivity_ladder_matches_finite_difference() -> Result<()> {
         let eval_date = Date::new(2025, 1, 2);

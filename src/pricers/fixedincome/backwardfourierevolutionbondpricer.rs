@@ -32,13 +32,16 @@ use crate::{
     instruments::fixedincome::steppedcouponbond::SteppedCouponBondTrade,
     models::hullwhite::parameters::transition_variances, utils::errors::QSError,
 };
-/// Callable bond pricer with backward Fourier evolution.
+/// Prices issuer-call bonds by backward Fourier evolution.
+///
+/// Enter the option-adjusted spread as an annual decimal. For example,
+/// `0.005` adds 50 basis points to the short rate at each step.
 #[derive(Default)]
 pub struct BackwardFourierEvolutionBondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 impl BackwardFourierEvolutionBondPricer {
-    /// Creates a reusable engine; quote and settlement terms belong to each trade.
+    /// Creates an engine that reads quote and settlement terms from each trade.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -361,50 +364,20 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        bondpricer::test_support::{ALPHA, FACE, SIGMA},
-        treebasedbondpricer::test_support::bond,
-    };
+    use super::super::treebasedbondpricer::test_support::{bond, callable_zero_coupon};
     use super::test_support::*;
-    use crate::prelude::*;
-    use crate::{
-        instruments::{
-            cashflows::makeleg::PaymentStructure, fixedincome::callschedule::CallScheduleEntry,
-        },
-        models::hullwhite::hullwhitemodel::HullWhite,
-    };
+    use crate::{instruments::fixedincome::callschedule::CallScheduleEntry, prelude::*};
 
     #[test]
-    fn backward_fourier_zero_coupon_matches_hull_white_bond_option_formula() {
-        let evaluation_date = Date::new(2025, 1, 1);
-        let maturity_date = Date::new(2027, 1, 1);
-        let (provider, curve) = fourier_provider(evaluation_date, 96);
-        let strike = 0.95;
-        let trade = bond(
-            evaluation_date,
-            maturity_date,
-            0.0,
-            PaymentStructure::Zero,
-            vec![CallScheduleEntry::new(Date::new(2026, 1, 1), strike * FACE)],
-        );
-        let fourier = fourier_value(
-            &fourier_pricer(),
-            &trade.with_pricing_anchor(BondPricingAnchor::OAS(0.0)),
-            &provider,
-        );
-        let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
-        let option = model
-            .bond_call_price(1.0, 2.0, strike, SIGMA, &curve)
-            .unwrap_or_else(|error| panic!("closed-form bond call: {error}"));
-        let benchmark = FACE
-            * (curve
-                .discount_factor_from_time(2.0)
-                .unwrap_or_else(|error| panic!("discount factor: {error}"))
-                - option);
+    fn backward_fourier_zero_coupon_matches_hull_white_bond_option_formula() -> Result<()> {
+        let (provider, curve) = fourier_provider(Date::new(2025, 1, 1), 96);
+        let (trade, benchmark) = callable_zero_coupon(&curve)?;
+        let fourier = fourier_value(&fourier_pricer(), &trade, &provider);
         assert!(
             (fourier - benchmark).abs() < 0.10,
             "{fourier} vs {benchmark}"
         );
+        Ok(())
     }
 
     #[test]
@@ -415,7 +388,6 @@ mod tests {
             evaluation_date,
             Date::new(2028, 1, 1),
             0.04,
-            PaymentStructure::Bullet,
             vec![CallScheduleEntry::new(Date::new(2026, 7, 1), 100.0)],
         );
         let oas = 0.005;

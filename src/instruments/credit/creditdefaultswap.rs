@@ -1,11 +1,12 @@
-//! Credit default swap (CDS) instrument.
+//! Premiums and protection payments on a single reference entity.
 //!
-//! A [`CreditDefaultSwap`](crate::instruments::credit::creditdefaultswap::CreditDefaultSwap) exchanges a running premium (spread) paid on a
-//! regular schedule against a protection payment of `(1 − recovery)` on
-//! default of the reference entity. Survival probabilities are sourced from
-//! the credit curve keyed by [`MarketIndex::Credit`](crate::indices::marketindex::MarketIndex::Credit), while cash flows are
-//! discounted with the curve keyed by `discount_index` (or a CSA discount
-//! policy when one is supplied to the pricer).
+//! A [credit default swap](crate::instruments::credit::creditdefaultswap::CreditDefaultSwap) exchanges scheduled premiums
+//! for protection against default. On default, the protection buyer receives
+//! the notional multiplied by one minus the recovery rate.
+//!
+//! The [reference entity's credit index](crate::indices::marketindex::MarketIndex::Credit) identifies the
+//! survival curve. The pricer discounts payments using `discount_index` unless
+//! the collateral agreement specifies a different curve.
 
 use crate::{
     core::{

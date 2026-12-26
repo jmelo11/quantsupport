@@ -1,9 +1,8 @@
-//! FX currency-pair type with canonical-form support.
+//! The [currency pair](crate::indices::fxpair::FxPair) EUR/USD quotes US dollars per euro.
 //!
-//! [`FxPair`](crate::indices::fxpair::FxPair) encodes a directed foreign-exchange pair (base / quote).
-//! Canonical keys order currencies lexicographically by ISO code, so EURUSD
-//! and USDEUR share a storage key. [`FxPair::canonical`](crate::indices::fxpair::FxPair::canonical) also returns an
-//! inversion flag to preserve the requested orientation.
+//! EUR/USD and USD/EUR share a storage key, ordered alphabetically by ISO code.
+//! [`FxPair::canonical`](crate::indices::fxpair::FxPair::canonical) also tells
+//! the caller whether to invert the stored exchange rate.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

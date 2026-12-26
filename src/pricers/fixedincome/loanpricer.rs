@@ -55,14 +55,13 @@ use std::{
     ops::Range,
 };
 
-/// Prices the existing loan leg.
+/// Prices contractual loan repayments and projects prepayments and recoveries.
 ///
-/// Configure a discount policy before valuation; its currency mapping selects
-/// the curve independently of the contract.
-/// French installments are recalculated at each contractual rate/reset change.
-/// Prepayment and credit affect projected receipts only. `Request::Cashflows(true)`
-/// uses the shared handler; legs 0/1/2 represent scheduled receipts, prepayment,
-/// and recovery, all using the library's existing cashflow variants.
+/// Configure a discount policy to select a curve for the loan currency.
+/// French amortization recalculates the level installment at each rate reset.
+/// Prepayment and credit assumptions affect projected receipts only.
+/// `Request::Cashflows(true)` reports scheduled receipts on leg 0,
+/// prepayments on leg 1 and recoveries on leg 2.
 #[derive(Default)]
 pub struct LoanPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
@@ -2582,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn five_french_loans_have_five_times_single_loan_sensitivities() -> Result<()> {
+    fn five_french_loans_scale_single_trade_risk_and_match_the_portfolio() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
         let pricer = estr_loan_pricer();
         let loans = five_identical_french_loans()?;
@@ -2590,26 +2589,17 @@ mod tests {
         let single = pricer.evaluate(&loans[0], &[Request::Sensitivities], &provider)?;
         let single = loan_sensitivities_by_label(&single)?;
         assert!(single["DISCOUNT"] < -1.0);
-        let total = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
-        assert!(total.keys().eq(single.keys()));
+        let expected = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
+        assert!(expected.keys().eq(single.keys()));
         for (label, exposure) in single {
-            let expected = 5.0 * exposure;
+            let scaled = 5.0 * exposure;
             assert!(
-                (total[&label] - expected).abs() < 1e-6,
-                "{label}: five loans {}, expected {expected}",
-                total[&label]
+                (expected[&label] - scaled).abs() < 1e-6,
+                "{label} individual sum {} vs five times one trade {scaled}",
+                expected[&label]
             );
         }
-        Ok(())
-    }
 
-    #[test]
-    fn french_loan_portfolio_sensitivities_match_sum_of_five_individual_loans() -> Result<()> {
-        let provider = build_test_market(0.03, 0.04, 0.0);
-        let pricer = estr_loan_pricer();
-        let loans = five_identical_french_loans()?;
-        assert_eq!(loans.len(), 5);
-        let expected = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
         let portfolio = Portfolio::new("FIVE-FRENCH-LOANS".into(), loans)?;
         let result = PortfolioPricer::new(pricer).evaluate(
             &portfolio,

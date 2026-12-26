@@ -17,12 +17,16 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Stateless builder that constructs [`InterpolatedVolatilitySurface`]
-/// instances from [`VolatilitySurfaceConfiguration`] specs and a quote store.
+/// Builds one interpolated volatility surface per configured market index.
 ///
-/// Node coordinates use `quote.strike().resolve(0.0)`: ATM maps to zero and
-/// relative strikes to their payload. No forward-dependent coordinate
-/// conversion is performed from the configured smile metadata.
+/// The builder uses `strike.resolve(0.0)` as the smile coordinate. An absolute
+/// 4% rate strike has key `0.04`, ATM has key `0.0`, and a relative offset of
+/// 25 basis points has key `0.0025`. The builder has no forward rate and
+/// stores these coordinates without converting them to payoff strikes.
+///
+/// Black caplet pricing looks up the resolved payoff strike. For example,
+/// `Relative(0.01)` on a 4% forward queries key `0.0404` on an absolute
+/// strike surface. Supply the quotes on the axis the pricer will query.
 pub struct VolatilitySurfaceBuilder {
     specs: Vec<VolatilitySurfaceConfiguration>,
 }
@@ -219,25 +223,29 @@ mod tests {
 
     #[test]
     fn builder_supports_single_quote_and_propagates_extrapolation_policy() -> Result<()> {
-        for policy in [ExtrapolationPolicy::Reject, ExtrapolationPolicy::Flat] {
-            let elements = build(&[(QUOTE, 0.20)], policy)?;
-            let element = elements
-                .get(&MarketIndex::SOFR)
-                .expect("built surface")
-                .surface();
-            assert!(
-                (element
-                    .volatility_from_period(Period::new(1, TimeUnit::Years), 0.03)?
-                    .value()
-                    - 0.20)
-                    .abs()
-                    < 1e-12
-            );
-            let query = element.volatility_from_period(Period::new(2, TimeUnit::Years), 0.04);
-            if policy == ExtrapolationPolicy::Reject {
-                assert!(query.is_err());
-            } else {
-                assert!((query?.value() - 0.20).abs() < 1e-12);
+        let expiry = Period::new(1, TimeUnit::Years);
+        let later = Period::new(2, TimeUnit::Years);
+        for (quote, key) in [
+            (QUOTE, 0.03),
+            ("CapletFloorlet_USD_SOFR_3M_1Y_ATM_Straddle_Black", 0.0),
+            (
+                "CapletFloorlet_USD_SOFR_3M_1Y_Relative_0.0025_Straddle_Black",
+                0.0025,
+            ),
+        ] {
+            for policy in [ExtrapolationPolicy::Reject, ExtrapolationPolicy::Flat] {
+                let elements = build(&[(quote, 0.20)], policy)?;
+                let surface = elements[&MarketIndex::SOFR].surface();
+                let quoted = surface.volatility_from_period(expiry, key)?;
+                assert!((quoted.value() - 0.20).abs() < 1e-12, "{quote}");
+
+                let outside = surface.volatility_from_period(later, 0.04);
+                match policy {
+                    ExtrapolationPolicy::Reject => assert!(outside.is_err(), "{quote}"),
+                    ExtrapolationPolicy::Flat => {
+                        assert!((outside?.value() - 0.20).abs() < 1e-12, "{quote}")
+                    }
+                }
             }
         }
         Ok(())

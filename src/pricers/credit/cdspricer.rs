@@ -1,17 +1,14 @@
-//! Closed-form CDS pricer.
+//! Prices a credit default swap from survival probabilities and discount factors.
 //!
-//! Prices a [`CreditDefaultSwap`](crate::instruments::credit::creditdefaultswap::CreditDefaultSwap) off a bootstrapped survival curve
-//! ([`MarketIndex::Credit`](crate::indices::marketindex::MarketIndex::Credit)) and a discount curve. When a
-//! [`DiscountPolicy`](crate::core::collateral::DiscountPolicy) is set, discounting uses the CSA collateral curve of
-//! the counterparty instead of the instrument's own `discount_index`.
+//! The protection buyer receives the loss given default and pays a running
+//! premium. The model discounts each period's expected loss at its payment
+//! date and assumes half a period of premium accrues on default. A discount
+//! policy can select the collateral curve used for both legs.
 //!
-//! Leg conventions (per unit notional, protection buyer):
-//! - premium leg: `spread · Σ Δ_i · DF(d_i) · (S(d_i) + ½·(S(d_{i-1}) − S(d_i)))`
-//!   (running premium on survival plus half-period accrual-on-default),
-//! - protection leg: `(1 − R) · Σ DF(d_i) · (S(d_{i-1}) − S(d_i))`.
-//!
-//! Value = `side.sign() · notional · (protection − premium)`, so a
-//! [`Side::LongReceive`](crate::core::trade::Side) trade is a protection buyer.
+//! [`Side::LongReceive`](crate::core::trade::Side::LongReceive) buys protection.
+//! Value equals signed notional times the difference between protection and
+//! premium per unit notional. Spreads are annual decimals, so `0.01` represents
+//! 100 basis points. A recovery fraction of `0.4` means 40% of face value.
 
 use crate::{
     ad::{scalar::Scalar, Recorded, Recording},
@@ -380,10 +377,7 @@ mod tests {
 
     impl MarketDataProvider for FlatProvider {
         fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
-            Ok(MarketData::new(
-                self.market_data.fixings().clone(),
-                self.market_data.constructed_elements().clone(),
-            ))
+            Ok(self.market_data.clone())
         }
 
         fn evaluation_date(&self) -> Date {
@@ -394,12 +388,8 @@ mod tests {
     /// Term structure with `exp(-rate·t)` factors at monthly nodes.
     fn flat_exp_curve(ref_date: Date, rate: f64) -> Result<DiscountTermStructure<Recorded>> {
         let dates: Vec<Date> = (0..=120)
-            .map(|i| {
-                ref_date
-                    .advance(i, TimeUnit::Months)
-                    .expect("valid date advancement")
-            })
-            .collect();
+            .map(|month| ref_date.advance(month, TimeUnit::Months))
+            .collect::<Result<_>>()?;
         let dfs: Vec<Recorded> = dates
             .iter()
             .map(|d| Recorded::scalar((-rate * DC.year_fraction(ref_date, *d)).exp()))
@@ -408,16 +398,16 @@ mod tests {
             .with_pillar_labels((0..=120).map(|month| format!("{rate}.{month}M")).collect())
     }
 
-    /// Provider with a flat `r` discount curve and a flat `λ` hazard curve.
-    fn flat_provider(ref_date: Date, r: f64, lambda: f64) -> Result<FlatProvider> {
+    /// Flat continuously compounded discount and hazard rates per year.
+    fn flat_provider(ref_date: Date, discount_rate: f64, hazard_rate: f64) -> Result<FlatProvider> {
         let discount = DiscountCurveElement::new(
             MarketIndex::SOFR,
-            Rc::new(RefCell::new(flat_exp_curve(ref_date, r)?)),
+            Rc::new(RefCell::new(flat_exp_curve(ref_date, discount_rate)?)),
         );
         let credit = CreditCurveElement::new(
             MarketIndex::Credit("CORPORATE-A".to_string()),
             0.4,
-            Rc::new(RefCell::new(flat_exp_curve(ref_date, lambda)?)),
+            Rc::new(RefCell::new(flat_exp_curve(ref_date, hazard_rate)?)),
         );
         let mut store = ConstructedElementStore::default();
         store
@@ -447,9 +437,7 @@ mod tests {
             MarketIndex::SOFR,
             Currency::USD,
             ref_date,
-            ref_date
-                .advance(years, TimeUnit::Years)
-                .expect("valid date advancement"),
+            ref_date.advance(years, TimeUnit::Years)?,
             spread,
             recovery,
             Frequency::Quarterly,
@@ -496,24 +484,16 @@ mod tests {
         Ok(())
     }
 
-    /// Benchmarks the discretized legs against the continuous-time closed
-    /// forms for flat hazard `λ` and flat rate `r`:
-    /// `protection = LGD·λ/(λ+r)·(1−e^{−(λ+r)T})`,
-    /// `annuity = (1−e^{−(λ+r)T})/(λ+r)` and `par ≈ LGD·λ`.
+    /// Quarterly payments approximate the continuous premium and protection legs.
     #[test]
     fn matches_continuous_time_closed_form() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let (r, lambda, recovery, notional) = (0.03, 0.05, 0.4, 1_000_000.0);
+        let (discount_rate, hazard_rate, recovery, notional) = (0.03, 0.05, 0.4, 1_000_000.0);
         let lgd = 1.0 - recovery;
         let years = 5;
-        let t = DC.year_fraction(
-            ref_date,
-            ref_date
-                .advance(years, TimeUnit::Years)
-                .expect("valid date advancement"),
-        );
+        let maturity_years = DC.year_fraction(ref_date, ref_date.advance(years, TimeUnit::Years)?);
 
-        let provider = flat_provider(ref_date, r, lambda)?;
+        let provider = flat_provider(ref_date, discount_rate, hazard_rate)?;
         let contract_spread = 0.02;
         let trade = make_trade(
             ref_date,
@@ -529,11 +509,10 @@ mod tests {
             &provider,
         )?;
 
-        let decay = 1.0 - (-(lambda + r) * t).exp();
-        let protection = lgd * lambda / (lambda + r) * decay;
-        let annuity = decay / (lambda + r);
-        let expected_value = notional * (protection - contract_spread * annuity);
-        let expected_par = protection / annuity; // ≈ lgd·λ
+        let combined_rate = hazard_rate + discount_rate;
+        let annuity = -(-combined_rate * maturity_years).exp_m1() / combined_rate;
+        let expected_par = lgd * hazard_rate;
+        let expected_value = notional * annuity * (expected_par - contract_spread);
 
         let price = results
             .price()
@@ -550,21 +529,26 @@ mod tests {
             (fair - expected_par).abs() / expected_par < 5e-3,
             "fair spread {fair} vs closed form {expected_par}"
         );
-        assert!(
-            (fair - lgd * lambda).abs() / (lgd * lambda) < 5e-3,
-            "credit triangle: fair {fair} vs lgd·λ {}",
-            lgd * lambda
-        );
+        // The seller receives the same premium and takes the opposite default risk.
+        let seller = make_trade(
+            ref_date,
+            years,
+            contract_spread,
+            recovery,
+            Side::PayShort,
+            notional,
+        )?;
+        let seller_value = CdsPricer::new().evaluate(&seller, &[Request::Value], &provider)?;
+        assert!((price + seller_value.price().unwrap()).abs() < 1e-8);
         Ok(())
     }
 
-    /// λ → 0 limit: no default risk, protection is worthless and the value
-    /// collapses to minus the premium leg (a riskless annuity).
+    /// Without defaults the buyer pays only the risk-free quarterly premiums.
     #[test]
     fn zero_hazard_limit() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let (r, notional, spread) = (0.03, 1_000_000.0, 0.01);
-        let provider = flat_provider(ref_date, r, 0.0)?;
+        let (discount_rate, notional, spread) = (0.03, 1_000_000.0, 0.01);
+        let provider = flat_provider(ref_date, discount_rate, 0.0)?;
         let trade = make_trade(ref_date, 5, spread, 0.4, Side::LongReceive, notional)?;
         let results = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
         let price = results
@@ -573,17 +557,12 @@ mod tests {
 
         // Riskless quarterly annuity, computed directly.
         let mut annuity = 0.0;
-        let schedule = MakeSchedule::new(
-            ref_date,
-            ref_date
-                .advance(5, TimeUnit::Years)
-                .expect("valid date advancement"),
-        )
-        .with_frequency(Frequency::Quarterly)
-        .build()?;
+        let schedule = MakeSchedule::new(ref_date, ref_date.advance(5, TimeUnit::Years)?)
+            .with_frequency(Frequency::Quarterly)
+            .build()?;
         for w in schedule.dates().windows(2) {
             let delta = DC.year_fraction(w[0], w[1]);
-            annuity += delta * (-r * DC.year_fraction(ref_date, w[1])).exp();
+            annuity += delta * (-discount_rate * DC.year_fraction(ref_date, w[1])).exp();
         }
         let expected = -notional * spread * annuity;
         assert!(
@@ -593,8 +572,7 @@ mod tests {
         Ok(())
     }
 
-    /// λ → ∞ limit: default is immediate, so the protection buyer's value
-    /// approaches `LGD · notional` (premium leg vanishes with survival).
+    /// Near-immediate default makes the first period dominate the protection leg.
     #[test]
     fn extreme_hazard_limit() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
@@ -606,9 +584,7 @@ mod tests {
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;
         let lgd_notional = (1.0 - recovery) * notional;
-        // Default happens almost surely within the first quarter; the first
-        // coupon is discounted over ~3 months so the bound is loose but tight
-        // enough to catch sign or leg errors.
+        // Discounting and half a period of accrued premium reduce the payout.
         assert!(
             price > 0.9 * lgd_notional && price <= lgd_notional,
             "extreme hazard: price {price} should approach LGD·notional {lgd_notional}"
@@ -616,9 +592,9 @@ mod tests {
         Ok(())
     }
 
-    /// R → 1 limit: recovery of everything makes protection worthless.
+    /// With no premiums, near-total recovery leaves only a small expected loss.
     #[test]
-    fn full_recovery_limit() -> Result<()> {
+    fn near_full_recovery_leaves_less_than_one_dollar_of_protection() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
         let provider = flat_provider(ref_date, 0.03, 0.05)?;
         let trade = make_trade(ref_date, 5, 0.0, 0.999_999, Side::LongReceive, 1_000_000.0)?;
@@ -628,7 +604,7 @@ mod tests {
             .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;
         assert!(
             price.abs() < 1.0,
-            "full recovery with zero spread must be worthless, got {price}"
+            "near-total recovery with zero spread left a value of {price}"
         );
         Ok(())
     }
@@ -638,8 +614,8 @@ mod tests {
     fn value_monotone_in_hazard() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
         let mut last = f64::NEG_INFINITY;
-        for lambda in [0.001, 0.01, 0.05, 0.10, 0.25] {
-            let provider = flat_provider(ref_date, 0.03, lambda)?;
+        for hazard_rate in [0.001, 0.01, 0.05, 0.10, 0.25] {
+            let provider = flat_provider(ref_date, 0.03, hazard_rate)?;
             let trade = make_trade(ref_date, 5, 0.02, 0.4, Side::LongReceive, 1_000_000.0)?;
             let price = CdsPricer::new()
                 .evaluate(&trade, &[Request::Value], &provider)?

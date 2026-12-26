@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_fx_forward_cross_currency() -> Result<()> {
+    fn eur_collateral_curve_reprices_points_with_either_spot_direction() -> Result<()> {
         let mut selector = MapSelector::new(rd());
         // USD SOFR curve
         selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
@@ -1388,69 +1388,37 @@ mod tests {
             ],
         );
 
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(1.08));
+        // A EUR/USD forward gives USD per EUR. Inverting the stored spot
+        // must leave both the collateral curve and the implied points unchanged.
+        let usd_per_eur = 1.0 / 1.08;
+        let mut direct = FxStore::new();
+        direct.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(usd_per_eur));
+        direct.add_fx_rate(Currency::CLP, Currency::USD, Recorded::new(1.0 / 900.0));
+        let mut inverse = FxStore::new();
+        inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(1.08));
 
-        let bootstrapper =
-            MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy())
-                .with_fx_store(fx_store);
-        let result = bootstrapper.bootstrap(&selector, Level::Mid)?;
-
-        assert!(result.contains_key(&MarketIndex::SOFR));
-        assert!(result.contains_key(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-
-        let coll_curve = result[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
-        let df = coll_curve.discount_factor(Date::new(2025, 6, 1))?.value();
-        assert!(df > 0.0 && df < 1.5, "Collateral DF should be reasonable");
-        Ok(())
-    }
-
-    #[test]
-    fn bootstrap_fx_forward_cross_currency_inverse_parity() -> Result<()> {
-        let mut selector = MapSelector::new(rd());
-        // USD SOFR curve
-        selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
-        selector.add("OIS_USD_SOFR_1Y", 0.048);
-        // EUR collateral curve via FX forward points
-        selector.add("FxForward_EURUSD_6M_AnchorForwardPoints", 0.005);
-        selector.add("FxForward_EURUSD_1Y_AnchorForwardPoints", 0.008);
-
-        let sofr_spec = CurveConfiguration::new(
-            MarketIndex::SOFR,
-            DayCounter::Actual360,
-            Interpolator::LogLinear,
-            true,
-            vec![
-                "FixedRateDeposit_USD_SOFR_6M".into(),
-                "OIS_USD_SOFR_1Y".into(),
-            ],
-        );
-        let collateral_spec = CurveConfiguration::new(
-            MarketIndex::Collateral(Currency::EUR, Currency::USD),
-            DayCounter::Actual360,
-            Interpolator::LogLinear,
-            true,
-            vec![
-                "FxForward_EURUSD_6M_AnchorForwardPoints".into(),
-                "FxForward_EURUSD_1Y_AnchorForwardPoints".into(),
-            ],
-        );
-
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.0 / 1.08));
-        fx_store.add_fx_rate(Currency::CLP, Currency::USD, Recorded::new(900.0));
-
-        let bootstrapper =
-            MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy())
-                .with_fx_store(fx_store);
-        let result = bootstrapper.bootstrap(&selector, Level::Mid)?;
-
-        assert!(result.contains_key(&MarketIndex::SOFR));
-        assert!(result.contains_key(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-
-        let coll_curve = result[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
-        let df = coll_curve.discount_factor(Date::new(2025, 6, 1))?.value();
-        assert!(df > 0.0 && df < 1.5, "Collateral DF should be reasonable");
+        for store in [direct, inverse] {
+            let curves = MultiCurveBootstrapper::new(
+                vec![sofr_spec.clone(), collateral_spec.clone()],
+                default_policy(),
+            )
+            .with_fx_store(store)
+            .bootstrap(&selector, Level::Mid)?;
+            let usd_curve = curves[&MarketIndex::SOFR].curve();
+            let eur_curve = curves[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
+            for (delivery, points) in [
+                (Date::new(2024, 12, 1), 0.005),
+                (Date::new(2025, 6, 1), 0.008),
+            ] {
+                let usd = usd_curve.discount_factor(delivery)?.value();
+                let eur = eur_curve.discount_factor(delivery)?.value();
+                let implied_points = usd_per_eur * (eur / usd - 1.0);
+                assert!(
+                    (implied_points - points).abs() < 1e-9,
+                    "expected {points} at {delivery}, got {implied_points}"
+                );
+            }
+        }
         Ok(())
     }
 

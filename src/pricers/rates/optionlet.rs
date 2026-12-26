@@ -328,3 +328,211 @@ impl OptionletInputs<'_> {
         Ok(market.payment_discount(self.coupon)? * payoff.max(Recorded::zero()) * self.accrual)
     }
 }
+
+/// Market and contracts shared by the Black and Hull–White examples.
+#[cfg(test)]
+pub(super) mod test_support {
+    use crate::{prelude::*, volatility::volatilityindexing::F64Key};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+    };
+
+    pub const NOTIONAL_USD: f64 = 1_000_000.0;
+    pub const SIMPLE_RATE: f64 = 0.04;
+    pub const BLACK_VOL: f64 = 0.20;
+    pub const MEAN_REVERSION: f64 = 0.10;
+    pub const SHORT_RATE_VOL: f64 = 0.01;
+    const VOL_LABELS: [&str; 4] = ["vol_3m_low", "vol_3m_high", "vol_2y_low", "vol_2y_high"];
+
+    pub fn today() -> Date {
+        Date::new(2025, 1, 2)
+    }
+
+    pub struct FlatMarket {
+        pub evaluation_date: Date,
+        pub market_data: MarketData,
+    }
+
+    impl MarketDataProvider for FlatMarket {
+        fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
+            Ok(self.market_data.clone())
+        }
+
+        fn evaluation_date(&self) -> Date {
+            self.evaluation_date
+        }
+    }
+
+    /// One USD curve, quoted as a simple annual rate on ACT/360.
+    pub fn flat_market(rate: f64) -> FlatMarket {
+        let index = MarketIndex::TermSOFR3m;
+        let curve =
+            FlatForwardTermStructure::new(today(), Recorded::from(rate), RateDefinition::default())
+                .with_pillar_label("discount_rate".into());
+        let mut elements = ConstructedElementStore::default();
+        elements.discount_curves_mut().insert(
+            index.clone(),
+            DiscountCurveElement::new(index, Rc::new(RefCell::new(curve))),
+        );
+        FlatMarket {
+            evaluation_date: today(),
+            market_data: MarketData::new(HashMap::new(), elements),
+        }
+    }
+
+    /// All four Black quotes are equal, so a parallel shift has unit weight.
+    pub fn black_market(rate: f64, volatility: f64) -> FlatMarket {
+        let mut provider = flat_market(rate);
+        let index = MarketIndex::TermSOFR3m;
+        let smile = BTreeMap::from([
+            (F64Key::new(0.01), Recorded::from(volatility)),
+            (F64Key::new(0.10), Recorded::from(volatility)),
+        ]);
+        let surface = InterpolatedVolatilitySurface::new(
+            today(),
+            index.clone(),
+            BTreeMap::from([
+                (Period::new(3, TimeUnit::Months), smile.clone()),
+                (Period::new(2, TimeUnit::Years), smile),
+            ]),
+            VolatilityType::Black,
+            SmileType::Strike,
+        )
+        .with_labels(&VOL_LABELS.map(str::to_owned));
+        provider
+            .market_data
+            .constructed_elements_mut()
+            .volatility_surfaces_mut()
+            .insert(
+                index.clone(),
+                VolatilitySurfaceElement::new(index, Rc::new(RefCell::new(surface))),
+            );
+        provider
+    }
+
+    pub fn quarterly_coupon(
+        start: Date,
+        kind: CapletFloorletType,
+        strike: Strike,
+    ) -> CapletFloorlet {
+        let end = start + Period::new(3, TimeUnit::Months);
+        CapletFloorlet::new(
+            format!("SOFR-{kind:?}-{start}"),
+            MarketIndex::TermSOFR3m,
+            Currency::USD,
+            start,
+            start,
+            end,
+            end,
+            kind,
+            strike,
+        )
+    }
+
+    /// Four quarterly resets from one to two years after valuation.
+    pub fn quarterly_strip(kind: CapFloorType, strike: Strike) -> CapFloorTrade {
+        let coupon_kind = match kind {
+            CapFloorType::Cap => CapletFloorletType::Caplet,
+            CapFloorType::Floor => CapletFloorletType::Floorlet,
+        };
+        let start = today() + Period::new(1, TimeUnit::Years);
+        let coupons = (0..4)
+            .map(|quarter| {
+                let reset = start + Period::new(3 * quarter, TimeUnit::Months);
+                quarterly_coupon(reset, coupon_kind, strike)
+            })
+            .collect();
+        let strip = CapFloor::new(
+            format!("SOFR-{kind:?}-1Y-2Y"),
+            coupons,
+            MarketIndex::TermSOFR3m,
+            Currency::USD,
+            start,
+            start + Period::new(1, TimeUnit::Years),
+            kind,
+            strike,
+        );
+        CapFloorTrade::new(strip, today(), NOTIONAL_USD, Side::LongReceive)
+    }
+
+    /// Independent simple-interest discount factors for this fixture.
+    pub fn discount(date: Date) -> f64 {
+        DayCounter::Actual360
+            .year_fraction(today(), date)
+            .mul_add(SIMPLE_RATE, 1.0)
+            .recip()
+    }
+
+    pub fn forward(coupon: &CapletFloorlet) -> f64 {
+        let start = coupon.start_accrual_date();
+        let end = coupon.end_accrual_date();
+        (discount(start) / discount(end) - 1.0) / DayCounter::Actual360.year_fraction(start, end)
+    }
+
+    /// Black value in USD and derivative per unit of decimal Black volatility.
+    /// The caller supplies the expected strike separately from the contract.
+    pub fn black_price_and_vega(coupon: &CapletFloorlet, strike: f64) -> (f64, f64) {
+        let expiry = DayCounter::Actual360.year_fraction(today(), coupon.fixing_date());
+        let accrual = DayCounter::Actual360
+            .year_fraction(coupon.start_accrual_date(), coupon.end_accrual_date());
+        let rate = forward(coupon);
+        let deviation = BLACK_VOL * expiry.sqrt();
+        let d1 = (rate / strike).ln() / deviation + 0.5 * deviation;
+        let d2 = d1 - deviation;
+        let premium = match coupon.payoff_type() {
+            CapletFloorletType::Caplet => rate * d1.norm_cdf() - strike * d2.norm_cdf(),
+            CapletFloorletType::Floorlet => strike * (-d2).norm_cdf() - rate * (-d1).norm_cdf(),
+        };
+        let density = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let scale = NOTIONAL_USD * accrual * discount(coupon.payment_date());
+        (scale * premium, scale * rate * density * expiry.sqrt())
+    }
+
+    fn sensitivity(results: &EvaluationResults, label: &str) -> f64 {
+        let risk = results.sensitivities().unwrap();
+        assert_eq!(risk.instrument_keys().len(), risk.exposure().len());
+        risk.instrument_keys()
+            .iter()
+            .zip(risk.exposure())
+            .find_map(|(name, value)| (name == label).then_some(*value))
+            .unwrap_or_else(|| panic!("missing sensitivity for {label}"))
+    }
+
+    pub fn parallel_vega(results: &EvaluationResults) -> f64 {
+        VOL_LABELS
+            .iter()
+            .map(|label| sensitivity(results, label))
+            .sum()
+    }
+
+    /// Compare the derivative per unit rate with a 0.1 bp central bump.
+    pub fn check_curve_risk<P: Pricer>(
+        engine: &P,
+        trade: &P::Item,
+        market: impl Fn(f64) -> FlatMarket,
+    ) -> Result<()> {
+        let results = engine.evaluate(
+            trade,
+            &[Request::Value, Request::Sensitivities],
+            &market(SIMPLE_RATE),
+        )?;
+        let derivative = sensitivity(&results, "discount_rate");
+        let price_at = |rate| -> Result<f64> {
+            Ok(engine
+                .evaluate(trade, &[Request::Value], &market(rate))?
+                .price()
+                .unwrap())
+        };
+        let bump = 1e-5;
+        let central =
+            (price_at(SIMPLE_RATE + bump)? - price_at(SIMPLE_RATE - bump)?) / (2.0 * bump);
+        assert!(central.abs() > 0.0);
+        assert!(
+            (derivative - central).abs() < 1e-5 * central.abs(),
+            "rate derivative {derivative} vs central difference {central}"
+        );
+        Ok(())
+    }
+}

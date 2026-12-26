@@ -168,11 +168,8 @@ mod tests {
     use crate::prelude::*;
     use crate::{
         currencies::currency::Currency,
-        instruments::{
-            cashflows::makeleg::PaymentStructure,
-            fixedincome::{
-                callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
-            },
+        instruments::fixedincome::{
+            callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
         },
     };
 
@@ -247,7 +244,7 @@ mod tests {
     fn call_windows_cover_interior_grid_points_and_active_settlement() -> Result<()> {
         let start = Date::new(2025, 1, 1);
         let maturity = Date::new(2027, 1, 1);
-        let trade = bond(start, maturity, 0.0, PaymentStructure::Zero, vec![]);
+        let trade = bond(start, maturity, 0.0, vec![]);
         let cashflows = vec![ResolvedCashflow {
             payment_date: maturity,
             amount: FACE,

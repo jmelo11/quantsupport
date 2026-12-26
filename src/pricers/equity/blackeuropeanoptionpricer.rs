@@ -20,7 +20,7 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// State struct for storing intermediate values during the pricing of an equity option, including the option value, spot price, and market data response.
+/// Keeps the option value, observed spot and market inputs for the risk calculation.
 #[derive(Default)]
 struct EquityOptionState {
     value: Option<Recorded>,
@@ -38,18 +38,16 @@ impl PricerState for EquityOptionState {
     }
 }
 
-/// A pricer for European equity options using the Black-Scholes model.
+/// Prices European equity calls and puts with the Black formula.
 ///
-/// It calculates the option price and sensitivities based on the spot price,
-/// volatility surface, discount curve, and dividend curve obtained from the market data.
-/// Spot is observed on the evaluation date, and option time runs from that date
-/// to expiry. A missing dividend curve means zero dividends. Resolve the
-/// strike against the equity forward for both the payoff and strike smile.
-/// Delta holds this resolved strike fixed within each evaluation.
+/// The equity financing curve and dividends determine the forward from
+/// today's spot. A missing dividend curve implies zero dividends.
+/// A [`DiscountPolicy`] changes the curve used to discount the payoff
+/// while the equity financing curve still determines the forward.
 ///
-/// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
-/// for payment discounting instead of the instrument's `market_index` curve.
-///
+/// The forward sets the at-the-money strike. A relative strike adds a
+/// price offset to the forward. The same strike applies to the volatility
+/// lookup and payoff, and stays fixed when calculating spot delta.
 pub struct BlackEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -406,7 +404,7 @@ mod tests {
     }
 
     /// Helper function to set up market data for equity option testing
-    fn setup_markup_for_equity_option_test(
+    fn equity_market(
         trade_date: Date,
         expiry_date: Date,
         market_index: &MarketIndex,
@@ -543,8 +541,7 @@ mod tests {
         let today = Date::new(2026, 1, 15);
         let expiry = Date::new(2027, 1, 15);
         let index = MarketIndex::Equity("SPX".into());
-        let (mut market_data, _, _, _) =
-            setup_markup_for_equity_option_test(today, expiry, &index, 100.0, 0.05, 0.02)?;
+        let (mut market_data, _, _, _) = equity_market(today, expiry, &index, 100.0, 0.05, 0.02)?;
         let payment =
             FlatForwardTermStructure::new(today, Recorded::new(0.06), RateDefinition::default())
                 .with_pillar_label("payment".into());
@@ -620,7 +617,7 @@ mod tests {
         let expiry = Date::new(2027, 1, 15);
         let index = MarketIndex::Equity("SPX".into());
         let (market_data, discount, dividend, _) =
-            setup_markup_for_equity_option_test(today, expiry, &index, 100.0, 0.03, 0.01)?;
+            equity_market(today, expiry, &index, 100.0, 0.03, 0.01)?;
         let forward = 100.0 * dividend.discount_factor(expiry)?.value()
             / discount.discount_factor(expiry)?.value();
         let provider = SimpleMarketDataProvider {
@@ -692,18 +689,15 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        // Set up market data (curves, surfaces, fixings)
-        let (market_data, discount_curve, dividend_curve, vol_surface) =
-            setup_markup_for_equity_option_test(
-                trade_date,
-                expiry_date,
-                &market_index,
-                spot,
-                risk_free_rate,
-                dividend_rate,
-            )?;
+        let (market_data, discount_curve, dividend_curve, vol_surface) = equity_market(
+            trade_date,
+            expiry_date,
+            &market_index,
+            spot,
+            risk_free_rate,
+            dividend_rate,
+        )?;
 
-        // Create the trade
         let option = EquityEuropeanOption::new(
             market_index,
             expiry_date,
@@ -714,7 +708,6 @@ mod tests {
         let trade =
             EquityEuropeanOptionTrade::new(option.clone(), notional, trade_date, Side::LongReceive);
 
-        // Price using the pricer
         let provider = SimpleMarketDataProvider {
             evaluation_date: trade_date,
             market_data,
@@ -729,21 +722,21 @@ mod tests {
 
         // Compute closed-form delta and vega for comparison
         let tau = option.day_counter().year_fraction(trade_date, expiry_date);
-        let df_r = discount_curve.discount_factor(expiry_date)?.value();
-        let df_q = dividend_curve.discount_factor(expiry_date)?.value();
+        let financing_discount = discount_curve.discount_factor(expiry_date)?.value();
+        let dividend_discount = dividend_curve.discount_factor(expiry_date)?.value();
         let vol = vol_surface
             .borrow()
             .volatility_from_date(expiry_date, strike)?
             .value();
 
-        let fwd = spot * df_q / df_r;
-        let vol_sqrt_tau = vol * tau.sqrt();
-        let d1 = (0.5 * vol * vol).mul_add(tau, (fwd / strike).ln()) / vol_sqrt_tau;
+        let forward = spot * dividend_discount / financing_discount;
+        let total_volatility = vol * tau.sqrt();
+        let d1 = (0.5 * vol * vol).mul_add(tau, (forward / strike).ln()) / total_volatility;
 
-        let closed_form_delta = notional * df_q * norm_cdf(d1);
+        let closed_form_delta = notional * dividend_discount * norm_cdf(d1);
         let closed_form_vega = notional
             * spot
-            * df_q
+            * dividend_discount
             * (1.0 / (2.0 * std::f64::consts::PI).sqrt())
             * (-0.5 * d1 * d1).exp()
             * tau.sqrt();
@@ -763,7 +756,6 @@ mod tests {
         )
         .ok_or_else(|| QSError::NotFoundErr("Vol sensitivity not found".to_string()))?;
 
-        println!("Closed-form delta: {closed_form_delta}, AD delta: {ad_delta}");
         assert!((ad_delta - closed_form_delta).abs() < 1e-5);
         assert!((ad_vega - closed_form_vega).abs() < 1e-3);
 
@@ -792,16 +784,15 @@ mod tests {
             .par_iter()
             .map(|&strike| {
                 // Each thread generates its own market data
-                let (market_data, _discount_curve, _dividend_curve, _vol_surface) =
-                    setup_markup_for_equity_option_test(
-                        trade_date,
-                        expiry_date,
-                        &market_index,
-                        spot,
-                        risk_free_rate,
-                        dividend_rate,
-                    )
-                    .unwrap_or_else(|_| panic!("Failed to set up market data for strike {strike}"));
+                let (market_data, _discount_curve, _dividend_curve, _vol_surface) = equity_market(
+                    trade_date,
+                    expiry_date,
+                    &market_index,
+                    spot,
+                    risk_free_rate,
+                    dividend_rate,
+                )
+                .unwrap_or_else(|_| panic!("Failed to set up market data for strike {strike}"));
 
                 let option = EquityEuropeanOption::new(
                     market_index.clone(),
@@ -879,7 +870,7 @@ mod tests {
         with_delta: bool,
     ) -> Result<(f64, Option<f64>)> {
         let market_index = MarketIndex::Equity("SPX".to_string());
-        let (market_data, _, _, _) = setup_markup_for_equity_option_test(
+        let (market_data, _, _, _) = equity_market(
             trade_date,
             expiry_date,
             &market_index,
@@ -939,7 +930,7 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let (_, discount_curve, dividend_curve, _) = equity_market(
             trade_date,
             expiry_date,
             &market_index,
@@ -987,7 +978,7 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let (_, discount_curve, dividend_curve, _) = equity_market(
             trade_date,
             expiry_date,
             &market_index,
@@ -1041,7 +1032,7 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let (_, discount_curve, dividend_curve, _) = equity_market(
             trade_date,
             expiry_date,
             &market_index,

@@ -1,9 +1,9 @@
-//! Credit curve (hazard-rate) configuration.
+//! Inputs for calibrating a survival curve from CDS spreads.
 //!
-//! A [`CreditCurveConfiguration`](crate::rates::bootstrapping::creditcurveconfiguration::CreditCurveConfiguration) describes how to bootstrap a survival
-//! curve for a single reference entity from its CDS par-spread quotes.
-//! The struct is serde-deserializable so it can be loaded straight from
-//! JSON configuration files:
+//! The [credit curve inputs](crate::rates::bootstrapping::creditcurveconfiguration::CreditCurveConfiguration) identify one
+//! reference entity, its CDS par spreads and the curve used to discount
+//! premiums and protection payments. In this example the assumed recovery
+//! is 40% of the outstanding principal.
 //!
 //! ```json
 //! {

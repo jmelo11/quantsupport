@@ -1,12 +1,12 @@
-//! Credit curve bootstrapper.
+//! Bootstrapping survival probabilities from CDS par spreads.
 //!
-//! Strips piecewise-constant hazard rates from CDS par-spread quotes and
-//! exposes the result as a survival curve ([`DiscountTermStructure`](crate::rates::yieldtermstructure::discounttermstructure::DiscountTermStructure) where the
-//! "discount factor" at a date is the survival probability). The bootstrapped
-//! curve carries the CDS spreads as pillar values together with a
-//! AD-generated implicit-function Jacobian so that downstream pricers obtain
-//! sensitivities to the original CDS quotes through the standard
-//! `register_pillars` mechanism.
+//! The bootstrap fits a constant hazard rate between consecutive CDS maturities.
+//! The resulting [term structure](crate::rates::yieldtermstructure::discounttermstructure::DiscountTermStructure) returns the probability
+//! of survival to each date through its discount factor method.
+//!
+//! The curve retains the quoted spreads and the derivatives of the fitted
+//! probabilities with respect to those spreads. Calling `register_pillars`
+//! lets pricers report sensitivities to the original CDS quotes.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 

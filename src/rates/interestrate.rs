@@ -238,14 +238,14 @@ where
 }
 
 impl From<InterestRate<f64>> for InterestRate<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Keeps the rate conventions when converting the numerical rate to a recorded value.
     fn from(value: InterestRate<f64>) -> Self {
         Self::from_rate_definition(Recorded::new(value.rate().value()), value.rate_definition())
     }
 }
 
 impl From<InterestRate<Recorded>> for InterestRate<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the current rate and its conventions without carrying derivatives.
     fn from(value: InterestRate<Recorded>) -> Self {
         Self::from_rate_definition(value.rate().value(), value.rate_definition())
     }

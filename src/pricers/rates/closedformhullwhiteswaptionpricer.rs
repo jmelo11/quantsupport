@@ -644,13 +644,21 @@ mod tests {
     #[test]
     fn configuration_accepts_shared_fixed_and_calibrated_models() -> Result<()> {
         use crate::prelude::PricerConfiguration;
-        let parse = |model: serde_json::Value| -> Result<PricerConfiguration> {
-            serde_json::from_value(serde_json::json!({"instrument_type":"EuropeanSwaption","pricer":"HullWhiteClosedForm",
-                "models":[{"market_index":"SOFR","model":model}]})).map_err(|error|crate::prelude::QSError::InvalidValueErr(error.to_string()))
+        let configuration = |parameter_source: serde_json::Value| -> Result<PricerConfiguration> {
+            serde_json::from_value(serde_json::json!({
+                "instrument_type": "EuropeanSwaption",
+                "pricer": "HullWhiteClosedForm",
+                "models": [{
+                    "market_index": "SOFR",
+                    "model": {"HullWhite": {
+                        "alpha": 0.1,
+                        "parameter_source": parameter_source
+                    }}
+                }]
+            }))
+            .map_err(|error| crate::prelude::QSError::InvalidValueErr(error.to_string()))
         };
-        let fixed = parse(
-            serde_json::json!({"HullWhite":{"alpha":0.1,"parameter_source":{"Fixed":{"sigma":0.01}}}}),
-        )?;
+        let fixed = configuration(serde_json::json!({"Fixed": {"sigma": 0.01}}))?;
         assert!(
             ClosedFormHullWhiteSwaptionPricer::from_configuration(&fixed, &MarketIndex::SOFR)
                 .is_ok()
@@ -659,10 +667,12 @@ mod tests {
             ClosedFormHullWhiteSwaptionPricer::from_configuration(&fixed, &MarketIndex::SONIA)
                 .is_err()
         );
-        let calibrated = parse(
-            serde_json::json!({"HullWhite":{"alpha":0.1,"parameter_source":{"Calibrated":{
-            "source":{"Surface":{"market_index":"SOFR"}},"calibration_basket":{"strike":"Atm"}}}}}),
-        )?;
+        let calibrated = configuration(serde_json::json!({
+            "Calibrated": {
+                "source": {"Surface": {"market_index": "SOFR"}},
+                "calibration_basket": {"strike": "Atm"}
+            }
+        }))?;
         assert!(ClosedFormHullWhiteSwaptionPricer::from_configuration(
             &calibrated,
             &MarketIndex::SOFR
