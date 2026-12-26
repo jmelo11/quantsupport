@@ -1,42 +1,34 @@
+use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
-    ad::{Recorded, Recording},
+    ad::Recorded,
     core::{
-        collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
-        instrument::Instrument,
-        marketdatahandling::{
-            constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
-            marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
-        },
+        collateral::DiscountPolicy,
+        evaluationresults::EvaluationResults,
+        marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
         pricerstate::PricerState,
-        request::{HandleSensitivities, HandleValue, Request},
-        trade::Trade,
+        request::Request,
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
     models::utils::{black_call_ad, black_put_ad},
     utils::errors::{QSError, Result},
-    volatility::volatilityindexing::Strike,
+    volatility::volatilityindexing::VolatilityType,
 };
-use std::collections::HashSet;
 
 /// Prices a caplet or floorlet using the Black (log-normal) model.
 ///
-/// The projection curve is selected by the caplet's market index. Accrual and
-/// forward-rate conventions come from that index's `rate_index_details()`,
-/// not from a separately supplied coupon rate definition. Rates and strikes
-/// are decimals; Black volatility is annualized relative volatility.
+/// The market index sets projection conventions and the option clock.
+/// An explicit coupon day count overrides the payment accrual only.
+/// Rates and strikes are decimals. The surface must supply Black volatility.
 ///
 /// Option time runs from the evaluation date to fixing. Historical observations
 /// determine fixed-but-unpaid payoffs; payments before evaluation are settled.
 ///
-/// The effective strike is resolved from the instrument's [`Strike`] before
+/// The effective strike is resolved from the instrument's `Strike` before
 /// querying the volatility surface.
 /// This pricer interprets `Strike::Relative(p)` multiplicatively as
-/// `K = F * (1+p)`, unlike [`Strike::resolve`]'s additive convention.
-/// Use [`Strike::Absolute`] when the contract specifies a strike rate directly.
+/// `K = F * (1+p)`, unlike `Strike::resolve`'s additive convention.
+/// Use `Strike::Absolute` when the contract specifies a strike rate directly.
 ///
 /// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
 /// for payment discounting instead of the instrument's `market_index` curve.
@@ -65,6 +57,9 @@ use std::collections::HashSet;
 /// //   let caplet_trade = CapletFloorletTrade::new(caplet, eval_date, notional);
 /// //   let results = pricer.evaluate(&caplet_trade, &[Request::Value], &ctx);
 /// ```
+///
+/// Supply a positive notional. The pricer applies the trade side once to
+/// both price and risk. Remove any external sign adjustment.
 pub struct ClosedFormBlackCapletPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -85,213 +80,39 @@ impl Default for ClosedFormBlackCapletPricer {
     }
 }
 
-/// State for Black caplet/floorlet pricing.
-#[derive(Default)]
-struct BlackCapletState {
-    value: Option<Recorded>,
-    market_data: Option<MarketData>,
-}
-
-impl PricerState for BlackCapletState {
-    fn get_market_data_reponse(&self) -> Option<&MarketData> {
-        self.market_data.as_ref()
+pub(super) fn black_value(
+    inputs: &OptionletInputs<'_>,
+    market: &OptionletMarket,
+) -> Result<Recorded> {
+    let fixing_date = inputs.coupon.fixing_date();
+    let time_to_fixing = inputs
+        .index_day_counter
+        .year_fraction(market.today, fixing_date);
+    if time_to_fixing <= 0.0 {
+        return inputs.intrinsic_value(market);
     }
-
-    fn get_market_data_reponse_mut(&mut self) -> Option<&mut MarketData> {
-        self.market_data.as_mut()
+    let surface = market
+        .get_volatility_surface_element(&market.projection_index)?
+        .surface();
+    if surface.volatility_type() != VolatilityType::Black {
+        return Err(QSError::InvalidValueErr(format!(
+            "Black rate options require lognormal volatility for {}",
+            market.projection_index
+        )));
     }
-}
-
-impl HandleValue<CapletFloorletTrade, BlackCapletState> for ClosedFormBlackCapletPricer {
-    fn handle_value(
-        &self,
-        trade: &CapletFloorletTrade,
-        state: &mut BlackCapletState,
-    ) -> Result<f64> {
-        let caplet = trade.instrument();
-        let index = caplet.market_index();
-        let discount_index = if let Some(policy) = &self.discount_policy {
-            policy.accept(caplet)?
-        } else {
-            index.clone()
-        };
-        let fixing_date = caplet.fixing_date();
-        let start_date = caplet.start_accrual_date();
-        let end_date = caplet.end_accrual_date();
-        let payment_date = caplet.payment_date();
-        let rate_def = index.rate_index_details()?.rate_definition();
-        let evaluation_date = state
-            .get_discount_curve_element(&index)?
-            .curve()
-            .reference_date();
-        let yf = caplet
-            .day_counter()
-            .unwrap_or_else(|| rate_def.day_counter())
-            .year_fraction(start_date, end_date);
-
-        // Remaining option time from the market evaluation date
-        let tau = rate_def
-            .day_counter()
-            .year_fraction(evaluation_date, fixing_date)
-            .max(0.0);
-
-        if payment_date < evaluation_date {
-            state.value = Some(Recorded::zero());
-            return Ok(0.0);
-        }
-        Recording::start();
-        Recording::checkpoint();
-
-        state.register_pillars()?;
-
-        // Forward rate using the conventions from the caplet's rate definition
-        let fwd: Recorded = if fixing_date < evaluation_date
-            && state
-                .get_market_data_reponse()
-                .is_some_and(MarketData::anchor_fixings)
-        {
-            Recorded::from(state.get_fixing(&index, fixing_date)?)
-        } else {
-            state
-                .get_discount_curve_element(&index)?
-                .curve()
-                .forward_rate(
-                    start_date,
-                    end_date,
-                    rate_def.compounding(),
-                    rate_def.frequency(),
-                )?
-        };
-
-        // Resolve effective strike from the instrument's strike specification
-        let effective_strike = match caplet.strike() {
-            Strike::Absolute(k) => k,
-            Strike::Atm => fwd.value(),
-            Strike::Relative(pct) => fwd.value() * (1.0 + pct),
-        };
-
-        // Payment discounting uses CSA collateral curve when a discount policy is provided.
-        let df_pay = state
-            .get_discount_curve_element(&discount_index)?
-            .curve()
-            .discount_factor(payment_date)?;
-
-        let vol = if tau <= 0.0 {
-            Recorded::zero()
-        } else {
-            state
-                .get_volatility_surface_element(&index)?
-                .surface()
-                .volatility_from_date(fixing_date, effective_strike)?
-        };
-
-        let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-            let payoff: Recorded = match caplet.payoff_type() {
-                CapletFloorletType::Caplet => fwd - effective_strike,
-                CapletFloorletType::Floorlet => Recorded::from(effective_strike) - fwd,
-            };
-            payoff.max(Recorded::zero())
-        } else {
-            match caplet.payoff_type() {
-                CapletFloorletType::Caplet => black_call_ad(fwd, effective_strike, vol, tau)?,
-                CapletFloorletType::Floorlet => black_put_ad(fwd, effective_strike, vol, tau)?,
-            }
-        };
-
-        let value: Recorded = df_pay * undiscounted * yf * trade.notional();
-        let source = Discountable::currency(caplet);
-        let value = if let Some(target) = state
-            .get_market_data_reponse()
-            .and_then(MarketData::base_currency)
-            .filter(|target| *target != source)
-        {
-            value * state.get_exchange_rate(source, target)?
-        } else {
-            value
-        };
-        state.value = Some(value);
-
-        Recording::stop();
-        Ok(value.value())
+    let volatility = surface.volatility_from_date(fixing_date, inputs.strike)?;
+    if volatility.value().abs() < f64::EPSILON {
+        return inputs.intrinsic_value(market);
     }
-}
-
-impl HandleSensitivities<CapletFloorletTrade, BlackCapletState> for ClosedFormBlackCapletPricer {
-    fn handle_sensitivities(
-        &self,
-        trade: &CapletFloorletTrade,
-        state: &mut BlackCapletState,
-    ) -> Result<SensitivityMap> {
-        let value = if let Some(v) = state.value {
-            v
-        } else {
-            let _ = self.handle_value(trade, state)?;
-            state.value.ok_or_else(|| {
-                QSError::UnexpectedErr(
-                    "State does not contain price after value computation.".into(),
-                )
-            })?
-        };
-
-        value.differentiate_accumulating()?;
-
-        let caplet = trade.instrument();
-        let index = caplet.market_index();
-        let policy_discount_index = if let Some(policy) = &self.discount_policy {
-            Some(policy.accept(caplet)?)
-        } else {
-            None
-        };
-        let mut ids = Vec::new();
-        let mut exposures = Vec::new();
-
-        // Discount curve sensitivities
-        let discount_index = policy_discount_index.as_ref().unwrap_or(&index);
-        for (label, pillar) in state
-            .get_discount_curve_element(discount_index)?
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-        {
-            ids.push(label);
-            exposures.push(pillar.derivative()?.value());
+    let payoff = match inputs.coupon.payoff_type() {
+        CapletFloorletType::Caplet => {
+            black_call_ad(inputs.rate, inputs.strike, volatility, time_to_fixing)?
         }
-
-        // Forward curve sensitivities
-        let fwd_index = trade.instrument().market_index();
-        if &fwd_index != discount_index {
-            for (label, pillar) in state
-                .get_discount_curve_element(&fwd_index)?
-                .curve()
-                .pillars()
-                .unwrap_or_default()
-            {
-                ids.push(label);
-                exposures.push(pillar.derivative()?.value());
-            }
+        CapletFloorletType::Floorlet => {
+            black_put_ad(inputs.rate, inputs.strike, volatility, time_to_fixing)?
         }
-
-        // Volatility surface sensitivities
-        for (label, pillar) in state
-            .get_volatility_surface_element(&index)?
-            .surface()
-            .pillars()
-            .unwrap_or_default()
-        {
-            ids.push(label);
-            exposures.push(pillar.derivative()?.value());
-        }
-
-        for (label, exposure) in state.get_fx_sensitivities()? {
-            ids.push(label);
-            exposures.push(exposure);
-        }
-
-        SensitivityMap::default()
-            .with_instrument_keys(&ids)
-            .with_exposure(&exposures)
-            .aggregate()
-    }
+    };
+    Ok(market.payment_discount(inputs.coupon)? * payoff * inputs.accrual)
 }
 
 impl Pricer for ClosedFormBlackCapletPricer {
@@ -304,89 +125,11 @@ impl Pricer for ClosedFormBlackCapletPricer {
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        let eval_date = ctx.evaluation_date();
-        let caplet = trade.instrument();
-        let identifier = caplet.identifier();
-        if caplet.payment_date() < eval_date {
-            return Ok(EvaluationResults::new(eval_date, identifier)
-                .with_price(0.0)
-                .with_sensitivities(SensitivityMap::default()));
-        }
-
-        let md_request = self
-            .market_data_request(trade)
-            .ok_or_else(|| QSError::InvalidValueErr("Missing market data request".into()))?
-            .with_fixings_request(
-                if ctx.anchor_fixings()
-                    && caplet.fixing_date() < eval_date
-                    && caplet.payment_date() >= eval_date
-                {
-                    vec![FixingRequest::new(
-                        caplet.market_index(),
-                        caplet.fixing_date(),
-                    )]
-                } else {
-                    Vec::new()
-                },
-            );
-
-        let mut results = EvaluationResults::new(eval_date, identifier);
-        let mut state = BlackCapletState {
-            value: None,
-            market_data: Some(ctx.handle_request(&md_request)?),
-        };
-
-        for request in requests {
-            match request {
-                Request::Value => {
-                    let price = self.handle_value(trade, &mut state)?;
-                    results = results.with_price(price);
-                }
-                Request::Sensitivities => {
-                    let sensitivities = self.handle_sensitivities(trade, &mut state)?;
-                    results = results.with_sensitivities(sensitivities);
-                }
-                _ => {}
-            }
-        }
-
-        Ok(results)
+        Position::from(trade).evaluate(Model::Black, self.discount_policy(), requests, ctx)
     }
 
     fn market_data_request(&self, trade: &CapletFloorletTrade) -> Option<MarketDataRequest> {
-        let index = trade.instrument().market_index();
-        let mut elements = vec![
-            ConstructedElementRequest::DiscountCurve {
-                market_index: index.clone(),
-            },
-            ConstructedElementRequest::VolatilitySurface {
-                market_index: index.clone(),
-            },
-        ];
-        let fixings = Vec::new();
-
-        let mut seen_indices = HashSet::new();
-        seen_indices.insert(index);
-
-        if let Some(policy) = &self.discount_policy {
-            for policy_index in policy.discount_indices() {
-                if seen_indices.insert(policy_index.clone()) {
-                    elements.push(ConstructedElementRequest::DiscountCurve {
-                        market_index: policy_index,
-                    });
-                }
-            }
-        }
-
-        let mut request = MarketDataRequest::default()
-            .with_constructed_elements_request(elements)
-            .with_fixings_request(fixings);
-        let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
-            trade.instrument(),
-        )));
-        request = request.with_fx_request(fx);
-        Some(request)
+        Some(Position::from(trade).market_data_request(Model::Black, self.discount_policy()))
     }
 
     fn set_discount_policy(&mut self, policy: Box<Self::Policy>) {
@@ -445,6 +188,16 @@ mod tests {
         },
     };
 
+    use crate::{
+        core::evaluationresults::EvaluationResults,
+        instruments::rates::capfloor::{CapFloor, CapFloorTrade, CapFloorType},
+        pricers::rates::{
+            closedformblackcappricer::ClosedFormBlackCapPricer,
+            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
+            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
+        },
+    };
+
     struct SimpleMarketDataProvider {
         evaluation_date: Date,
         market_data: MarketData,
@@ -452,10 +205,7 @@ mod tests {
 
     impl MarketDataProvider for SimpleMarketDataProvider {
         fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
-            Ok(MarketData::new(
-                self.market_data.fixings().clone(),
-                self.market_data.constructed_elements().clone(),
-            ))
+            Ok(self.market_data.clone())
         }
 
         fn evaluation_date(&self) -> Date {
@@ -1189,6 +939,249 @@ mod tests {
             assert!(price > prev, "caplet price must increase in vol");
             prev = price;
         }
+        Ok(())
+    }
+
+    fn optionlet_provider() -> Result<SimpleMarketDataProvider> {
+        use crate::quotes::fxstore::{FxRateRecord, FxStore};
+        let today = Date::new(2025, 1, 2);
+        let start = Date::new(2025, 7, 2);
+        let end = Date::new(2025, 10, 2);
+        let (data, _, _) =
+            setup_caplet_market_data(today, start, end, &MarketIndex::TermSOFR3m, 0.04, 0.2, 0.04)?;
+        let fx = FxStore::from_records([FxRateRecord::new(Currency::USD, Currency::EUR, 0.9)]);
+        Ok(SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data: data.with_base_currency(Currency::EUR).with_fx_store(fx),
+        })
+    }
+
+    fn optionlet(kind: CapletFloorletType, fixing: Date) -> CapletFloorlet {
+        CapletFloorlet::new(
+            "TEST".into(),
+            MarketIndex::TermSOFR3m,
+            Currency::USD,
+            fixing,
+            Date::new(2025, 7, 2),
+            Date::new(2025, 10, 2),
+            Date::new(2025, 10, 2),
+            kind,
+            Strike::Absolute(0.04),
+        )
+    }
+
+    fn assert_scale(reference: &EvaluationResults, result: &EvaluationResults, scale: f64) {
+        let expected = reference.price().unwrap() * scale;
+        assert!(expected.abs() > 0.0);
+        assert!((result.price().unwrap() - expected).abs() < 1e-8);
+        let risk = result.sensitivities().unwrap();
+        let base_risk = reference.sensitivities().unwrap();
+        assert_eq!(base_risk.instrument_keys(), risk.instrument_keys());
+        assert!(risk
+            .instrument_keys()
+            .iter()
+            .any(|label| label == "USD/EUR"));
+        assert!(risk.exposure().iter().any(|value| value.abs() > 0.0));
+        for (original, actual) in base_risk.exposure().iter().zip(risk.exposure()) {
+            assert!((original * scale - actual).abs() < 1e-7);
+        }
+    }
+
+    fn check_optionlet_sign_and_requests(
+        single: &impl Pricer<Item = CapletFloorletTrade>,
+        strip: &impl Pricer<Item = CapFloorTrade>,
+        provider: &SimpleMarketDataProvider,
+    ) -> Result<()> {
+        let today = provider.evaluation_date();
+        let requests = [Request::Value, Request::Sensitivities];
+        let repeated = [
+            Request::Sensitivities,
+            Request::Value,
+            Request::Sensitivities,
+        ];
+        for (kind, strip_kind) in [
+            (CapletFloorletType::Caplet, CapFloorType::Cap),
+            (CapletFloorletType::Floorlet, CapFloorType::Floor),
+        ] {
+            let coupon = optionlet(kind, Date::new(2025, 7, 2));
+            let trade = |side| CapletFloorletTrade::new(coupon.clone(), today, 1_000_000.0, side);
+            let long = single.evaluate(&trade(Side::LongReceive), &requests, provider)?;
+            let short = single.evaluate(&trade(Side::PayShort), &repeated, provider)?;
+            assert_scale(&long, &short, -1.0);
+
+            let instrument = CapFloor::new(
+                "DOUBLE".into(),
+                vec![coupon.clone(), coupon.clone()],
+                coupon.market_index(),
+                Currency::USD,
+                coupon.start_accrual_date(),
+                coupon.end_accrual_date(),
+                strip_kind,
+                coupon.strike(),
+            );
+            let position = |side| CapFloorTrade::new(instrument.clone(), today, 1_000_000.0, side);
+            let long_strip = strip.evaluate(&position(Side::LongReceive), &requests, provider)?;
+            let short_strip = strip.evaluate(&position(Side::PayShort), &repeated, provider)?;
+            assert_scale(&long, &long_strip, 2.0);
+            assert_scale(&long, &short_strip, -2.0);
+
+            let override_trade = CapletFloorletTrade::new(
+                coupon.with_day_counter(crate::time::daycounter::DayCounter::Actual365),
+                today,
+                1_000_000.0,
+                Side::LongReceive,
+            );
+            assert_scale(
+                &long,
+                &single.evaluate(&override_trade, &requests, provider)?,
+                360.0 / 365.0,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_engines_sign_price_and_each_risk_once_in_reporting_currency() -> Result<()> {
+        let provider = optionlet_provider()?;
+        check_optionlet_sign_and_requests(
+            &ClosedFormBlackCapletPricer::new(),
+            &ClosedFormBlackCapPricer::new(),
+            &provider,
+        )?;
+        check_optionlet_sign_and_requests(
+            &ClosedFormHullWhiteCapletPricer::new(0.05, 0.01),
+            &ClosedFormHullWhiteCapPricer::new(0.05, 0.01),
+            &provider,
+        )
+    }
+
+    fn check_fixings(pricer: &impl Pricer<Item = CapletFloorletTrade>) -> Result<()> {
+        let mut provider = optionlet_provider()?;
+        let today = provider.evaluation_date();
+        let past = Date::new(2024, 12, 31);
+        let trade = |fixing, side| {
+            CapletFloorletTrade::new(
+                optionlet(CapletFloorletType::Caplet, fixing),
+                today,
+                1_000_000.0,
+                side,
+            )
+        };
+        let requests = [Request::Value, Request::Sensitivities];
+        let long = trade(past, Side::LongReceive);
+        assert!(pricer.evaluate(&long, &requests, &provider).is_err());
+        let today_trade = trade(today, Side::LongReceive);
+        assert!(pricer
+            .evaluate(&today_trade, &requests, &provider)?
+            .price()
+            .unwrap()
+            .is_finite());
+        let data = &provider.market_data;
+        provider.market_data = MarketData::new(
+            HashMap::from([(MarketIndex::TermSOFR3m, BTreeMap::from([(past, 0.06)]))]),
+            data.constructed_elements().clone(),
+        )
+        .with_base_currency(Currency::EUR)
+        .with_fx_store(data.fx_store().unwrap().clone());
+        let fixed = pricer.evaluate(&long, &requests, &provider)?;
+        let short = pricer.evaluate(&trade(past, Side::PayShort), &requests, &provider)?;
+        assert_scale(&fixed, &short, -1.0);
+        provider.evaluation_date = Date::new(2025, 10, 3);
+        let settled = pricer.evaluate(&long, &requests, &provider)?;
+        assert_eq!(settled.price(), Some(0.0));
+        assert!(settled.sensitivities().unwrap().exposure().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fixing_and_payment_boundaries_are_shared_across_models() -> Result<()> {
+        check_fixings(&ClosedFormBlackCapletPricer::new())?;
+        check_fixings(&ClosedFormHullWhiteCapletPricer::new(0.05, 0.01))
+    }
+
+    #[test]
+    fn invalid_model_inputs_are_rejected_and_zero_volatility_is_finite() -> Result<()> {
+        let mut provider = optionlet_provider()?;
+        let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
+        let trade = CapletFloorletTrade::new(
+            coupon,
+            provider.evaluation_date(),
+            1_000_000.0,
+            Side::LongReceive,
+        );
+        let requests = [Request::Value, Request::Sensitivities];
+        for (alpha, sigma) in [
+            (0.0, 0.01),
+            (0.05, -0.01),
+            (f64::NAN, 0.01),
+            (0.05, f64::INFINITY),
+        ] {
+            let engine = ClosedFormHullWhiteCapletPricer::new(alpha, sigma);
+            assert!(matches!(
+                engine.evaluate(&trade, &requests, &provider),
+                Err(QSError::InvalidValueErr(_))
+            ));
+        }
+        for (alpha, sigma) in [(0.05, 0.0), (1e-16, 0.01)] {
+            let engine = ClosedFormHullWhiteCapletPricer::new(alpha, sigma);
+            let result = engine.evaluate(&trade, &requests, &provider)?;
+            assert!(result.price().unwrap().is_finite());
+            assert!(result
+                .sensitivities()
+                .unwrap()
+                .exposure()
+                .iter()
+                .all(|value| value.is_finite()));
+        }
+        let index = MarketIndex::TermSOFR3m;
+        let normal = InterpolatedVolatilitySurface::new(
+            provider.evaluation_date(),
+            index.clone(),
+            BTreeMap::new(),
+            VolatilityType::Normal,
+            SmileType::Strike,
+        );
+        provider
+            .market_data
+            .constructed_elements_mut()
+            .volatility_surfaces_mut()
+            .insert(
+                index.clone(),
+                VolatilitySurfaceElement::new(index, Rc::new(RefCell::new(normal))),
+            );
+        let black = ClosedFormBlackCapletPricer::new();
+        assert!(matches!(black.evaluate(&trade, &requests, &provider),
+            Err(QSError::InvalidValueErr(message)) if message.contains("lognormal")));
+        Ok(())
+    }
+
+    #[test]
+    fn held_curve_read_returns_an_error_and_allows_retry() -> Result<()> {
+        let provider = optionlet_provider()?;
+        let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
+        let index = coupon.market_index();
+        let curve = provider
+            .market_data
+            .constructed_elements()
+            .discount_curves()[&index]
+            .curve();
+        assert_eq!(curve.reference_date(), provider.evaluation_date());
+        let trade = CapletFloorletTrade::new(
+            coupon,
+            provider.evaluation_date(),
+            1_000_000.0,
+            Side::LongReceive,
+        );
+        let pricer = ClosedFormHullWhiteCapletPricer::new(0.05, 0.01);
+        let failure = pricer.evaluate(&trade, &[Request::Value], &provider);
+        assert!(
+            matches!(failure, Err(QSError::EvaluationErr(message)) if message.contains(&index.to_string()) && message.contains("borrowed"))
+        );
+        drop(curve);
+        let value =
+            pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)?;
+        assert!(value.price().unwrap() > 0.0);
+        assert!(value.sensitivities().is_some());
         Ok(())
     }
 }

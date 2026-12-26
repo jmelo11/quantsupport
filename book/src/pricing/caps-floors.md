@@ -9,11 +9,30 @@ rates.
 Valuation uses the underlying schedules and curves together with an option
 model. QuantSupport supports:
 
-- caplets and floorlets from Black or Normal volatility markets;
+- Black caplets and floorlets from lognormal volatility markets;
 - Gaussian short-rate models (Hull–White) for caplets, caps, and swaptions.
 
 The choice of model decides which volatility inputs you need and what the model
 sensitivities mean.
+
+## Position direction and valuation dates
+
+Use a positive notional and set the side on the trade. Both the Black and
+Hull–White pricers apply `LongReceive` or `PayShort` once to the reported value
+and all risk, including FX conversion. When migrating from 0.1.26, remove any
+manual sign adjustment for short caps, floors, caplets or floorlets.
+
+Each valuation computes the requested value and risk once per trade. Repeating
+`Request::Sensitivities` leaves the result unchanged. Release any curve or
+volatility-surface read guard before calling the pricer. If a guard is still
+held, pillar registration returns an error identifying the borrowed market.
+
+Payments before the evaluation date are settled. An unpaid optionlet uses
+its historical fixing when the fixing date has passed and anchoring is enabled.
+A missing required fixing is an error. On the fixing date the rate is projected
+and the pricer discounts the intrinsic payoff. A coupon day-count override
+scales the payment accrual while the index conventions still determine the
+forward and model clock.
 
 ## Optionlets and Black/Normal markets
 
@@ -36,10 +55,13 @@ d_1=\frac{\log(F/K)+\tfrac12\sigma^2T}{\sigma\sqrt T},
 `Strike` can be absolute, ATM, or relative to the forward. The Black and
 Hull–White caplet and cap pricers read `Relative(p)` as \\(F(1+p)\\). The
 generic `Strike::resolve` helper returns \\(F+p\\) instead. Use an absolute
-strike to avoid any doubt.
+strike to keep the contract fixed across revaluations. Both models resolve
+ATM and relative strikes once per valuation and hold the resolved strike
+fixed for its sensitivity calculation.
 
-`VolatilityType::Normal` uses the Bachelier formula, for volatilities quoted in
-absolute rate units:
+The Black pricers reject `VolatilityType::Normal` when a future optionlet
+requires a volatility. Normal volatility is quoted in absolute rate units.
+The corresponding Bachelier formula is
 
 \\[
 C=N\tau P_d(0,S)
@@ -71,7 +93,10 @@ B(t,S)=\frac{1-e^{-\alpha(S-t)}}{\alpha},\qquad
 \\]
 
 The fixed-parameter Hull–White caplet and cap pricers take alpha and sigma
-directly. Their sensitivities treat alpha and sigma as constants. To get risk
+directly. Both must be finite, with alpha strictly positive and sigma
+nonnegative. Zero sigma gives the discounted intrinsic payoff. At the strike
+the intrinsic payoff uses a zero derivative. Sensitivities treat alpha and
+sigma as constants. To get risk
 to market volatility quotes, calibrate the model from configuration.
 
 ## Swaptions and Jamshidian decomposition

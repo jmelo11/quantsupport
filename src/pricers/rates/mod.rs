@@ -10,3 +10,5 @@ pub mod closedformhullwhitecappricer;
 pub mod closedformhullwhiteswaptionpricer;
 /// Provides the pricer for rate futures quotes.
 pub mod ratefuturespricer;
+
+mod optionlet;
