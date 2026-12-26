@@ -285,6 +285,17 @@ pub(super) trait BondPricingEngine {
         model: &Self::Model<f64>,
         market: &MarketData,
     ) -> Result<Self::Model<Recorded>>;
+    /// Solves for a price-implied spread. Engines can prepare a solve-local
+    /// objective when their setup is independent of the trial spread.
+    fn implied_spread(
+        &self,
+        model: &Self::Model<f64>,
+        valuation: &BondValuation<'_, f64>,
+        target: f64,
+    ) -> Result<f64> {
+        solve_spread(target, |spread| self.value(model, valuation, spread))
+    }
+
     /// Values the resolved bond cashflows and issuer calls with the supplied model and spread.
     fn value<T: Scalar>(
         &self,
@@ -292,6 +303,10 @@ pub(super) trait BondPricingEngine {
         valuation: &BondValuation<'_, T>,
         spread: T,
     ) -> Result<T>;
+}
+
+pub(super) fn solve_spread(target: f64, mut price: impl FnMut(f64) -> Result<f64>) -> Result<f64> {
+    bracketed_root(|spread| Ok(price(spread)? - target), -0.05, 0.05, -10.0)
 }
 
 pub(super) struct BondValuation<'a, T: Scalar> {
@@ -641,12 +656,7 @@ where
         BondPricingAnchor::CleanPrice(_) | BondPricingAnchor::DirtyPrice(_) => {
             let target = target_settlement_value
                 .ok_or_else(|| QSError::ValueNotSetErr("Dirty settlement value".into()))?;
-            bracketed_root(
-                |spread| Ok(engine.value(&model, &valuation, spread)? - target),
-                -0.05,
-                0.05,
-                -10.0,
-            )?
+            engine.implied_spread(&model, &valuation, target)?
         }
         BondPricingAnchor::ZSpread(spread) | BondPricingAnchor::OAS(spread) => spread,
     };

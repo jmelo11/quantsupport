@@ -1,7 +1,7 @@
 //! Trinomial-tree valuation of callable bond trades.
 use super::bondpricer::{
     bond_market_data_request, contractual_market_request, discounted_value, evaluate_bond,
-    BondPricingEngine, BondState, BondValuation,
+    solve_spread, BondPricingEngine, BondState, BondValuation,
 };
 use super::{
     bondevents::BondEventGrid,
@@ -150,7 +150,6 @@ fn lattice_transitions<T: Scalar>(
     Ok((layers, spacings))
 }
 
-#[allow(clippy::too_many_lines)]
 /// Fits the tree to the discount curve through state prices and performs
 /// backward induction with OAS discounting and issuer-call obstacles.
 ///
@@ -161,12 +160,28 @@ fn lattice_transitions<T: Scalar>(
 /// # Panics
 /// Panics if the event grid lacks cashflow or call entries for its steps.
 pub fn lattice_value<T: Scalar>(
-    mut discount_factor: impl FnMut(f64) -> Result<T>,
+    discount_factor: impl FnMut(f64) -> Result<T>,
     terms: &BondEventGrid<T>,
     alpha: f64,
     sigma_schedule: &[(f64, T)],
     spread: T,
 ) -> Result<T> {
+    fit_lattice(discount_factor, terms, alpha, sigma_schedule)?.value(terms, spread)
+}
+
+struct FittedLattice<T: Scalar> {
+    time_step: f64,
+    transitions: TransitionLayers<T>,
+    spacings: Vec<T>,
+    shifts: Vec<T>,
+}
+
+fn fit_lattice<T: Scalar>(
+    mut discount_factor: impl FnMut(f64) -> Result<T>,
+    terms: &BondEventGrid<T>,
+    alpha: f64,
+    sigma_schedule: &[(f64, T)],
+) -> Result<FittedLattice<T>> {
     let time_step =
         terms.maturity_time
             / f64::from(u32::try_from(terms.steps).map_err(|_| {
@@ -224,55 +239,66 @@ pub fn lattice_value<T: Scalar>(
         state_prices = next_state_prices;
     }
 
-    let final_cashflow = terms.cashflows[terms.steps];
-    let final_nodes = transitions.last().map_or_else(
-        || BTreeSet::from([0]),
-        |layer| {
-            layer
-                .values()
-                .flat_map(|transition| [transition.down, transition.middle, transition.up])
-                .collect::<BTreeSet<_>>()
-        },
-    );
-    let mut values = final_nodes
-        .into_iter()
-        .map(|node| (node, final_cashflow))
-        .collect::<BTreeMap<_, _>>();
-
-    for step in (0..terms.steps).rev() {
-        let mut previous_values = BTreeMap::new();
-        for (node, transition) in &transitions[step] {
-            let expected = [
-                (transition.down, transition.probability_down),
-                (transition.middle, transition.probability_middle),
-                (transition.up, transition.probability_up),
-            ]
-            .into_iter()
-            .try_fold(T::zero(), |total, (destination, probability)| {
-                let value = values.get(&destination).ok_or_else(|| {
-                    QSError::NotFoundErr("Missing Hull-White lattice node value".into())
-                })?;
-                Ok::<T, QSError>(total.add_val(value.mul_val(probability)))
-            })?;
-            let short_rate = shifts[step]
-                .add_val(spacings[step].mul_val(T::scalar(f64::from(*node))))
-                .add_val(spread);
-            let continuation = expected.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
-            let event = terms.calls[step];
-            let mut ex_coupon_value = continuation;
-            if let Some(call_price) = event.call_price {
-                ex_coupon_value = ex_coupon_value.min_val(T::scalar(call_price));
-            }
-            previous_values.insert(*node, ex_coupon_value.add_val(terms.cashflows[step]));
-        }
-        values = previous_values;
-    }
-    values
-        .get(&0)
-        .copied()
-        .ok_or_else(|| QSError::NotFoundErr("Hull-White lattice root is missing".into()))
+    Ok(FittedLattice {
+        time_step,
+        transitions,
+        spacings,
+        shifts,
+    })
 }
 
+impl<T: Scalar> FittedLattice<T> {
+    fn value(&self, terms: &BondEventGrid<T>, spread: T) -> Result<T> {
+        let time_step = self.time_step;
+        let transitions = &self.transitions;
+        let final_cashflow = terms.cashflows[terms.steps];
+        let final_nodes = transitions.last().map_or_else(
+            || BTreeSet::from([0]),
+            |layer| {
+                layer
+                    .values()
+                    .flat_map(|transition| [transition.down, transition.middle, transition.up])
+                    .collect::<BTreeSet<_>>()
+            },
+        );
+        let mut values = final_nodes
+            .into_iter()
+            .map(|node| (node, final_cashflow))
+            .collect::<BTreeMap<_, _>>();
+
+        for step in (0..terms.steps).rev() {
+            let mut previous_values = BTreeMap::new();
+            for (node, transition) in &transitions[step] {
+                let expected = [
+                    (transition.down, transition.probability_down),
+                    (transition.middle, transition.probability_middle),
+                    (transition.up, transition.probability_up),
+                ]
+                .into_iter()
+                .try_fold(T::zero(), |total, (destination, probability)| {
+                    let value = values.get(&destination).ok_or_else(|| {
+                        QSError::NotFoundErr("Missing Hull-White lattice node value".into())
+                    })?;
+                    Ok::<T, QSError>(total.add_val(value.mul_val(probability)))
+                })?;
+                let short_rate = self.shifts[step]
+                    .add_val(self.spacings[step].mul_val(T::scalar(f64::from(*node))))
+                    .add_val(spread);
+                let continuation =
+                    expected.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
+                previous_values.insert(
+                    *node,
+                    terms.calls[step].apply(continuation, terms.cashflows[step]),
+                );
+            }
+            values = previous_values;
+        }
+        values
+            .get(&0)
+            .copied()
+            .ok_or_else(|| QSError::NotFoundErr("Hull-White lattice root is missing".into()))
+    }
+}
 impl BondPricingEngine for TreeBasedBondPricer {
     const INSTRUMENT_TYPE: crate::core::pricerconfiguration::InstrumentType =
         crate::core::pricerconfiguration::InstrumentType::SteppedCouponBond;
@@ -319,6 +345,24 @@ impl BondPricingEngine for TreeBasedBondPricer {
             .as_ref()
             .map(|model| model.ad_model(market))
             .transpose()
+    }
+    fn implied_spread(
+        &self,
+        model: &Self::Model<f64>,
+        valuation: &BondValuation<'_, f64>,
+        target: f64,
+    ) -> Result<f64> {
+        let Some(callable) = model else {
+            return solve_spread(target, |spread| discounted_value(valuation, spread));
+        };
+        let terms = callable.events(valuation)?;
+        let lattice = fit_lattice(
+            |time| valuation.curve.discount_factor_from_time(time),
+            &terms,
+            callable.parameters.alpha(),
+            callable.parameters.sigma_schedule(),
+        )?;
+        solve_spread(target, |spread| lattice.value(&terms, spread))
     }
     fn value<T: Scalar>(
         &self,
@@ -1358,15 +1402,23 @@ mod tests {
                 &trade
                     .clone()
                     .with_pricing_anchor(BondPricingAnchor::DirtyPrice(direct_value)),
-                &[Request::OAS],
+                &[Request::Value, Request::OAS, Request::Sensitivities],
                 &provider,
             )
             .unwrap_or_else(|error| panic!("OAS solve: {error}"));
+        assert!((implied_results.price().unwrap_or_default() - direct_value).abs() < 1e-9);
         assert!((implied_results.oas().unwrap_or_default() - oas).abs() < 1.0e-9);
 
         let risk = results
             .sensitivities()
             .unwrap_or_else(|| panic!("callable sensitivity result"));
+        let implied_risk = implied_results
+            .sensitivities()
+            .unwrap_or_else(|| panic!("missing implied risk"));
+        assert_eq!(risk.instrument_keys(), implied_risk.instrument_keys());
+        for (direct_risk, solved_risk) in risk.exposure().iter().zip(implied_risk.exposure()) {
+            assert!((direct_risk - solved_risk).abs() < 1e-7);
+        }
         let oas_risk = risk
             .instrument_keys()
             .iter()

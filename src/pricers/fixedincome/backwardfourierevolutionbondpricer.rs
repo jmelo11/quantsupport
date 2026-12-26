@@ -222,11 +222,8 @@ pub fn backward_fourier_value<T: Scalar>(
             let expectation =
                 interpolate_uniform(&evolved, lower, spacing, state.mul_val(T::scalar(decay)));
             let short_rate = shifts[step].add_val(*state).add_val(spread);
-            let mut value = expectation.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
-            if let Some(call_price) = event.call_price {
-                value = value.min_val(T::scalar(call_price));
-            }
-            previous.push(value.add_val(cashflow));
+            let continuation = expectation.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
+            previous.push(event.apply(continuation, cashflow));
         }
         values = previous;
     }
