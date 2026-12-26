@@ -901,7 +901,7 @@ mod tests {
                 .bootstrap(&selector, Level::Mid)?;
         let date = Date::new(2025, 6, 1);
         let time = DayCounter::Actual360.year_fraction(rd(), date);
-        let expected = (-0.0075 * time).exp() / (1.0 + 0.05 * time);
+        let expected = (-0.0075 * time).exp() / 0.05f64.mul_add(time, 1.0);
         assert!(
             (curves[&funding_index]
                 .curve()
@@ -912,7 +912,12 @@ mod tests {
                 < 1e-12
         );
         assert!(
-            (curves[&nested_index].curve().discount_factor(date)?.value() - expected.powi(2)).abs()
+            expected
+                .mul_add(
+                    -expected,
+                    curves[&nested_index].curve().discount_factor(date)?.value()
+                )
+                .abs()
                 < 1e-12
         );
         Ok(())
@@ -1058,14 +1063,15 @@ mod tests {
                 // One fixed payment vs quarterly floating coupons. All dates
                 // are market pillars, so this recursion has no interpolation.
                 let overnight_accrual = DayCounter::Actual360.year_fraction(reference, date);
-                let discount = 1.0 / (1.0 + overnight_rate * overnight_accrual);
+                let discount = 1.0 / f64::mul_add(overnight_rate, overnight_accrual, 1.0);
                 let fixed_accrual = fixed_day_counter.year_fraction(reference, date);
-                let expected = previous / (1.0 + rate * fixed_accrual - floating_pv / discount);
+                let expected =
+                    previous / (f64::mul_add(rate, fixed_accrual, 1.0) - floating_pv / discount);
                 assert!(
                     (curve.discount_factor(date)?.value() - expected).abs() < 1e-11,
                     "{suffix} fixed convention at {date}"
                 );
-                floating_pv += (previous / expected - 1.0) * discount;
+                floating_pv = (previous / expected - 1.0).mul_add(discount, floating_pv);
                 previous = expected;
             }
         }
@@ -1073,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn ois_bootstrap_recovers_discount_growth_with_different_day_counts() {
+    fn ois_bootstrap_recovers_discount_growth_with_different_day_counts() -> crate::TestResult {
         use crate::prelude::{CashflowType, MakeOvernightIndexSwap, Period};
 
         let reference = Date::new(2026, 10, 8);
@@ -1085,11 +1091,10 @@ mod tests {
             let swap = MakeOvernightIndexSwap::<f64>::new(
                 MarketIndex::SOFR,
                 reference,
-                Period::from_str(tenor).unwrap(),
+                Period::from_str(tenor)?,
                 0.0,
             )
-            .build()
-            .unwrap();
+            .build()?;
             let annuity: f64 = swap
                 .fixed_leg()
                 .cashflows()
@@ -1128,15 +1133,15 @@ mod tests {
             true,
             identifiers,
         );
-        config.resolve(&selector, Level::Mid, None).unwrap();
+        config.resolve(&selector, Level::Mid, None)?;
         let dates = config.pillar_dates();
         let curves = MultiCurveBootstrapper::new(vec![config], default_policy())
-            .bootstrap(&selector, Level::Mid)
-            .unwrap();
+            .bootstrap(&selector, Level::Mid)?;
         let curve = curves[&MarketIndex::SOFR].curve();
         for date in dates {
-            assert!((curve.discount_factor(date).unwrap().value() - discount(date)).abs() < 1e-10);
+            assert!((curve.discount_factor(date)?.value() - discount(date)).abs() < 1e-10);
         }
+        Ok(())
     }
 
     #[test]
@@ -1231,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_result_has_ift_sensitivities() -> Result<()> {
+    fn bootstrap_result_has_ift_sensitivities() -> crate::TestResult {
         let mut selector = MapSelector::new(rd());
         selector.add("FixedRateDeposit_USD_SOFR_3M", 0.05);
         selector.add("OIS_USD_SOFR_1Y", 0.048);
@@ -1255,7 +1260,7 @@ mod tests {
         let ift = curve.ift_sensitivities();
         assert!(ift.is_some(), "IFT sensitivities should be present");
 
-        let sens = ift.unwrap();
+        let sens = ift.ok_or("missing ift")?;
         assert_eq!(sens.len(), 2, "Should have 2 pillar rows");
         assert_eq!(sens[0].len(), 2, "Should have 2 quote columns");
         Ok(())
@@ -1321,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_fx_forward_cross_currency_missing_fx() -> Result<()> {
+    fn bootstrap_fx_forward_cross_currency_missing_fx() {
         let mut selector = MapSelector::new(rd());
         // USD SOFR curve
         selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
@@ -1354,7 +1359,6 @@ mod tests {
         let bootstrapper =
             MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy());
         assert!(bootstrapper.bootstrap(&selector, Level::Mid).is_err());
-        Ok(())
     }
 
     #[test]
@@ -1447,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_reprices_inputs() -> Result<()> {
+    fn bootstrap_reprices_inputs() -> crate::TestResult {
         let mut selector = MapSelector::new(rd());
         let rates = [
             ("FixedRateDeposit_USD_SOFR_3M", 0.05),
@@ -1474,7 +1478,7 @@ mod tests {
         let curve = elem.curve();
         let nodes = curve.nodes();
         assert!(nodes.is_some(), "Nodes should be available");
-        let nodes = nodes.unwrap();
+        let nodes = nodes.ok_or("missing nodes")?;
         // reference_date + 3 pillars = 4 nodes
         assert_eq!(nodes.len(), 4);
         // All DFs should be in (0, 1) for positive rates.

@@ -518,12 +518,12 @@ mod tests {
     }
 
     /// Builds flat discount curves for both currencies plus an FX spot store.
-    fn setup_fx_forward_market_data(
+    fn fx_forward_market(
         trade_date: Date,
         spot: f64,
         base_rate: f64,
         quote_rate: f64,
-    ) -> Result<MarketData> {
+    ) -> SimpleMarketDataProvider {
         let base_curve = FlatForwardTermStructure::new(
             trade_date,
             Recorded::from(base_rate),
@@ -550,21 +550,22 @@ mod tests {
         let mut fx_store = FxStore::new();
         fx_store.add_fx_rate(BASE_CCY, QUOTE_CCY, Recorded::new(spot));
 
-        Ok(MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store))
+        SimpleMarketDataProvider {
+            evaluation_date: trade_date,
+            market_data: MarketData::new(HashMap::new(), constructed_elements)
+                .with_fx_store(fx_store),
+        }
     }
 
-    /// Evaluates an FX forward with the given strike/spot, returning results.
+    /// Price a deliverable EUR/USD forward in the supplied spot and discount market.
     fn evaluate_fx_forward(
-        trade_date: Date,
+        provider: &SimpleMarketDataProvider,
         delivery_date: Date,
-        spot: f64,
         strike: f64,
         notional: f64,
-        base_rate: f64,
-        quote_rate: f64,
         requests: &[Request],
     ) -> Result<EvaluationResults> {
-        let market_data = setup_fx_forward_market_data(trade_date, spot, base_rate, quote_rate)?;
+        let trade_date = provider.evaluation_date();
         let fx_fwd = MakeFxForward::default()
             .with_identifier("EURUSD-FWD".to_string())
             .with_delivery_date(delivery_date)
@@ -575,17 +576,12 @@ mod tests {
             .build()?;
         let trade = FxForwardTrade::new(fx_fwd, trade_date, notional, Side::LongReceive);
 
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
         let mut pricer = FxForwardPricer::new();
         pricer.set_discount_policy(Box::new(FxDiscountPolicy {
             base_index: base_index(),
             quote_index: quote_index(),
         }));
-        pricer.evaluate(&trade, requests, &provider)
+        pricer.evaluate(&trade, requests, provider)
     }
 
     #[test]
@@ -599,10 +595,7 @@ mod tests {
             .with_quote_currency(QUOTE_CCY)
             .as_deliverable()
             .build()?;
-        let provider = SimpleMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data: setup_fx_forward_market_data(trade_date, 1.1, 0.02, 0.03)?,
-        };
+        let provider = fx_forward_market(trade_date, 1.1, 0.02, 0.03);
         let mut pricer = FxForwardPricer::new();
         pricer.set_discount_policy(Box::new(FxDiscountPolicy {
             base_index: base_index(),
@@ -682,13 +675,10 @@ mod tests {
         let (spot, base_rate, quote_rate) = (1.10, 0.03, 0.05);
 
         let results = evaluate_fx_forward(
-            trade_date,
+            &fx_forward_market(trade_date, spot, base_rate, quote_rate),
             delivery_date,
-            spot,
             1.10,
             1_000_000.0,
-            base_rate,
-            quote_rate,
             &[Request::FairRate(0)],
         )?;
         let fair = results
@@ -718,13 +708,10 @@ mod tests {
         let fair = spot * df_base / df_quote;
 
         let results = evaluate_fx_forward(
-            trade_date,
+            &fx_forward_market(trade_date, spot, base_rate, quote_rate),
             delivery_date,
-            spot,
             fair,
             notional,
-            base_rate,
-            quote_rate,
             &[Request::Value],
         )?;
         let npv = results
@@ -753,13 +740,10 @@ mod tests {
         let mut npvs = Vec::new();
         for strike in strikes {
             let results = evaluate_fx_forward(
-                trade_date,
+                &fx_forward_market(trade_date, spot, base_rate, quote_rate),
                 delivery_date,
-                spot,
                 strike,
                 notional,
-                base_rate,
-                quote_rate,
                 &[Request::Value],
             )?;
             let npv = results
@@ -798,13 +782,10 @@ mod tests {
 
         for strike in [1.00, 1.10, 1.20] {
             let results = evaluate_fx_forward(
-                trade_date,
+                &fx_forward_market(trade_date, spot, base_rate, quote_rate),
                 delivery_date,
-                spot,
                 strike,
                 notional,
-                base_rate,
-                quote_rate,
                 &[Request::Value, Request::Sensitivities],
             )?;
             let sensitivities = results
@@ -818,15 +799,12 @@ mod tests {
                 .map(|(_, exposure)| exposure)
                 .ok_or_else(|| QSError::NotFoundErr("FX spot sensitivity not found".into()))?;
 
-            let npv_at = |s: f64| -> Result<f64> {
+            let npv_at = |shifted_spot: f64| -> Result<f64> {
                 evaluate_fx_forward(
-                    trade_date,
+                    &fx_forward_market(trade_date, shifted_spot, base_rate, quote_rate),
                     delivery_date,
-                    s,
                     strike,
                     notional,
-                    base_rate,
-                    quote_rate,
                     &[Request::Value],
                 )?
                 .price()

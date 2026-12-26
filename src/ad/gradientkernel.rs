@@ -416,9 +416,9 @@ mod tests {
         let mut gradient = [0.0];
         kernel.execute(&[2.0, 3.0], &mut gradient)?;
         let decay = 0.999_f64.powi(2500);
-        assert!((gradient[0] - (decay + 3.0 * (1.0 - decay))).abs() < 1e-10);
+        assert!((gradient[0] - 3.0f64.mul_add(1.0 - decay, decay)).abs() < 1e-10);
         kernel.execute(&[4.0, 5.0], &mut gradient)?;
-        assert!((gradient[0] - (decay + 5.0 * (1.0 - decay))).abs() < 1e-10);
+        assert!((gradient[0] - 5.0f64.mul_add(1.0 - decay, decay)).abs() < 1e-10);
         Ok(())
     }
 }

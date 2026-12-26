@@ -253,28 +253,31 @@ mod tests {
     }
 
     #[test]
-    fn test_same_currency() {
+    fn test_same_currency() -> crate::TestResult {
         let store = FxStore::new();
-        let rate = store.get_fx_rate(USD, USD).unwrap();
+        let rate = store.get_fx_rate(USD, USD)?;
         assert!((rate.value() - 1.0).abs() < f64::EPSILON);
+        Ok(())
     }
 
     #[test]
-    fn test_direct_rate() {
+    fn test_direct_rate() -> crate::TestResult {
         let mut store = FxStore::new();
         store.add_fx_rate(USD, EUR, Recorded::from(0.85));
 
-        let rate = store.get_fx_rate(USD, EUR).unwrap();
+        let rate = store.get_fx_rate(USD, EUR)?;
         assert!((rate.value() - 0.85).abs() < f64::EPSILON);
+        Ok(())
     }
 
     #[test]
-    fn test_inverse_rate() {
+    fn test_inverse_rate() -> crate::TestResult {
         let mut store = FxStore::new();
         store.add_fx_rate(USD, EUR, Recorded::from(0.85));
 
-        let rate = store.get_fx_rate(EUR, USD).unwrap();
+        let rate = store.get_fx_rate(EUR, USD)?;
         assert!((rate.value() - 1.0 / 0.85).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
@@ -284,16 +287,17 @@ mod tests {
     }
 
     #[test]
-    fn test_triangulation() {
+    fn test_triangulation() -> crate::TestResult {
         let mut store = FxStore::new();
         store.add_fx_rate(CLP, USD, Recorded::from(800.0));
         store.add_fx_rate(USD, EUR, Recorded::from(1.1));
 
-        let clp_eur = store.get_fx_rate(CLP, EUR).unwrap();
-        assert!((clp_eur.value() - 1.1 * 800.0).abs() < 1e-6);
+        let clp_eur = store.get_fx_rate(CLP, EUR)?;
+        assert!(1.1f64.mul_add(-800.0, clp_eur.value()).abs() < 1e-6);
 
-        let eur_clp = store.get_fx_rate(EUR, CLP).unwrap();
+        let eur_clp = store.get_fx_rate(EUR, CLP)?;
         assert!((eur_clp.value() - 1.0 / (1.1 * 800.0)).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]

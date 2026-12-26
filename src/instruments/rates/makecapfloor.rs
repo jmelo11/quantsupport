@@ -384,16 +384,17 @@ mod tests {
     }
 
     #[test]
-    fn test_build_capfloor_success() {
+    fn test_build_capfloor_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected cap/floor build to succeed");
 
-        let capfloor = result.unwrap();
+        let capfloor = result?;
         assert_eq!(capfloor.identifier(), "capfloor_test");
         assert_eq!(capfloor.currency(), Currency::USD);
         assert_eq!(capfloor.market_index(), MarketIndex::SOFR);
         assert_eq!(capfloor.strike(), Strike::Absolute(0.03));
         assert!(!capfloor.caplet_floorlets().is_empty());
+        Ok(())
     }
 
     #[test]

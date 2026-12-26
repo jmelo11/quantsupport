@@ -397,17 +397,18 @@ mod tests {
     }
 
     #[test]
-    fn test_build_basis_swap_success() {
+    fn test_build_basis_swap_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected basis swap build to succeed");
 
-        let swap = result.unwrap();
+        let swap = result?;
         assert_eq!(swap.identifier(), "basis_swap_test");
         assert_eq!(swap.currency(), Currency::USD);
         assert_eq!(swap.pay_forward_index(), MarketIndex::SOFR);
         assert_eq!(swap.receive_forward_index(), MarketIndex::TermSOFR3m);
         assert!(!swap.pay_leg().cashflows().is_empty());
         assert!(!swap.receive_leg().cashflows().is_empty());
+        Ok(())
     }
 
     #[test]

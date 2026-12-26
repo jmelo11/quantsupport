@@ -495,11 +495,13 @@ pub(super) mod test_support {
             .year_fraction(coupon.start_accrual_date(), coupon.end_accrual_date());
         let rate = forward(coupon);
         let deviation = BLACK_VOL * time_to_fixing.sqrt();
-        let d1 = (rate / strike).ln() / deviation + 0.5 * deviation;
+        let d1 = 0.5f64.mul_add(deviation, (rate / strike).ln() / deviation);
         let d2 = d1 - deviation;
         let premium = match coupon.payoff_type() {
-            CapletFloorletType::Caplet => rate * d1.norm_cdf() - strike * d2.norm_cdf(),
-            CapletFloorletType::Floorlet => strike * (-d2).norm_cdf() - rate * (-d1).norm_cdf(),
+            CapletFloorletType::Caplet => strike.mul_add(-d2.norm_cdf(), rate * d1.norm_cdf()),
+            CapletFloorletType::Floorlet => {
+                rate.mul_add(-(-d1).norm_cdf(), strike * (-d2).norm_cdf())
+            }
         };
         let density = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
         let scale = NOTIONAL_USD * accrual * discount(coupon.payment_date());
@@ -509,17 +511,19 @@ pub(super) mod test_support {
         )
     }
 
-    fn sensitivity(results: &EvaluationResults, label: &str) -> f64 {
-        let risk = results.sensitivities().unwrap();
+    fn sensitivity(results: &EvaluationResults, label: &str) -> Result<f64> {
+        let risk = results
+            .sensitivities()
+            .ok_or_else(|| QSError::ValueNotSetErr("optionlet sensitivities".into()))?;
         assert_eq!(risk.instrument_keys().len(), risk.exposure().len());
         risk.instrument_keys()
             .iter()
             .zip(risk.exposure())
             .find_map(|(name, value)| (name == label).then_some(*value))
-            .unwrap_or_else(|| panic!("missing sensitivity for {label}"))
+            .ok_or_else(|| QSError::NotFoundErr(format!("sensitivity for {label}")))
     }
 
-    pub fn parallel_vega(results: &EvaluationResults) -> f64 {
+    pub fn parallel_vega(results: &EvaluationResults) -> Result<f64> {
         VOL_LABELS
             .iter()
             .map(|label| sensitivity(results, label))
@@ -537,12 +541,12 @@ pub(super) mod test_support {
             &[Request::Value, Request::Sensitivities],
             &market(SIMPLE_RATE),
         )?;
-        let derivative = sensitivity(&results, "discount_rate");
-        let price_at = |rate| -> Result<f64> {
-            Ok(engine
+        let derivative = sensitivity(&results, "discount_rate")?;
+        let price_at = |rate| {
+            engine
                 .evaluate(trade, &[Request::Value], &market(rate))?
                 .price()
-                .unwrap())
+                .ok_or_else(|| QSError::ValueNotSetErr("optionlet price".into()))
         };
         let bump = 1e-5;
         let central =

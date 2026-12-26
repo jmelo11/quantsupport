@@ -84,12 +84,12 @@ mod tests {
         BilinearPoint {
             x,
             y,
-            value: 1.0 + 2.0 * x + 3.0 * y + 4.0 * x * y,
+            value: [1.0, 2.0 * x, 3.0 * y, 4.0 * x * y].into_iter().sum(),
         }
     }
 
     #[test]
-    fn bilinear_reproduces_nodes_edges_and_cross_terms() {
+    fn bilinear_reproduces_nodes_edges_and_cross_terms() -> crate::TestResult {
         let points = vec![
             point(0.0, 0.0),
             point(0.0, 1.0),
@@ -98,21 +98,22 @@ mod tests {
         ];
         for x in [0.0, 0.25, 1.0] {
             for y in [0.0, 0.75, 1.0] {
-                let actual =
-                    BilinearInterpolator::interpolate(x, y, points.clone()).expect("in-grid query");
+                let actual = BilinearInterpolator::interpolate(x, y, points.clone())
+                    .ok_or("in-grid query")?;
                 assert!((actual - point(x, y).value).abs() < 1e-12);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn bilinear_supports_singleton_axes_and_flat_extrapolation() {
+    fn bilinear_supports_singleton_axes_and_flat_extrapolation() -> crate::TestResult {
         for (x, y, points, expected) in [
             (0.0, 0.5, vec![point(0.0, 0.0), point(0.0, 1.0)], 2.5),
             (0.5, 0.0, vec![point(0.0, 0.0), point(1.0, 0.0)], 2.0),
             (0.0, 0.0, vec![point(0.0, 0.0)], 1.0),
         ] {
-            let actual = BilinearInterpolator::interpolate(x, y, points).expect("singleton axes");
+            let actual = BilinearInterpolator::interpolate(x, y, points).ok_or("singleton axes")?;
             assert!((actual - expected).abs() < 1e-12);
         }
         let points = vec![point(0.0, 0.0), point(0.0, 1.0)];
@@ -123,12 +124,13 @@ mod tests {
             points,
             ExtrapolationPolicy::Flat,
         )
-        .expect("flat singleton axis");
+        .ok_or("flat singleton axis")?;
         assert!((actual - 2.5).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
-    fn bilinear_interpolates_sparse_smiles_and_exact_nodes() {
+    fn bilinear_interpolates_sparse_smiles_and_exact_nodes() -> crate::TestResult {
         let points = vec![
             point(0.0, 0.0),
             point(0.0, 2.0),
@@ -136,7 +138,7 @@ mod tests {
             point(1.0, 3.0),
         ];
         let actual = BilinearInterpolator::interpolate(0.5, 1.5, points.clone())
-            .expect("overlapping sparse smiles");
+            .ok_or("overlapping sparse smiles")?;
         assert!((actual - point(0.5, 1.5).value).abs() < 1e-12);
         for node in &points {
             assert_eq!(
@@ -151,8 +153,9 @@ mod tests {
             points,
             ExtrapolationPolicy::Flat,
         )
-        .expect("flat extrapolation within each smile");
+        .ok_or("flat extrapolation within each smile")?;
         assert!((actual - 15.5).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
@@ -186,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn bilinear_interpolates_center() {
+    fn bilinear_interpolates_center() -> crate::TestResult {
         let points = vec![
             BilinearPoint {
                 x: 0.0,
@@ -210,7 +213,8 @@ mod tests {
             },
         ];
         let out =
-            BilinearInterpolator::interpolate(0.5, 0.5, points).expect("center interpolation");
+            BilinearInterpolator::interpolate(0.5, 0.5, points).ok_or("center interpolation")?;
         assert!((out.value() - 2.5).abs() < 1e-12);
+        Ok(())
     }
 }

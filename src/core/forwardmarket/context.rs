@@ -362,17 +362,17 @@ mod tests {
         assert!(!details.is_empty());
         for (quote, value) in details.iter().zip(values) {
             let identifier = quote.identifier();
-            let quoted = Fixture::mid(&future, &identifier)?;
+            let market_mid = Fixture::mid(&future, &identifier)?;
             assert!(
-                (value - quoted).abs() < 1e-9,
-                "{identifier}: {value} vs {quoted}"
+                (value - market_mid).abs() < 1e-9,
+                "{identifier}: {value} vs {market_mid}"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn constant_tenor_volatility_and_credit_rebuild() -> Result<()> {
+    fn constant_tenor_volatility_and_credit_rebuild() -> crate::TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let vol = "CapletFloorlet_USD_TermSOFR3m_3M_1Y_Absolute_0.040_Straddle_Black";
@@ -413,7 +413,7 @@ mod tests {
         let credit = future
             .constructed_elements()
             .credit_curve(&MarketIndex::Credit("ACME".into()))
-            .unwrap();
+            .ok_or("missing ACME credit curve")?;
         assert_eq!(credit.curve().reference_date(), future.evaluation_date());
         assert!(
             (credit
@@ -439,7 +439,7 @@ mod tests {
             let implied = CdsPricer::new()
                 .evaluate(&trade, &[Request::FairRate(0)], &future)?
                 .fair_rate()
-                .expect("implied CDS par spread");
+                .ok_or("implied CDS par spread")?;
             let target = Fixture::mid(&future, id)?;
             assert!(
                 (implied - target).abs() < 1e-8,
@@ -450,21 +450,24 @@ mod tests {
     }
 
     #[test]
-    fn configuration_and_generated_snapshot_round_trip() -> Result<()> {
+    fn configuration_and_generated_snapshot_round_trip() -> crate::TestResult {
         let source = Fixture::context()?;
         let config = ForwardMarketConfiguration::new(source.evaluation_date() + 30)
             .with_curve_override(MarketIndex::Equity("AAPL".into()), CurveRoll::ConstantTenor);
-        let encoded = serde_json::to_string(&config).unwrap();
-        let decoded = serde_json::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&config)?;
+        let decoded = serde_json::from_str(&encoded)?;
         let future = source.advance_to(&decoded)?;
         let timestamp = "2026-01-05T12:00:00Z".parse::<DateTime>()?;
         let snapshot = MarketSnapshot::from_context(timestamp, &future)?;
-        let json = serde_json::to_string(&snapshot).unwrap();
-        let restored: MarketSnapshot = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&snapshot)?;
+        let restored: MarketSnapshot = serde_json::from_str(&json)?;
         let rebuilt = restored.pricing_context(future.fixing_store().clone(), Level::Mid);
         assert_eq!(rebuilt.evaluation_date(), future.evaluation_date());
         assert_eq!(
-            rebuilt.market_advancement_details().unwrap().source_date,
+            rebuilt
+                .market_advancement_details()
+                .ok_or("missing market advancement details")?
+                .source_date,
             source.evaluation_date()
         );
         let date = future.evaluation_date() + Period::new(1, TimeUnit::Years);
@@ -594,11 +597,13 @@ mod tests {
         assert!((spot - expected_fx).abs() < 1e-12);
         assert!((future.fixing_store().fixing(&pair, horizon)? - spot).abs() < 1e-12);
 
-        let serialized = serde_json::to_string(future.fixing_store()).expect("serialize fixings");
-        let restored: FixingStore = serde_json::from_str(&serialized).expect("restore fixings");
+        let serialized = serde_json::to_string(future.fixing_store())
+            .map_err(|error| QSError::SerializationErr(error.to_string()))?;
+        let restored: FixingStore = serde_json::from_str(&serialized)
+            .map_err(|error| QSError::DeserializationErr(error.to_string()))?;
         let inverse = MarketIndex::FxPair(FxPair::new(Currency::USD, Currency::EUR)?);
         assert!((restored.fixing(index, horizon)? - equity).abs() < 1e-12);
-        assert!((restored.fixing(&inverse, horizon)? * spot - 1.0).abs() < 1e-12);
+        assert!(f64::mul_add(restored.fixing(&inverse, horizon)?, spot, -1.0).abs() < 1e-12);
         Ok(())
     }
 
@@ -647,7 +652,7 @@ mod tests {
             let value = pricer
                 .evaluate(&trade, &[Request::Value, Request::Sensitivities], future)?
                 .price()
-                .expect("fixed NDF value");
+                .ok_or_else(|| QSError::NotFoundErr("fixed NDF value".into()))?;
             let expected = if settlement == Currency::USD {
                 (realized - 1.05) * usd
             } else {
@@ -682,7 +687,7 @@ mod tests {
         let actual = BlackEuropeanOptionPricer::new()
             .evaluate(&trade, &[Request::Value, Request::Sensitivities], future)?
             .price()
-            .expect("equity option value");
+            .ok_or_else(|| QSError::NotFoundErr("equity option value".into()))?;
         let time = DayCounter::Actual365.year_fraction(horizon, expiry);
         let forward = spot * (0.03 * time).exp();
         let expected = (-0.04 * time).exp()
@@ -696,7 +701,7 @@ mod tests {
         let replay = BlackEuropeanOptionPricer::new()
             .evaluate(&trade, &[Request::Value], &restored)?
             .price()
-            .expect("equity option value");
+            .ok_or_else(|| QSError::NotFoundErr("equity option value".into()))?;
         assert!((replay - actual).abs() < 1e-12);
         Ok(())
     }
@@ -743,7 +748,7 @@ mod tests {
         Recording::start();
         let mut input = Recorded::new(2.0);
         input.register_input();
-        let output: Recorded = (input * input).into();
+        let output: Recorded = input * input;
         let _future = source.advance_to(&config)?;
         output.differentiate()?;
         assert!((input.derivative()?.value() - 4.0).abs() < 1e-12);
@@ -751,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_but_unpaid_caplets_use_generated_observations_in_both_models() -> Result<()> {
+    fn fixed_but_unpaid_caplets_use_generated_observations_in_both_models() -> crate::TestResult {
         let base = Fixture::context()?;
         let today = base.evaluation_date();
         let mut quotes = QuoteStore::new(today);
@@ -809,7 +814,7 @@ mod tests {
         let factor = market
             .constructed_elements()
             .discount_curve(&MarketIndex::TermSOFR3m)
-            .unwrap()
+            .ok_or("missing discount curve")?
             .curve()
             .discount_factor(end)?
             .value();
@@ -821,11 +826,11 @@ mod tests {
             ClosedFormBlackCapletPricer::new()
                 .evaluate(&trade, &[Request::Value, Request::Sensitivities], &future)?
                 .price()
-                .unwrap(),
+                .ok_or("missing price")?,
             ClosedFormHullWhiteCapletPricer::new(0.1, 0.01)
                 .evaluate(&trade, &[Request::Value, Request::Sensitivities], &future)?
                 .price()
-                .unwrap(),
+                .ok_or("missing price")?,
         ] {
             assert!(
                 (value - expected).abs() < 1e-9,
@@ -836,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_variance_is_an_explicit_validated_convention() -> Result<()> {
+    fn forward_variance_is_an_explicit_validated_convention() -> crate::TestResult {
         let base = Fixture::context()?;
         let mut quotes = base.quote_store().clone();
         let ids = [
@@ -869,14 +874,15 @@ mod tests {
             .with_quote_store(inverted)
             .advance_to(&config)
             .err()
-            .unwrap()
+            .ok_or("expected an error")?
             .to_string();
         assert!(error.contains("Negative forward variance"), "{error}");
         Ok(())
     }
 
     #[test]
-    fn dated_futures_require_explicit_replacement_and_retarget_configurations() -> Result<()> {
+    fn dated_futures_require_explicit_replacement_and_retarget_configurations() -> crate::TestResult
+    {
         let today = Date::new(2026, 1, 5);
         let mut quotes = QuoteStore::new(today);
         for (id, value) in [("OIS_USD_SOFR_1M", 0.025), ("Future_USD_SOFR_M6", 97.0)] {
@@ -893,7 +899,11 @@ mod tests {
                 ids,
             )]);
         let config = ForwardMarketConfiguration::new(Date::new(2026, 11, 2));
-        let error = source.advance_to(&config).err().unwrap().to_string();
+        let error = source
+            .advance_to(&config)
+            .err()
+            .ok_or("expected an error")?
+            .to_string();
         assert!(error.contains("replacement contract"), "{error}");
         let mut future = source.advance_to(
             &config.with_quote_replacement("Future_USD_SOFR_M6", "Future_USD_SOFR_H7".parse()?),
@@ -935,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn cubes_and_simulations_rebuild_on_the_horizon_date_grid() -> Result<()> {
+    fn cubes_and_simulations_rebuild_on_the_horizon_date_grid() -> crate::TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let id = "Swaption_USD_SOFR_1Y_5Y_ATM_Black";
@@ -952,8 +962,7 @@ mod tests {
             "seed": 42,
             "horizon": "1Y",
             "frequency": "Monthly"
-        }))
-        .expect("monthly Hull-White simulation");
+        }))?;
         source = source
             .with_quote_store(quotes)
             .with_volatility_cube_configurations(vec![VolatilityCubeConfiguration::new(
@@ -988,7 +997,7 @@ mod tests {
         let cube = future
             .constructed_elements()
             .volatility_cube(&MarketIndex::SOFR)
-            .unwrap()
+            .ok_or("missing volatility cube")?
             .cube();
         assert_eq!(cube.reference_date(), horizon);
         assert!(
@@ -1007,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn component_curve_advancement_retains_native_pillar_derivatives() -> Result<()> {
+    fn component_curve_advancement_retains_native_pillar_derivatives() -> crate::TestResult {
         let base = Fixture::context()?;
         let mut source = base.clone();
         source.initialize()?;
@@ -1017,7 +1026,7 @@ mod tests {
         let mut advanced = source
             .constructed_elements()
             .discount_curve(&MarketIndex::SOFR)
-            .unwrap()
+            .ok_or("missing discount curve")?
             .advance_in_time(&config, &ForwardMarketSource::new(&source))?;
         Recording::clear();
         Recording::start();
@@ -1027,18 +1036,20 @@ mod tests {
         let derivative = advanced
             .curve()
             .pillars()
-            .unwrap()
+            .ok_or("missing pillars")?
             .iter()
             .find(|(label, _)| label == "ZeroRate_USD_SOFR_1Y")
-            .unwrap()
+            .ok_or("missing SOFR pillar")?
             .1
             .derivative()?
             .value();
         Recording::stop();
         Recording::clear();
-        let evaluate = |bump| -> Result<f64> {
+        let evaluate = |bump| -> crate::TestResult<f64> {
             let mut quotes = base.quote_store().clone();
-            let original = quotes.quote("ZeroRate_USD_SOFR_1Y").unwrap();
+            let original = quotes
+                .quote("ZeroRate_USD_SOFR_1Y")
+                .ok_or("missing quote")?;
             let quote = Quote::new(
                 original.details().clone(),
                 QuoteLevels::with_mid(0.03 + bump),
@@ -1059,7 +1070,8 @@ mod tests {
     }
 
     #[test]
-    fn composites_follow_advanced_components_or_an_explicit_independent_override() -> Result<()> {
+    fn composites_follow_advanced_components_or_an_explicit_independent_override(
+    ) -> crate::TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let spread = MarketIndex::Other("SPREAD".into());
@@ -1105,21 +1117,21 @@ mod tests {
             let factor = future
                 .constructed_elements()
                 .discount_curve(&funding)
-                .unwrap()
+                .ok_or("missing discount curve")?
                 .curve()
                 .discount_factor(horizon + Period::new(3, TimeUnit::Years))?
                 .value();
-            let quoted = Fixture::mid(&future, quote_id)?;
+            let market_mid = Fixture::mid(&future, quote_id)?;
             assert!(
-                (factor - quoted).abs() < 1e-12,
-                "composite {factor} quote {quoted}"
+                (factor - market_mid).abs() < 1e-12,
+                "composite {factor} quote {market_mid}"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn bond_forward_quote_matches_source_discounted_future_cashflows() -> Result<()> {
+    fn bond_forward_quote_matches_source_discounted_future_cashflows() -> crate::TestResult {
         let base = Fixture::context()?;
         let mut quotes = base.quote_store().clone();
         let id = "FixedRateBond_USD_SOFR_2Y_Annual_0.04_AnchorPrice";
@@ -1128,7 +1140,7 @@ mod tests {
         let future = source.advance_to(&ForwardMarketConfiguration::new(
             source.evaluation_date() + 180,
         ))?;
-        let quote = future.quote_store().quote(id).unwrap();
+        let quote = future.quote_store().quote(id).ok_or("missing quote")?;
         let built = quote.build_instrument(future.evaluation_date(), Level::Mid, None)?;
         let CalibrationInstrumentType::FixedRateBond(bond, _) = built else {
             panic!("Expected a calibration bond")
@@ -1144,23 +1156,29 @@ mod tests {
                     settlement = Some(flow.payment_date());
                 }
                 CashflowType::Redemption(flow) => {
-                    pv += flow.amount()?
-                        * original_curve
+                    pv = f64::mul_add(
+                        flow.amount()?,
+                        original_curve
                             .curve()
                             .discount_factor(flow.payment_date())?
-                            .value()
+                            .value(),
+                        pv,
+                    );
                 }
                 CashflowType::FixedRateCoupon(flow) => {
-                    pv += flow.amount()?
-                        * original_curve
+                    pv = f64::mul_add(
+                        flow.amount()?,
+                        original_curve
                             .curve()
                             .discount_factor(flow.payment_date())?
-                            .value()
+                            .value(),
+                        pv,
+                    );
                 }
                 _ => {}
             }
         }
-        let settlement = settlement.unwrap();
+        let settlement = settlement.ok_or("missing settlement")?;
         assert_eq!(settlement, future.evaluation_date());
         let expected = pv * bond.units()
             / (principal * original_curve.curve().discount_factor(settlement)?.value());

@@ -1098,6 +1098,13 @@ impl<'de> Deserialize<'de> for Recorded {
     }
 }
 
+impl From<Recorded> for f64 {
+    /// Extracts a numerical primal under the strict-capture observation rules.
+    fn from(value: Recorded) -> Self {
+        value.value()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,7 +1125,16 @@ mod tests {
     /// Checks rejection of input dependent branches.
     #[test]
     fn rejects_input_dependent_branches() {
-        let result = Graph::trace(&[1.0], |x| if x[0] > 0.0 { x[0] } else { -x[0] });
+        // An explicit Rust branch depends on the observed input. A recorded
+        // scalar operation such as abs() would not exercise this restriction.
+        let result = Graph::trace(&[1.0], |inputs| {
+            let rate = inputs[0];
+            if rate > 0.0 {
+                rate
+            } else {
+                rate * 0.5
+            }
+        });
         assert!(matches!(result, Err(CompileError::DynamicControlFlow)));
     }
 
@@ -1135,12 +1151,5 @@ mod tests {
             x[0]
         });
         assert!(matches!(result, Err(CompileError::DynamicControlFlow)));
-    }
-}
-
-impl From<Recorded> for f64 {
-    /// Extracts a numerical primal under the strict-capture observation rules.
-    fn from(value: Recorded) -> Self {
-        value.value()
     }
 }

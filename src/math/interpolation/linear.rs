@@ -100,30 +100,32 @@ mod tests {
     use super::StaticInterpolate;
 
     #[test]
-    fn linear_interpolation_extends_the_endpoint_segment_only_when_enabled() {
+    fn linear_interpolation_extends_the_endpoint_segment_only_when_enabled() -> crate::TestResult {
         let knots = [0.0, 1.0];
         let values = [0.0, 1.0];
         for query in [-0.5, 0.0, 0.5, 1.0, 1.5] {
-            let extended = LinearInterpolator::interpolate(query, &knots, &values, true).unwrap();
+            let extended = LinearInterpolator::interpolate(query, &knots, &values, true)?;
             assert!((extended - query).abs() < 1e-12);
             let restricted = LinearInterpolator::interpolate(query, &knots, &values, false);
             assert_eq!(restricted.is_ok(), (0.0..=1.0).contains(&query), "{query}");
         }
+        Ok(())
     }
 
     #[test]
-    fn linear_midpoint_gives_both_pillars_equal_weight() {
+    fn linear_midpoint_gives_both_pillars_equal_weight() -> crate::TestResult {
         Recording::start();
         let knots = [Recorded::from(0.0), Recorded::from(1.0)];
         let pillars = [Recorded::new(0.0), Recorded::new(1.0)];
-        let midpoint = LinearInterpolator::interpolate(Recorded::from(0.5), &knots, &pillars, true)
-            .expect("midpoint interpolation");
+        let midpoint =
+            LinearInterpolator::interpolate(Recorded::from(0.5), &knots, &pillars, true)?;
         assert!((midpoint.value() - 0.5).abs() < 1e-12);
-        midpoint.differentiate().expect("midpoint sensitivity");
+        midpoint.differentiate()?;
         for pillar in pillars {
-            let weight = pillar.derivative().expect("pillar weight").value();
+            let weight = pillar.derivative()?.value();
             assert!((weight - 0.5).abs() < 1e-12, "weight {weight}");
         }
         Recording::stop();
+        Ok(())
     }
 }

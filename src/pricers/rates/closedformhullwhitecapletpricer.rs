@@ -230,7 +230,9 @@ mod tests {
             &[Request::Value],
             &flat_market(SIMPLE_RATE),
         )?;
-        Ok(result.price().unwrap())
+        result
+            .price()
+            .ok_or_else(|| QSError::ValueNotSetErr("caplet price".into()))
     }
 
     #[test]
@@ -254,15 +256,23 @@ mod tests {
             SHORT_RATE_VOL,
             &curve,
         )?;
-        assert!((price(CapletFloorletType::Caplet, 0.05)? - NOTIONAL_USD * caplet).abs() < 1e-6);
         assert!(
-            (price(CapletFloorletType::Floorlet, 0.03)? - NOTIONAL_USD * floorlet).abs() < 1e-6
+            NOTIONAL_USD
+                .mul_add(-caplet, price(CapletFloorletType::Caplet, 0.05)?)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            NOTIONAL_USD
+                .mul_add(-floorlet, price(CapletFloorletType::Floorlet, 0.03)?)
+                .abs()
+                < 1e-6
         );
         Ok(())
     }
 
     #[test]
-    fn compounded_index_cannot_be_replicated_by_a_caplet_bond_option() {
+    fn compounded_index_cannot_be_replicated_by_a_caplet_bond_option() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 4, 2);
         let option = CapletFloorlet::new(
@@ -281,15 +291,16 @@ mod tests {
         let error = engine
             .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))
             .err()
-            .unwrap();
+            .ok_or("expected an error")?;
         assert!(
             error.to_string().contains("simple interest index"),
             "{error}"
         );
+        Ok(())
     }
 
     #[test]
-    fn earlier_fixing_shortens_the_option_and_reduces_the_bond_loading() -> Result<()> {
+    fn earlier_fixing_shortens_the_option_and_reduces_the_bond_loading() -> crate::TestResult {
         let fixing = Date::new(2025, 7, 2);
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 4, 2);
@@ -309,25 +320,26 @@ mod tests {
         let actual = engine
             .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
             .price()
-            .unwrap();
+            .ok_or("missing price")?;
 
         // At the money the gross return equals the repayment factor. The
         // option has 181 days to fixing and bonds mature 184 and 274 days later.
         let loading = |days: f64| (1.0 - (-MEAN_REVERSION * days / 360.0).exp()) / MEAN_REVERSION;
         let deviation =
             SHORT_RATE_VOL * (loading(362.0) / 2.0).sqrt() * (loading(274.0) - loading(184.0));
-        let expected = NOTIONAL_USD * discount(start) * (2.0 * (deviation / 2.0).norm_cdf() - 1.0);
+        let expected =
+            NOTIONAL_USD * discount(start) * 2.0f64.mul_add((deviation / 2.0).norm_cdf(), -1.0);
         assert!((actual - expected).abs() < 1e-6);
         Ok(())
     }
 
     #[test]
-    fn delayed_payment_preserves_accrual_and_adjusts_the_forward() -> Result<()> {
+    fn delayed_payment_preserves_accrual_and_adjusts_the_forward() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 4, 2);
         let payment = Date::new(2026, 4, 7);
         let strike = 0.03;
-        let price = |sigma, kind| -> Result<f64> {
+        let price = |sigma, kind| -> crate::TestResult<f64> {
             let option = CapletFloorlet::new(
                 "delayed".into(),
                 MarketIndex::TermSOFR3m,
@@ -344,14 +356,14 @@ mod tests {
             Ok(engine
                 .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
                 .price()
-                .unwrap())
+                .ok_or("missing price")?)
         };
         let gross = discount(start) / discount(end);
         let repayment = 1.0 + strike * 90.0 / 360.0;
         let pv = NOTIONAL_USD * discount(payment);
         for sigma in [0.0, 1e-8] {
             let cap = price(sigma, CapletFloorletType::Caplet)?;
-            assert!((cap - pv * (gross - repayment)).abs() < 1e-6);
+            assert!(pv.mul_add(-(gross - repayment), cap).abs() < 1e-6);
         }
         // The extra bond loading over the five-day lag changes the expected gross rate.
         let loading = |days: f64| (1.0 - (-MEAN_REVERSION * days / 360.0).exp()) / MEAN_REVERSION;
@@ -359,7 +371,11 @@ mod tests {
         let adjustment = (-variance * loading(90.0) * (loading(95.0) - loading(90.0))).exp();
         let cap = price(SHORT_RATE_VOL, CapletFloorletType::Caplet)?;
         let floor = price(SHORT_RATE_VOL, CapletFloorletType::Floorlet)?;
-        assert!((cap - floor - pv * (gross * adjustment - repayment)).abs() < 1e-6);
+        assert!(
+            pv.mul_add(-gross.mul_add(adjustment, -repayment), cap - floor)
+                .abs()
+                < 1e-6
+        );
         Ok(())
     }
 
@@ -381,7 +397,7 @@ mod tests {
         let reset_discount = discount(Date::new(2026, 1, 2));
         let payment_discount = discount(Date::new(2026, 4, 2));
         let repayment = (90.0_f64 / 360.0).mul_add(strike, 1.0);
-        let fra = NOTIONAL_USD * (reset_discount - repayment * payment_discount);
+        let fra = NOTIONAL_USD * f64::mul_add(repayment, -payment_discount, reset_discount);
         assert!((caplet - floorlet - fra).abs() < 1e-6);
         Ok(())
     }

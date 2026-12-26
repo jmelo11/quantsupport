@@ -846,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_reports_independent_and_final_schedule_prices() -> Result<()> {
+    fn calibration_reports_independent_and_final_schedule_prices() -> crate::TestResult {
         let reference_date = Date::new(2026, 1, 15);
         let curve = DiscountTermStructure::<f64>::new(
             vec![reference_date, reference_date + 730],
@@ -888,7 +888,7 @@ mod tests {
         }
         let starts: Vec<_> = model
             .vol_func()
-            .unwrap()
+            .ok_or("missing volatility schedule")?
             .iter()
             .map(|entry| entry.0)
             .collect();
@@ -965,10 +965,12 @@ mod tests {
         let quote_ids = QUOTE_IDS.map(str::to_owned);
         let mut direct = HullWhite::new(0.1, curve);
         direct.calibrate(&quote_ids, quotes, curve, Level::Mid)?;
-        let expected = direct.vol_func().expect("direct calibration schedule");
-        let actual = surface_model
-            .vol_func()
-            .expect("surface calibration schedule");
+        let expected = direct.vol_func().ok_or_else(|| {
+            crate::utils::errors::QSError::NotFoundErr("direct calibration schedule".into())
+        })?;
+        let actual = surface_model.vol_func().ok_or_else(|| {
+            crate::utils::errors::QSError::NotFoundErr("surface calibration schedule".into())
+        })?;
         assert_eq!(expected.len(), QUOTE_IDS.len());
         assert_eq!(actual.len(), expected.len());
         for ((expiry, sigma), (quoted_expiry, quoted_sigma)) in actual.iter().zip(expected.iter()) {
@@ -1083,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_basket_filters_expiry_and_tenor() -> Result<()> {
+    fn calibration_basket_filters_expiry_and_tenor() -> crate::TestResult {
         let (mut quote_store, curve, _) = setup()?;
         let store = smile_store(&mut quote_store, ["6M", "1Y"])?;
         let calibration_basket = CalibrationBasket::all()
@@ -1105,7 +1107,10 @@ mod tests {
         .with_calibration_basket(
             CalibrationBasket::all().with_tenors(vec![Period::new(6, TimeUnit::Months)]),
         );
-        let error = missing_tenor.resolve_instrument_ids(&store).unwrap_err();
+        let error = missing_tenor
+            .resolve_instrument_ids(&store)
+            .err()
+            .ok_or("expected an error")?;
         assert!(matches!(
             error,
             QSError::NotFoundErr(message)
@@ -1137,8 +1142,7 @@ mod tests {
         hw_black.calibrate(&black_ids, &quote_store, &curve, Level::Mid)?;
         let quality = hw_black
             .calibration_quality()
-            .ok_or_else(|| QSError::UnexpectedErr("no quality".into()))?
-            .clone();
+            .ok_or_else(|| QSError::UnexpectedErr("no quality".into()))?;
 
         // Build price-equivalent Normal quotes: invert Bachelier on each
         // record's market price.
@@ -1149,14 +1153,14 @@ mod tests {
             let target = rec.market_price / (df_end * tau);
             let (mut lo, mut hi) = (1e-8_f64, 1.0_f64);
             for _ in 0..200 {
-                let mid = 0.5 * (lo + hi);
+                let mid = f64::midpoint(lo, hi);
                 if bachelier_call(rec.forward_rate, rec.effective_strike, mid, rec.t)? < target {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            let normal_vol = 0.5 * (lo + hi);
+            let normal_vol = f64::midpoint(lo, hi);
 
             let id = rec.identifier.replace("_Black", "_Normal");
             let details = QuoteDetails::from_str(&id)?;

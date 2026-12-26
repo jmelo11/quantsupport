@@ -595,7 +595,7 @@ mod tests {
     use crate::time::enums::TimeUnit;
 
     #[test]
-    fn ois_convention_accessors_preserve_overrides_and_serde() {
+    fn ois_convention_accessors_preserve_overrides_and_serde() -> crate::TestResult {
         let overnight = OvernightCouponConventions::new()
             .with_averaging(OvernightAveraging::Simple)
             .with_lookback_days(2)
@@ -608,11 +608,7 @@ mod tests {
         assert!(overnight.observation_shift());
         assert!(overnight.compound_spread_daily());
 
-        let calendar = MarketIndex::SOFR
-            .rate_index_details()
-            .unwrap()
-            .calendar()
-            .clone();
+        let calendar = MarketIndex::SOFR.rate_index_details()?.calendar();
         let first = Date::new(2027, 1, 4);
         let penultimate = Date::new(2028, 1, 4);
         let forward = Period::new(1, TimeUnit::Months);
@@ -665,9 +661,10 @@ mod tests {
         assert_eq!(conventions.overnight(), &overnight);
         assert!(matches!(conventions.pillar(), OisPillar::CustomDate(date) if date == penultimate));
 
-        let serialized = serde_json::to_value(&conventions).unwrap();
-        let restored: OisConventions = serde_json::from_value(serialized.clone()).unwrap();
-        assert_eq!(serde_json::to_value(restored).unwrap(), serialized);
+        let serialized = serde_json::to_value(&conventions)?;
+        let restored: OisConventions = serde_json::from_value(serialized.clone())?;
+        assert_eq!(serde_json::to_value(restored)?, serialized);
+        Ok(())
     }
 
     #[test]

@@ -155,79 +155,6 @@ impl FixingStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::currencies::currency::Currency;
-
-    #[test]
-    fn clones_share_history_until_an_observation_changes() {
-        let date = Date::new(2026, 1, 15);
-        let mut original = FixingStore::default();
-        original.add_fixing(&MarketIndex::SOFR, date, 0.04);
-        let mut updated = original.clone();
-        assert!(Arc::ptr_eq(&original.values, &updated.values));
-        assert_eq!(updated.remove_fixing(&MarketIndex::SOFR, date + 1), None);
-        assert!(Arc::ptr_eq(&original.values, &updated.values));
-        updated.add_fixing(&MarketIndex::SOFR, date, 0.05);
-        assert!(!Arc::ptr_eq(&original.values, &updated.values));
-        assert_eq!(original.fixing(&MarketIndex::SOFR, date).unwrap(), 0.04);
-        assert_eq!(updated.fixing(&MarketIndex::SOFR, date).unwrap(), 0.05);
-        let mut removed = original.clone();
-        assert_eq!(removed.remove_fixing(&MarketIndex::SOFR, date), Some(0.04));
-        assert!(removed.fixings(&MarketIndex::SOFR).is_err());
-        assert_eq!(original.fixing(&MarketIndex::SOFR, date).unwrap(), 0.04);
-    }
-
-    #[test]
-    fn named_observation_keys_round_trip_with_explicit_types() {
-        let date = Date::new(2026, 1, 15);
-        let mut original = FixingStore::default();
-        let indices = [
-            MarketIndex::Equity("SPX".into()),
-            MarketIndex::Credit("AcmeCorp".into()),
-            MarketIndex::Other("SOFR".into()),
-            MarketIndex::Other("MyCurve".into()),
-            MarketIndex::Collateral(Currency::EUR, Currency::USD),
-        ];
-        for index in &indices {
-            original.add_fixing(index, date, 0.04);
-        }
-        let value = serde_json::to_value(&original).unwrap();
-        assert!(value["values"].get("OTHER:SOFR").is_some());
-        let restored: FixingStore = serde_json::from_value(value).unwrap();
-        for index in indices {
-            assert_eq!(restored.fixing(&index, date).unwrap(), 0.04);
-        }
-    }
-
-    #[test]
-    fn observation_keys_reject_unstructured_or_malformed_indices() {
-        for index in ["MyCurve", "FX:BadPair", "CREDIT:", "OTHER:"] {
-            let value = serde_json::json!({"values": {index: {"2026-01-15": 0.04}}});
-            assert!(
-                serde_json::from_value::<FixingStore>(value).is_err(),
-                "{index}"
-            );
-        }
-    }
-
-    #[test]
-    fn shared_history_preserves_json_and_interpolation_isolation() {
-        let json = r#"{"values":{"SOFR":{"2026-01-15":0.04,"2026-01-17":0.06}}}"#;
-        let original: FixingStore = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            serde_json::to_value(&original).unwrap(),
-            serde_json::from_str::<serde_json::Value>(json).unwrap()
-        );
-        let mut filled = original.clone();
-        filled.fill_missing_fixings(Interpolator::Linear).unwrap();
-        let middle = Date::new(2026, 1, 16);
-        assert!((filled.fixing(&MarketIndex::SOFR, middle).unwrap() - 0.05).abs() < 1e-12);
-        assert!(original.fixing(&MarketIndex::SOFR, middle).is_err());
-    }
-}
-
 // JSON object keys cannot directly serialize parameterized enum variants.
 // Fieldless index keys retain their existing schema; tagged keys round-trip
 // equity, FX, collateral, credit and explicitly named custom indices.
@@ -261,5 +188,81 @@ impl ObservationMapSerde {
             }
         }
         Ok(Arc::new(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::currencies::currency::Currency;
+
+    #[test]
+    fn clones_share_history_until_an_observation_changes() -> crate::TestResult {
+        let date = Date::new(2026, 1, 15);
+        let mut original = FixingStore::default();
+        original.add_fixing(&MarketIndex::SOFR, date, 0.04);
+        let mut updated = original.clone();
+        assert!(Arc::ptr_eq(&original.values, &updated.values));
+        assert_eq!(updated.remove_fixing(&MarketIndex::SOFR, date + 1), None);
+        assert!(Arc::ptr_eq(&original.values, &updated.values));
+        updated.add_fixing(&MarketIndex::SOFR, date, 0.05);
+        assert!(!Arc::ptr_eq(&original.values, &updated.values));
+        assert_eq!(original.fixing(&MarketIndex::SOFR, date)?, 0.04);
+        assert_eq!(updated.fixing(&MarketIndex::SOFR, date)?, 0.05);
+        let mut removed = original.clone();
+        assert_eq!(removed.remove_fixing(&MarketIndex::SOFR, date), Some(0.04));
+        assert!(removed.fixings(&MarketIndex::SOFR).is_err());
+        assert_eq!(original.fixing(&MarketIndex::SOFR, date)?, 0.04);
+        Ok(())
+    }
+
+    #[test]
+    fn named_observation_keys_round_trip_with_explicit_types() -> crate::TestResult {
+        let date = Date::new(2026, 1, 15);
+        let mut original = FixingStore::default();
+        let indices = [
+            MarketIndex::Equity("SPX".into()),
+            MarketIndex::Credit("AcmeCorp".into()),
+            MarketIndex::Other("SOFR".into()),
+            MarketIndex::Other("MyCurve".into()),
+            MarketIndex::Collateral(Currency::EUR, Currency::USD),
+        ];
+        for index in &indices {
+            original.add_fixing(index, date, 0.04);
+        }
+        let value = serde_json::to_value(&original)?;
+        assert!(value["values"].get("OTHER:SOFR").is_some());
+        let restored: FixingStore = serde_json::from_value(value)?;
+        for index in indices {
+            assert_eq!(restored.fixing(&index, date)?, 0.04);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observation_keys_reject_unstructured_or_malformed_indices() {
+        for index in ["MyCurve", "FX:BadPair", "CREDIT:", "OTHER:"] {
+            let value = serde_json::json!({"values": {index: {"2026-01-15": 0.04}}});
+            assert!(
+                serde_json::from_value::<FixingStore>(value).is_err(),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_history_preserves_json_and_interpolation_isolation() -> crate::TestResult {
+        let json = r#"{"values":{"SOFR":{"2026-01-15":0.04,"2026-01-17":0.06}}}"#;
+        let original: FixingStore = serde_json::from_str(json)?;
+        assert_eq!(
+            serde_json::to_value(&original)?,
+            serde_json::from_str::<serde_json::Value>(json)?
+        );
+        let mut filled = original.clone();
+        filled.fill_missing_fixings(Interpolator::Linear)?;
+        let middle = Date::new(2026, 1, 16);
+        assert!((filled.fixing(&MarketIndex::SOFR, middle)? - 0.05).abs() < 1e-12);
+        assert!(original.fixing(&MarketIndex::SOFR, middle).is_err());
+        Ok(())
     }
 }

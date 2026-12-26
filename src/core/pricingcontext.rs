@@ -1145,7 +1145,7 @@ mod tests {
         ]);
         let market = scenario.apply(&context)?;
         let tau = DayCounter::Actual360.year_fraction(reference, date);
-        let expected = base * (-((0.015 + 0.01) * 1.10 - 0.015) * tau).exp();
+        let expected = base * (-f64::mul_add(0.015 + 0.01, 1.10, -0.015) * tau).exp();
         for _ in 0..2 {
             assert!((factor(&market)? - expected).abs() < 1e-12);
             assert_eq!(

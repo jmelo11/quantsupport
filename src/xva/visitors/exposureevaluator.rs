@@ -903,19 +903,17 @@ mod tests {
         Ok(())
     }
 
-    fn make_flat_curve(ref_date: Date, rate: f64) -> (Vec<Date>, Vec<f64>) {
-        let dc = DayCounter::Actual365;
+    fn make_flat_curve(ref_date: Date, rate: f64) -> Result<(Vec<Date>, Vec<f64>)> {
+        let day_counter = DayCounter::Actual365;
         let mut dates = vec![ref_date];
-        let mut dfs = vec![1.0_f64];
-        for y in 1..=5 {
-            let d = ref_date
-                .advance(y, TimeUnit::Years)
-                .expect("valid date advancement");
-            let t = dc.year_fraction(ref_date, d);
-            dates.push(d);
-            dfs.push((-rate * t).exp());
+        let mut discounts = vec![1.0_f64];
+        for year in 1..=5 {
+            let date = ref_date.advance(year, TimeUnit::Years)?;
+            let time = day_counter.year_fraction(ref_date, date);
+            dates.push(date);
+            discounts.push((-rate * time).exp());
         }
-        (dates, dfs)
+        Ok((dates, discounts))
     }
 
     struct TestModelSetup {
@@ -984,19 +982,16 @@ mod tests {
         sim_dates: Vec<Date>,
     }
 
-    fn setup() -> TestData {
+    fn setup() -> Result<TestData> {
         let dc = DayCounter::Actual365;
         let ref_date = Date::new(2025, 1, 15);
-        let (curve_dates, discount_factors) = make_flat_curve(ref_date, 0.04);
+        let (curve_dates, discount_factors) = make_flat_curve(ref_date, 0.04)?;
+        let maturity = ref_date.advance(5, TimeUnit::Years)?;
 
         let swap = MakeSwap::<f64>::default()
             .with_identifier("USD_IRS_5Y".to_string())
             .with_start_date(ref_date)
-            .with_maturity_date(
-                ref_date
-                    .advance(5, TimeUnit::Years)
-                    .expect("valid date advancement"),
-            )
+            .with_maturity_date(maturity)
             .with_fixed_rate(0.038)
             .with_notional(10_000_000.0)
             .with_rate_definition(RateDefinition::new(
@@ -1009,28 +1004,23 @@ mod tests {
             .with_side(Side::LongReceive)
             .with_fixed_leg_frequency(Frequency::Quarterly)
             .with_floating_leg_frequency(Frequency::Semiannual)
-            .build()
-            .unwrap();
+            .build()?;
         let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
-        let claims = irs_trade.into_contingent_claims().unwrap();
+        let claims = irs_trade.into_contingent_claims()?;
 
         let discount_policy = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-        let mut ns = NettingSet::new(claims, Box::new(discount_policy));
+        let mut netting_set = NettingSet::new(claims, Box::new(discount_policy));
         let mut inspector = PreprocessorExecutor::new();
-        inspector.visit(once(&mut ns)).expect("valid swap requests");
+        inspector.visit(once(&mut netting_set))?;
         let requests = inspector.requests().to_vec();
-        let claims = ns.into_claims();
+        let claims = netting_set.into_claims();
 
-        let max_maturity = ref_date
-            .advance(5, TimeUnit::Years)
-            .expect("valid date advancement");
-        let schedule = MakeSchedule::new(ref_date, max_maturity)
+        let schedule = MakeSchedule::new(ref_date, maturity)
             .with_frequency(Frequency::Quarterly)
-            .build()
-            .unwrap();
+            .build()?;
         let sim_dates = schedule.dates().clone();
 
-        TestData {
+        Ok(TestData {
             ref_date,
             dc,
             curve_dates,
@@ -1038,7 +1028,7 @@ mod tests {
             claims,
             requests,
             sim_dates,
-        }
+        })
     }
 
     const PATHS: usize = 1_000;
@@ -1108,22 +1098,26 @@ mod tests {
     }
 
     #[test]
-    fn cva_credit_and_discount_risks_match_central_bumps() -> Result<()> {
-        let data = setup();
+    fn cva_credit_and_discount_risks_match_central_bumps() -> crate::TestResult {
+        let data = setup()?;
         let result = run_aad(&data)?;
         let cube = &result.cubes[0];
         let adjustment = result
             .xva_values
             .as_ref()
-            .unwrap()
+            .ok_or("missing XVA values")?
             .iter()
             .find(|row| row.measure == "CVA")
-            .unwrap()
+            .ok_or("missing CVA result")?
             .value;
         let base = cva_from_cube(cube, CREDIT_SPREAD, RECOVERY);
         assert!(base > 0.0 && (base - adjustment).abs() < 1e-6 * base);
 
-        let sensitivities: HashMap<_, _> = result.sensitivities.unwrap().into_iter().collect();
+        let sensitivities: HashMap<_, _> = result
+            .sensitivities
+            .ok_or("missing sensitivities")?
+            .into_iter()
+            .collect();
         let check = |label: &str, central: f64, tolerance: f64| {
             let recorded = sensitivities[label];
             assert!(

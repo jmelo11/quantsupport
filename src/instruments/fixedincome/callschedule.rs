@@ -92,7 +92,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inclusive_window_and_date_only_compatibility() {
+    fn inclusive_window_and_date_only_compatibility() -> crate::TestResult {
         let start = Date::new(2028, 1, 1);
         let end = Date::new(2028, 6, 1);
         let window = CallScheduleEntry::window(start, end, 100.0);
@@ -104,12 +104,12 @@ mod tests {
             .validate()
             .is_err());
         let single: CallScheduleEntry =
-            serde_json::from_str(r#"{"date":"2028-01-01","strike":100.0}"#).unwrap();
+            serde_json::from_str(r#"{"date":"2028-01-01","strike":100.0}"#)?;
         assert_eq!(single.end_date(), start);
         let decoded: CallScheduleEntry = serde_json::from_str(
             r#"{"start_date":"2028-01-01","end_date":"2028-06-01","strike":100.0}"#,
-        )
-        .unwrap();
+        )?;
         assert_eq!(decoded, window);
+        Ok(())
     }
 }

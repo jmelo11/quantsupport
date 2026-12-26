@@ -484,7 +484,7 @@ mod tests {
     /// Mock trade type for testing
     struct MockTrade;
 
-    /// Mock state that implements LegsProvider for testing
+    /// Mock state that implements `LegsProvider` for testing
     struct MockState {
         legs: Vec<Leg<Recorded>>,
     }
@@ -495,7 +495,7 @@ mod tests {
         }
     }
 
-    /// Mock handler that implements HandleCashflows trait
+    /// Mock handler that implements `HandleCashflows` trait
     struct MockHandler;
 
     impl HandleCashflows<MockTrade, MockState> for MockHandler {}
@@ -655,7 +655,7 @@ mod tests {
             assert_eq!(report.payment_dates(), &[end]);
             assert_eq!(report.cashflow_types(), &[CashflowKind::FixedRateCoupon]);
             assert_eq!(report.accrual_periods(), &[accrual]);
-            assert!((report.amounts()[0] + 100_000.0 * 0.05 * accrual).abs() < 1e-9);
+            assert!(f64::mul_add(100_000.0 * 0.05, accrual, report.amounts()[0]).abs() < 1e-9);
         }
         Ok(())
     }
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn no_legs_produce_an_empty_report() -> Result<()> {
         let report = cashflow_report(Vec::new())?;
-        assert!(report.payment_dates().is_empty());
+        assert_eq!(report.payment_dates(), []);
         assert_eq!(report.rows().len(), 0);
         Ok(())
     }

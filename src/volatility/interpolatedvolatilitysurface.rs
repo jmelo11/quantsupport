@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_midpoint_assigns_equal_risk_to_all_four_quotes() -> Result<()> {
+    fn recorded_midpoint_assigns_equal_risk_to_all_four_quotes() -> crate::TestResult {
         let _scope = RecordingScope::new();
         let labels = ["SPX.6M.90", "SPX.6M.110", "SPX.12M.90", "SPX.12M.110"].map(str::to_owned);
         let mut surface = equity_surface::<Recorded>().with_labels(&labels);
@@ -261,7 +261,7 @@ mod tests {
         let midpoint = surface.volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)?;
         assert!((midpoint.value() - 0.265).abs() < 1e-12);
         midpoint.differentiate()?;
-        let pillars = surface.pillars().expect("labelled SPX quotes");
+        let pillars = surface.pillars().ok_or("labelled SPX quotes")?;
         assert_eq!(pillars.len(), labels.len());
         let quotes = labels.into_iter().zip([0.20, 0.30, 0.22, 0.34]);
         for ((label, input), (expected_label, quoted_vol)) in pillars.into_iter().zip(quotes) {
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn surface_supports_single_expiry_single_strike_and_single_node() {
+    fn surface_supports_single_expiry_single_strike_and_single_node() -> crate::TestResult {
         let six_months = Period::new(6, TimeUnit::Months);
         let one_year = Period::new(1, TimeUnit::Years);
         for (points, expiry, strike, expected) in [
@@ -325,15 +325,15 @@ mod tests {
                 VolatilityType::Black,
                 SmileType::Strike,
             );
-            let value = surface
-                .volatility_from_period(expiry, strike)
-                .expect("degenerate surface");
+            let value = surface.volatility_from_period(expiry, strike)?;
             assert!((value - expected).abs() < 1e-12);
         }
+        Ok(())
     }
 
     #[test]
-    fn prepared_surface_rejects_sparse_gaps_and_applies_flat_policy_per_smile() {
+    fn prepared_surface_rejects_sparse_gaps_and_applies_flat_policy_per_smile() -> crate::TestResult
+    {
         let six_months = Period::new(6, TimeUnit::Months);
         let nine_months = Period::new(9, TimeUnit::Months);
         let one_year = Period::new(1, TimeUnit::Years);
@@ -348,22 +348,19 @@ mod tests {
             SmileType::Strike,
         );
         assert!(surface.volatility_from_period(nine_months, 100.0).is_err());
-        let knot = surface
-            .volatility_from_period(six_months, 90.0)
-            .expect("exact knot");
+        let knot = surface.volatility_from_period(six_months, 90.0)?;
         assert!((knot - 0.20).abs() < 1e-12);
         let surface = surface.with_extrapolation_policy(ExtrapolationPolicy::Flat);
-        let midpoint = surface
-            .volatility_from_period(nine_months, 100.0)
-            .expect("flat smiles");
+        let midpoint = surface.volatility_from_period(nine_months, 100.0)?;
         assert!((midpoint - 0.25).abs() < 1e-12);
         assert!(surface
             .volatility_from_period(nine_months, f64::NAN)
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn sparse_surface_preserves_quote_weights_after_input_registration() {
+    fn sparse_surface_preserves_quote_weights_after_input_registration() -> crate::TestResult {
         let _scope = RecordingScope::new();
         Recording::start();
         let mut surface = InterpolatedVolatilitySurface::new(
@@ -396,9 +393,7 @@ mod tests {
         ])
         .with_extrapolation_policy(ExtrapolationPolicy::Flat);
         // Warm the grid with constants, then bind fresh inputs in a new recording.
-        let warmup = surface
-            .volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)
-            .expect("warm grid");
+        let warmup = surface.volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)?;
         assert!((warmup.value() - 0.25).abs() < 1e-12);
         Recording::stop();
         Recording::start();
@@ -424,17 +419,13 @@ mod tests {
             ),
         ] {
             Recording::reset_derivatives();
-            let value = surface
-                .volatility_from_period(expiry, key)
-                .expect("sparse surface query");
+            let value = surface.volatility_from_period(expiry, key)?;
             assert!((value.value() - expected_value).abs() < 1e-12);
-            value
-                .differentiate()
-                .expect("differentiate interpolated volatility");
-            let pillars = surface.pillars().expect("labelled pillars");
+            value.differentiate()?;
+            let pillars = surface.pillars().ok_or("labelled pillars")?;
             assert_eq!(pillars.len(), expected_weights.len());
             for ((label, pillar), weight) in pillars.into_iter().zip(expected_weights) {
-                let actual = pillar.derivative().expect("quote derivative").value();
+                let actual = pillar.derivative()?.value();
                 assert!(
                     (actual - weight).abs() < 1e-12,
                     "{label} weight {actual}, expected {weight}"
@@ -442,5 +433,6 @@ mod tests {
             }
         }
         Recording::stop();
+        Ok(())
     }
 }

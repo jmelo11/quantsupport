@@ -894,6 +894,7 @@ pub mod test_support {
     pub const SIGMA: f64 = 0.01;
 
     /// Creates a discount policy using the USD SOFR curve.
+    #[must_use]
     pub fn policy() -> Box<dyn DiscountPolicy> {
         Box::new(
             FixedIncomeDiscountPolicy::new(false)
@@ -902,6 +903,7 @@ pub mod test_support {
     }
 
     /// Creates a straight-bond pricer with the test discount policy.
+    #[must_use]
     pub fn fixed_pricer() -> BondPricer {
         let mut pricer = BondPricer::new();
         pricer.set_discount_policy(policy());
@@ -928,6 +930,7 @@ pub mod test_support {
     }
 
     /// Creates a market provider with tree controls and a benchmark flat curve.
+    #[must_use]
     pub fn provider(
         evaluation_date: Date,
         steps_per_year: usize,
@@ -936,6 +939,7 @@ pub mod test_support {
     }
 
     /// Creates a market provider with tree or Fourier controls and a benchmark curve.
+    #[must_use]
     pub fn provider_with_method(
         evaluation_date: Date,
         steps_per_year: usize,
@@ -990,6 +994,10 @@ pub mod test_support {
     }
 
     /// Creates a semiannual USD bullet bond with a zero-spread anchor.
+    ///
+    /// # Panics
+    /// Panics if the fixture dates or coupon prevent construction of the bond.
+    #[must_use]
     pub fn fixed_bond(
         evaluation_date: Date,
         maturity_date: Date,
@@ -1033,7 +1041,11 @@ pub mod test_support {
         )
     }
 
-    /// Returns a straight bond's value, panicking if evaluation fails.
+    /// Returns a straight bond's value.
+    ///
+    /// # Panics
+    /// Panics if the pricer fails or omits the requested price.
+    #[must_use]
     pub fn fixed_value(
         pricer: &BondPricer,
         trade: &FixedRateBondTrade<Recorded>,
@@ -1094,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_bond_face_scales_cash_amounts_and_risk_once() -> Result<()> {
+    fn fixed_bond_face_scales_cash_amounts_and_risk_once() -> crate::TestResult {
         let issue = Date::new(2025, 1, 1);
         let maturity = Date::new(2026, 1, 1);
         let (market, _) = provider(issue, 12);
@@ -1116,20 +1128,30 @@ mod tests {
         };
         let single = evaluate(100.0)?;
         let double = evaluate(200.0)?;
-        assert!((single.price().unwrap() - 95.0).abs() < 1e-8);
-        assert!((double.price().unwrap() - 190.0).abs() < 1e-8);
-        assert!(single.accrued_amount().unwrap() > 0.0);
+        assert!((single.price().ok_or("missing price")? - 95.0).abs() < 1e-8);
+        assert!((double.price().ok_or("missing price")? - 190.0).abs() < 1e-8);
+        let single_accrual = single.accrued_amount().ok_or("missing accrued amount")?;
+        let double_accrual = double.accrued_amount().ok_or("missing accrued amount")?;
+        assert!(single_accrual > 0.0);
+        assert!(single_accrual.mul_add(-2.0, double_accrual).abs() < 1e-10);
         assert!(
-            (double.accrued_amount().unwrap() - 2.0 * single.accrued_amount().unwrap()).abs()
+            (double.ytm().ok_or("missing yield to maturity")?
+                - single.ytm().ok_or("missing yield to maturity")?)
+            .abs()
                 < 1e-10
         );
-        assert!((double.ytm().unwrap() - single.ytm().unwrap()).abs() < 1e-10);
         assert!(
-            (double.modified_duration().unwrap() - single.modified_duration().unwrap()).abs()
+            (double
+                .modified_duration()
+                .ok_or("missing modified duration")?
+                - single
+                    .modified_duration()
+                    .ok_or("missing modified duration")?)
+            .abs()
                 < 1e-10
         );
-        let original = single.sensitivities().unwrap();
-        let doubled = double.sensitivities().unwrap();
+        let original = single.sensitivities().ok_or("missing sensitivities")?;
+        let doubled = double.sensitivities().ok_or("missing sensitivities")?;
         assert_eq!(original.instrument_keys(), doubled.instrument_keys());
         assert!(original.exposure().iter().any(|risk| risk.abs() > 0.0));
         for (risk, larger_risk) in original.exposure().iter().zip(doubled.exposure()) {
@@ -1320,11 +1342,19 @@ mod tests {
         let local_pv = local
             .price()
             .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?;
-        assert!((converted.price().unwrap_or_default() - 0.9 * local_pv).abs() < 1e-10);
         assert!(
-            (converted.accrued_amount().unwrap_or_default()
-                - 0.9 * local.accrued_amount().unwrap_or_default())
-            .abs()
+            0.9f64
+                .mul_add(-local_pv, converted.price().unwrap_or_default())
+                .abs()
+                < 1e-10
+        );
+        assert!(
+            0.9f64
+                .mul_add(
+                    -local.accrued_amount().unwrap_or_default(),
+                    converted.accrued_amount().unwrap_or_default()
+                )
+                .abs()
                 < 1e-12
         );
         let standalone = pricer.evaluate(
@@ -1370,30 +1400,26 @@ mod tests {
     }
 
     #[test]
-    fn z_spread_price_anchor_round_trip_duration_and_risk() {
+    fn z_spread_price_anchor_round_trip_duration_and_risk() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
         let (provider, _) = provider(evaluation_date, 48);
         let trade = fixed_bond(evaluation_date, Date::new(2030, 1, 1), 0.04);
         let spread = 0.0125;
         let direct = fixed_pricer();
-        let direct_results = direct
-            .evaluate(
-                &trade
-                    .clone()
-                    .with_pricing_anchor(BondPricingAnchor::ZSpread(spread)),
-                &[
-                    Request::Value,
-                    Request::ZSpread,
-                    Request::YieldToMaturity,
-                    Request::ModifiedDuration,
-                    Request::Sensitivities,
-                ],
-                &provider,
-            )
-            .unwrap_or_else(|error| panic!("direct bond price: {error}"));
-        let direct_value = direct_results
-            .price()
-            .unwrap_or_else(|| panic!("price result"));
+        let direct_results = direct.evaluate(
+            &trade
+                .clone()
+                .with_pricing_anchor(BondPricingAnchor::ZSpread(spread)),
+            &[
+                Request::Value,
+                Request::ZSpread,
+                Request::YieldToMaturity,
+                Request::ModifiedDuration,
+                Request::Sensitivities,
+            ],
+            &provider,
+        )?;
+        let direct_value = direct_results.price().ok_or("price result")?;
         assert_eq!(direct_results.z_spread(), Some(spread));
         assert!(direct_results.ytm().is_some_and(f64::is_finite));
         assert!(direct_results
@@ -1402,27 +1428,32 @@ mod tests {
 
         let quoted_price = direct_value / FACE * FACE;
         let implied = fixed_pricer();
-        let implied_results = implied
-            .evaluate(
-                &trade
-                    .clone()
-                    .with_pricing_anchor(BondPricingAnchor::DirtyPrice(quoted_price)),
-                &[Request::Value, Request::ZSpread],
-                &provider,
-            )
-            .unwrap_or_else(|error| panic!("price-anchored bond: {error}"));
-        assert!((implied_results.z_spread().unwrap_or_default() - spread).abs() < 1.0e-10);
-        assert!((implied_results.price().unwrap_or_default() - direct_value).abs() < 1.0e-9);
+        let implied_results = implied.evaluate(
+            &trade
+                .clone()
+                .with_pricing_anchor(BondPricingAnchor::DirtyPrice(quoted_price)),
+            &[Request::Value, Request::ZSpread],
+            &provider,
+        )?;
+        assert!(
+            (implied_results
+                .z_spread()
+                .ok_or("missing implied Z-spread")?
+                - spread)
+                .abs()
+                < 1.0e-10
+        );
+        assert!(
+            (implied_results.price().ok_or("missing bond value")? - direct_value).abs() < 1.0e-9
+        );
 
-        let risk = direct_results
-            .sensitivities()
-            .unwrap_or_else(|| panic!("sensitivity result"));
+        let risk = direct_results.sensitivities().ok_or("sensitivity result")?;
         let spread_risk = risk
             .instrument_keys()
             .iter()
             .zip(risk.exposure())
             .find_map(|(label, exposure)| (label == "TEST-BOND.ZSpread").then_some(*exposure))
-            .unwrap_or_else(|| panic!("Z-spread sensitivity"));
+            .ok_or("Z-spread sensitivity")?;
         let bump = 1.0e-6;
         let finite_difference = (fixed_value(
             &fixed_pricer(),
@@ -1436,6 +1467,7 @@ mod tests {
             &provider,
         )) / (2.0 * bump);
         assert!((spread_risk - finite_difference).abs() < 1.0e-4);
+        Ok(())
     }
 
     #[test]

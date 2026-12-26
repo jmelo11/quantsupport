@@ -213,7 +213,7 @@ mod tests {
 
     /// Checks inclusion of calibration curvature in observation hessians.
     #[test]
-    fn includes_calibration_curvature_in_observation_hessians() -> Result<(), CompileError> {
+    fn includes_calibration_curvature_in_observation_hessians() -> crate::TestResult {
         // x = sqrt(q), observation x^3 + q*x = 2*q^(3/2).
         let function =
             CompiledFunction::try_trace_with_order(&[2.0, 4.0], DerivativeOrder::Second, |v| {
@@ -222,17 +222,20 @@ mod tests {
         for x in [0.5, 2.0, 5.0] {
             let result = ImplicitDerivatives::evaluate(&function, &[x, x * x], 1)?;
             assert!((result.state_jacobian()[0] - 0.5 / x).abs() < 1e-12);
-            assert!((result.state_hessians().unwrap()[0] + 0.25 / x.powi(3)).abs() < 1e-12);
-            assert!((result.jacobian()[0] - 3.0 * x).abs() < 1e-12);
-            assert!((result.hessians().unwrap()[0] - 1.5 / x).abs() < 1e-12);
+            assert!(
+                (result.state_hessians().ok_or("missing state hessians")?[0] + 0.25 / x.powi(3))
+                    .abs()
+                    < 1e-12
+            );
+            assert!(3.0f64.mul_add(-x, result.jacobian()[0]).abs() < 1e-12);
+            assert!((result.hessians().ok_or("missing hessians")?[0] - 1.5 / x).abs() < 1e-12);
         }
         Ok(())
     }
 
     /// Checks coupled states and cross parameter curvature match closed form.
     #[test]
-    fn coupled_states_and_cross_parameter_curvature_match_closed_form() -> Result<(), CompileError>
-    {
+    fn coupled_states_and_cross_parameter_curvature_match_closed_form() -> crate::TestResult {
         // x0 = q0*q1, x1 = x0 + q1^2. This triangular residual system is
         // nonlinear in both state and parameters; observation = x0*x1.
         let function = CompiledFunction::try_trace_with_order(
@@ -249,17 +252,20 @@ mod tests {
         let result = ImplicitDerivatives::evaluate(&function, &[6.0, 15.0, 2.0, 3.0], 2)?;
         assert_eq!(result.state_jacobian(), [3.0, 2.0, 3.0, 8.0]);
         assert_eq!(
-            result.state_hessians().unwrap(),
+            result.state_hessians().ok_or("missing state hessians")?,
             [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 2.0]
         );
         assert_eq!(result.jacobian(), [63.0, 78.0]);
-        assert_eq!(result.hessians().unwrap(), [18.0, 51.0, 51.0, 44.0]);
+        assert_eq!(
+            result.hessians().ok_or("missing hessians")?,
+            [18.0, 51.0, 51.0, 44.0]
+        );
         Ok(())
     }
 
     /// Checks inclusion of mixed state parameter residual derivatives.
     #[test]
-    fn includes_mixed_state_parameter_residual_derivatives() -> Result<(), CompileError> {
+    fn includes_mixed_state_parameter_residual_derivatives() -> crate::TestResult {
         // (q + 1)*x = q^2, so x'' = 2/(q + 1)^3.
         let function = CompiledFunction::try_trace_with_order(
             &[4.0 / 3.0, 2.0],
@@ -268,7 +274,10 @@ mod tests {
         )?;
         let result = ImplicitDerivatives::evaluate(&function, &[4.0 / 3.0, 2.0], 1)?;
         assert!((result.state_jacobian()[0] - 8.0 / 9.0).abs() < 1e-12);
-        assert!((result.state_hessians().unwrap()[0] - 2.0 / 27.0).abs() < 1e-12);
+        assert!(
+            (result.state_hessians().ok_or("missing state hessians")?[0] - 2.0 / 27.0).abs()
+                < 1e-12
+        );
         assert_eq!(result.observation_count(), 0);
         Ok(())
     }

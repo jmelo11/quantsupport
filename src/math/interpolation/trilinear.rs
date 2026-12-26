@@ -65,6 +65,10 @@ mod tests {
     use crate::ad::Recorded;
     use crate::ad::Recording;
 
+    fn linear_value(x: f64, y: f64, z: f64) -> f64 {
+        [1.0, 2.0 * x, 3.0 * y, 4.0 * z].into_iter().sum()
+    }
+
     fn cube_points_f64() -> Vec<TrilinearPoint<f64>> {
         let mut points = Vec::with_capacity(8);
         for z in [0.0, 1.0] {
@@ -74,7 +78,7 @@ mod tests {
                         x,
                         y,
                         z,
-                        value: 1.0 + 2.0 * x + 3.0 * y + 4.0 * z,
+                        value: linear_value(x, y, z),
                     });
                 }
             }
@@ -83,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn trilinear_center_matches_for_plain_and_recorded_values() {
+    fn trilinear_center_matches_for_plain_and_recorded_values() -> crate::TestResult {
         let points = cube_points_f64();
         let recorded = points
             .iter()
@@ -94,11 +98,13 @@ mod tests {
                 value: Recorded::from(point.value),
             })
             .collect();
-        let plain = TrilinearInterpolator::interpolate(0.5, 0.5, 0.5, points).expect("cube center");
+        let plain =
+            TrilinearInterpolator::interpolate(0.5, 0.5, 0.5, points).ok_or("cube center")?;
         let active = TrilinearInterpolator::interpolate(0.5, 0.5, 0.5, recorded)
-            .expect("recorded cube center");
+            .ok_or("recorded cube center")?;
         assert!((plain - 5.5).abs() < 1e-12);
         assert!((active.value() - plain).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
@@ -108,15 +114,16 @@ mod tests {
     }
 
     #[test]
-    fn trilinear_reproduces_all_nodes_faces_and_cross_terms() {
+    fn trilinear_reproduces_all_nodes_faces_and_cross_terms() -> crate::TestResult {
         let value = |x: f64, y: f64, z: f64| {
-            1.0 + 2.0 * x
-                + 3.0 * y
-                + 4.0 * z
-                + 5.0 * x * y
-                + 6.0 * x * z
-                + 7.0 * y * z
-                + 8.0 * x * y * z
+            let terms = [
+                linear_value(x, y, z),
+                5.0 * x * y,
+                6.0 * x * z,
+                7.0 * y * z,
+                8.0 * x * y * z,
+            ];
+            terms.into_iter().sum::<f64>()
         };
         let mut points = cube_points_f64();
         for point in &mut points {
@@ -126,15 +133,16 @@ mod tests {
             for y in [0.0, 0.5, 1.0] {
                 for z in [0.0, 0.75, 1.0] {
                     let actual = TrilinearInterpolator::interpolate(x, y, z, points.clone())
-                        .expect("closed cube bounds");
+                        .ok_or("closed cube bounds")?;
                     assert!((actual - value(x, y, z)).abs() < 1e-12);
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn trilinear_supports_every_combination_of_singleton_axes() {
+    fn trilinear_supports_every_combination_of_singleton_axes() -> crate::TestResult {
         for singleton_axes in 0..8 {
             let points: Vec<_> = cube_points_f64()
                 .into_iter()
@@ -148,13 +156,14 @@ mod tests {
             let y = if singleton_axes & 2 == 0 { 0.5 } else { 0.0 };
             let z = if singleton_axes & 4 == 0 { 0.5 } else { 0.0 };
             let actual =
-                TrilinearInterpolator::interpolate(x, y, z, points).expect("degenerate cube");
-            assert!((actual - (1.0 + 2.0 * x + 3.0 * y + 4.0 * z)).abs() < 1e-12);
+                TrilinearInterpolator::interpolate(x, y, z, points).ok_or("degenerate cube")?;
+            assert!((actual - linear_value(x, y, z)).abs() < 1e-12);
         }
+        Ok(())
     }
 
     #[test]
-    fn trilinear_supports_sparse_tenors_and_smiles() {
+    fn trilinear_supports_sparse_tenors_and_smiles() -> crate::TestResult {
         let points = vec![
             TrilinearPoint {
                 x: 0.0,
@@ -205,8 +214,8 @@ mod tests {
                 value: 24.0,
             },
         ];
-        let actual =
-            TrilinearInterpolator::interpolate(0.5, 1.5, 1.5, points.clone()).expect("ragged cube");
+        let actual = TrilinearInterpolator::interpolate(0.5, 1.5, 1.5, points.clone())
+            .ok_or("ragged cube")?;
         assert!((actual - 12.5).abs() < 1e-12);
         for point in &points {
             assert_eq!(
@@ -214,10 +223,11 @@ mod tests {
                 Some(point.value)
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn trilinear_flat_extrapolation_preserves_boundary_sensitivities() {
+    fn trilinear_flat_extrapolation_preserves_boundary_sensitivities() -> crate::TestResult {
         Recording::start();
         let points: Vec<_> = cube_points_f64()
             .into_iter()
@@ -235,21 +245,19 @@ mod tests {
             points.clone(),
             ExtrapolationPolicy::Flat,
         )
-        .expect("flat boundary interpolation");
+        .ok_or("flat boundary interpolation")?;
         assert!((value.value() - 4.5).abs() < 1e-12);
-        value.differentiate().expect("differentiate sweep");
+        value.differentiate()?;
         for point in points {
-            let expected = if point.x == 1.0 && point.z == 0.0 {
+            let expected = if (point.x - 1.0).abs() < f64::EPSILON && point.z == 0.0 {
                 0.5
             } else {
                 0.0
             };
-            assert!(
-                (point.value.derivative().expect("pillar derivative").value() - expected).abs()
-                    < 1e-12
-            );
+            assert!((point.value.derivative()?.value() - expected).abs() < 1e-12);
         }
         Recording::stop();
+        Ok(())
     }
 
     #[test]

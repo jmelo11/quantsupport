@@ -457,16 +457,17 @@ mod tests {
     }
 
     #[test]
-    fn test_build_swap_success() {
+    fn test_build_swap_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected swap build to succeed");
 
-        let swap = result.unwrap();
+        let swap = result?;
         assert_eq!(swap.identifier(), "swap_test");
         assert_eq!(swap.currency(), Currency::USD);
         assert_eq!(swap.forward_index(), MarketIndex::SOFR);
         assert!(!swap.fixed_leg().cashflows().is_empty());
         assert!(!swap.floating_leg().cashflows().is_empty());
+        Ok(())
     }
 
     #[test]

@@ -858,7 +858,7 @@ mod tests {
         let first = view.handle_request(&request(index.clone()))?;
         let second = view.handle_request(&request(index.clone()))?;
         assert!(std::ptr::eq(
-            &*first
+            &raw const *first
                 .constructed_elements()
                 .discount_curve(&index)
                 .ok_or_else(|| QSError::NotFoundErr("funding".into()))?
@@ -883,11 +883,13 @@ mod tests {
     }
 
     /// Both copies must retain all zero-rate pillars, even when detached.
-    fn estr_pillars(element: &DiscountCurveElement) -> Vec<Recorded> {
+    fn estr_pillars(element: &DiscountCurveElement) -> Result<Vec<Recorded>> {
         let curve = element.curve();
-        let pillars = curve.pillars().expect("ESTR zero-rate pillars");
+        let pillars = curve
+            .pillars()
+            .ok_or_else(|| QSError::NotFoundErr("ESTR zero-rate pillars".into()))?;
         assert_eq!(pillars.len(), 3);
-        pillars.into_iter().map(|(_, value)| *value).collect()
+        Ok(pillars.into_iter().map(|(_, value)| *value).collect())
     }
 
     #[test]
@@ -902,7 +904,7 @@ mod tests {
             .ok_or_else(|| QSError::NotFoundErr("ESTR".into()))?
             .clone();
         base.curve_mut().register_pillars();
-        let original = estr_pillars(&base);
+        let original = estr_pillars(&base)?;
         assert!(original.iter().all(Recorded::is_recorded));
 
         // This spread shock leaves the ESTR zero rates unchanged. Registering the copy
@@ -919,11 +921,11 @@ mod tests {
             .discount_curves_mut()
             .get_mut(&MarketIndex::ESTR)
             .ok_or_else(|| QSError::NotFoundErr("ESTR view".into()))?;
-        assert!(estr_pillars(copy).iter().all(|value| !value.is_recorded()));
+        assert!(estr_pillars(copy)?.iter().all(|value| !value.is_recorded()));
         copy.curve_mut().register_pillars();
-        let registered = estr_pillars(copy);
+        let registered = estr_pillars(copy)?;
         for ((before, after), independent) in
-            original.iter().zip(estr_pillars(&base)).zip(&registered)
+            original.iter().zip(estr_pillars(&base)?).zip(&registered)
         {
             assert_eq!(before.identity(), after.identity());
             assert!(independent.is_recorded());

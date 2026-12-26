@@ -271,7 +271,11 @@ mod tests {
 
     #[test]
     fn context_retains_external_date_parsing_cause() -> std::result::Result<(), Box<dyn Error>> {
-        let parse_error = chrono::NaiveDate::parse_from_str("bad date", "%Y-%m-%d").unwrap_err();
+        let parse_error = chrono::NaiveDate::parse_from_str("bad date", "%Y-%m-%d")
+            .err()
+            .ok_or_else(|| {
+                crate::utils::errors::QSError::NotFoundErr("expected an error".into())
+            })?;
         let error = QSError::from(parse_error).context("parsing payment date");
         assert!(matches!(error.root_cause(), QSError::DateParsingErr(_)));
         assert!(error

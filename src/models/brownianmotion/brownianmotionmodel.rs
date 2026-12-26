@@ -446,15 +446,16 @@ mod tests {
             sum_s += s_end;
             let l = s_end.ln();
             sum_log += l;
-            sum_log2 += l * l;
+            sum_log2 = l.mul_add(l, sum_log2);
         }
         let n = f64::from(n_paths);
         let mean_s = sum_s / n;
         let mean_log = sum_log / n;
-        let var_log = sum_log2 / n - mean_log * mean_log;
+        let var_log = f64::mul_add(mean_log, -mean_log, sum_log2 / n);
 
         let fwd = spot * (rate * horizon).exp();
-        let theo_mean_log = (0.5 * vol).mul_add(-(vol * horizon), spot.ln() + rate * horizon);
+        let theo_mean_log =
+            (0.5 * vol).mul_add(-(vol * horizon), f64::mul_add(rate, horizon, spot.ln()));
         let theo_var_log = vol * vol * horizon;
         assert!(
             (mean_s - fwd).abs() / fwd < 0.01,

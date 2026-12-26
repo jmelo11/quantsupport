@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compounding_uses_sparse_observations_and_clips_the_final_period() {
+    fn compounding_uses_sparse_observations_and_clips_the_final_period() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 1, 7);
         let mut store = FixingStore::default();
@@ -148,13 +148,13 @@ mod tests {
         let preprocessor = FixingPreprocessor::new(end, DayCounter::Actual360, store);
         let factor = preprocessor
             .compound_daily_fixings(&MarketIndex::SOFR, start, end)
-            .unwrap();
+            .ok_or("missing compounded fixing")?;
         let expected = (1.0 + 0.04 * 3.0 / 360.0) * (1.0 + 0.05 * 2.0 / 360.0);
         assert!((factor - expected).abs() < 1e-14);
 
         let single = preprocessor
             .compound_daily_fixings(&MarketIndex::SOFR, start + 3, end)
-            .unwrap();
+            .ok_or("missing compounded fixing")?;
         assert!((single - (1.0 + 0.05 * 2.0 / 360.0)).abs() < 1e-14);
         assert_eq!(
             preprocessor.compound_daily_fixings(&MarketIndex::SOFR, start + 1, start + 2),
@@ -168,5 +168,6 @@ mod tests {
             preprocessor.compound_daily_fixings(&MarketIndex::ESTR, start, end),
             None
         );
+        Ok(())
     }
 }

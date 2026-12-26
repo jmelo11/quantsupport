@@ -237,13 +237,15 @@ mod tests {
             let mut gradient = [0.0; 3];
             let mut hessian = [0.0; 9];
             let value = second.value_grad_hessian(&inputs, &mut gradient, &mut hessian)?;
-            assert!((value - (x.powi(3) + x * y.sin() + y * y)).abs() < 1e-10);
+            assert!(
+                (value - f64::mul_add(y, y, f64::mul_add(x, y.sin(), x.powi(3)))).abs() < 1e-10
+            );
             let expected = [
                 6.0 * x,
                 y.cos(),
                 0.0,
                 y.cos(),
-                2.0 - x * y.sin(),
+                f64::mul_add(x, -y.sin(), 2.0),
                 0.0,
                 0.0,
                 0.0,
@@ -308,7 +310,7 @@ mod tests {
             let density = norm_pdf(x);
             assert!((value - x.norm_cdf()).abs() < 1e-14);
             assert!((gradient[0] - density).abs() < 1e-14);
-            assert!((hessian[0] + x * density).abs() < 1e-14);
+            assert!(f64::mul_add(x, density, hessian[0]).abs() < 1e-14);
         }
         Ok(())
     }
@@ -360,15 +362,15 @@ mod tests {
         let mut gradient = vec![0.0; 2];
         for (x, y) in [(2.0, 3.0), (4.0, 5.0), (-3.0, 2.0)] {
             let value = compiled.value_and_grad(&[x, y], &mut gradient)?;
-            assert!((value - (x * x + x * y + y.sin())).abs() < 1e-10);
-            assert!((gradient[0] - (2.0 * x + y)).abs() < 1e-10);
+            assert!((value - (f64::mul_add(x, y, x * x) + y.sin())).abs() < 1e-10);
+            assert!((gradient[0] - 2.0f64.mul_add(x, y)).abs() < 1e-10);
             assert!((gradient[1] - (x + y.cos())).abs() < 1e-10);
         }
         Ok(())
     }
 
     #[test]
-    fn scalar_frontend_and_explicit_graph_agree() -> Result<(), CompileError> {
+    fn scalar_frontend_and_explicit_graph_agree() -> crate::TestResult {
         let graph = Graph::trace(&[2.0, 3.0], |x| x[0] * x[1] + x[0])?;
         let compiled = graph.compile()?;
         let mut gradients = [0.0; 2];
@@ -376,17 +378,12 @@ mod tests {
         Recording::start();
         let x = Recorded::new(2.0);
         let y = Recorded::new(3.0);
-        let output: Recorded = (x * y + x).into();
-        output
-            .differentiate()
-            .expect("existing AD differentiate must succeed");
+        let output: Recorded = x * y + x;
+        output.differentiate()?;
         assert_eq!(compiled_value, output.value());
         assert_eq!(
             gradients,
-            [
-                x.derivative().expect("x derivative").value(),
-                y.derivative().expect("y derivative").value()
-            ]
+            [x.derivative()?.value(), y.derivative()?.value()]
         );
         Recording::stop();
         Ok(())
@@ -409,7 +406,9 @@ mod tests {
         let graph = Graph::trace(&[2.0, 3.0], |x| x[0] * x[1])?;
         let compiled = graph.compile()?;
         let sums = compiled.sum_paths(10_000, |path, inputs| {
-            inputs[0] = path as f64;
+            let path_number =
+                u32::try_from(path).map_err(|error| CompileError::Capture(error.to_string()))?;
+            inputs[0] = f64::from(path_number);
             inputs[1] = 2.0;
             Ok(())
         })?;
@@ -440,10 +439,11 @@ mod tests {
                 };
                 let mut gradients = [1.0; 2];
                 let actual = kernel.value_and_grad(&inputs, &mut gradients)?;
-                assert!(
-                    actual == expected || (actual.is_nan() && expected.is_nan()),
-                    "max={maximum}, inputs={inputs:?}: {actual} vs {expected}"
-                );
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "max={maximum}, inputs={inputs:?}");
+                } else {
+                    assert_eq!(actual, expected, "max={maximum}, inputs={inputs:?}");
+                }
                 // Both strict comparisons are false when either side is NaN.
                 assert_eq!(gradients, [0.0; 2]);
             }

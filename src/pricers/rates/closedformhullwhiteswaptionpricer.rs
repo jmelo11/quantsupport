@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_surface_and_cube_use_shared_piecewise_variance() -> Result<()> {
+    fn calibrated_surface_and_cube_use_shared_piecewise_variance() -> crate::TestResult {
         use crate::models::hullwhite::parameters::HullWhiteParameters;
         for cube in [false, true] {
             let (context, configuration) = calibrated_context(cube, None)?;
@@ -861,11 +861,16 @@ mod tests {
             )?;
             for option_type in [SwaptionType::Payer, SwaptionType::Receiver] {
                 let trade = calibrated_trade(option_type)?;
-                let request = pricer.market_data_request(&trade).unwrap();
+                let request = pricer
+                    .market_data_request(&trade)
+                    .ok_or("missing market data request")?;
                 assert!(request.calibration_request().is_some());
                 let market = context.handle_request(&request)?;
                 let mut parameters = HullWhiteParameters::new(
-                    configuration.model(&MarketIndex::SOFR).unwrap().clone(),
+                    configuration
+                        .model(&MarketIndex::SOFR)
+                        .ok_or("missing model")?
+                        .clone(),
                 )?;
                 parameters.resolve_calibration(&market, &MarketIndex::SOFR)?;
                 let schedule = parameters.sigma_schedule();
@@ -880,20 +885,22 @@ mod tests {
                 let second =
                     DayCounter::Actual365.year_fraction(reference_date(), Date::new(2027, 1, 2));
                 let decay = |date: f64| (-2.0 * ALPHA * (time - date)).exp();
-                let variance = (schedule[0].1.powi(2) * (decay(first) - decay(0.0))
-                    + schedule[1].1.powi(2) * (decay(second) - decay(first))
-                    + schedule[2].1.powi(2) * (1.0 - decay(second)))
+                let variance = [(0.0, first), (first, second), (second, time)]
+                    .iter()
+                    .zip(schedule)
+                    .map(|(&(start, end), &(_, sigma))| sigma.powi(2) * (decay(end) - decay(start)))
+                    .sum::<f64>()
                     / (2.0 * ALPHA);
                 let effective_sigma =
                     (variance * 2.0 * ALPHA / (1.0 - (-2.0 * ALPHA * time).exp())).sqrt();
                 let actual = pricer
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 let expected = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, effective_sigma)
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 assert!(
                     (actual - expected).abs() < 1e-8,
                     "piecewise {actual} != integrated {expected}"
@@ -901,7 +908,7 @@ mod tests {
                 let last_sigma_price = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, schedule[2].1)
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 assert!((actual - last_sigma_price).abs() > 100.0);
             }
         }
@@ -909,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_quote_sensitivities_match_bump_and_recalibrate() -> Result<()> {
+    fn calibration_quote_sensitivities_match_bump_and_recalibrate() -> crate::TestResult {
         for cube in [false, true] {
             let (context, configuration) = calibrated_context(cube, None)?;
             let pricer = ClosedFormHullWhiteSwaptionPricer::from_configuration(
@@ -919,7 +926,7 @@ mod tests {
             let trade = calibrated_trade(SwaptionType::Payer)?;
             let results =
                 pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &context)?;
-            let risk = results.sensitivities().unwrap();
+            let risk = results.sensitivities().ok_or("missing sensitivities")?;
             let mut nonzero_volatility_pillars = 0;
             for (label, exposure) in risk.instrument_keys().iter().zip(risk.exposure()) {
                 if !(label.starts_with("Swaption_") || label.starts_with("CapletFloorlet_")) {
@@ -933,7 +940,7 @@ mod tests {
                         pricer
                             .evaluate(&trade, &[Request::Value], &bumped)?
                             .price()
-                            .unwrap(),
+                            .ok_or("missing price")?,
                     );
                 }
                 let finite_difference = (values[0] - values[1]) / (2.0 * bump);
@@ -955,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_model_reports_missing_market_data() -> Result<()> {
+    fn calibrated_model_reports_missing_market_data() -> crate::TestResult {
         let (_, configuration) = calibrated_context(false, None)?;
         let pricer = ClosedFormHullWhiteSwaptionPricer::from_configuration(
             &configuration,
@@ -968,7 +975,7 @@ mod tests {
                 &provider(RATE),
             )
             .err()
-            .unwrap();
+            .ok_or("expected an error")?;
         assert!(error.to_string().contains("calibration quote details"));
         Ok(())
     }
@@ -1197,24 +1204,25 @@ mod tests {
     }
 
     #[test]
-    fn dual_curve_parity_matches_projected_coupons_discounted_at_collateral_rates() -> Result<()> {
+    fn dual_curve_parity_matches_projected_coupons_discounted_at_collateral_rates(
+    ) -> crate::TestResult {
         let payer = build_trade(SwaptionType::Payer, Side::LongReceive)?;
         let receiver = build_trade(SwaptionType::Receiver, Side::LongReceive)?;
         let year = |date| DayCounter::Actual360.year_fraction(reference_date(), date);
-        let discount = |date| 1.0 / (1.0 + 0.03 * year(date));
+        let discount = |date| 1.0 / 0.03f64.mul_add(year(date), 1.0);
         for projected_rate in [0.02, 0.05] {
             let market = dual_curve_provider(projected_rate, 0.03);
-            let projected_growth = |date| 1.0 + projected_rate * year(date);
+            let projected_growth = |date| f64::mul_add(projected_rate, year(date), 1.0);
             let mut swap_pv = 0.0;
             for cashflow in payer.instrument().underlying().floating_leg().cashflows() {
                 if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
                     let growth = projected_growth(coupon.accrual_end_date())
                         / projected_growth(coupon.accrual_start_date());
-                    swap_pv += (growth - 1.0) * discount(coupon.payment_date());
+                    swap_pv = f64::mul_add(growth - 1.0, discount(coupon.payment_date()), swap_pv);
                 }
             }
             for (payment_time, accrual) in fixed_schedule(&payer) {
-                swap_pv -= STRIKE * accrual / (1.0 + 0.03 * payment_time);
+                swap_pv -= STRIKE * accrual / 0.03f64.mul_add(payment_time, 1.0);
             }
             swap_pv *= NOTIONAL;
             for sigma in [0.0, SIGMA] {
@@ -1226,11 +1234,11 @@ mod tests {
                 let payer_pv = pricer
                     .evaluate(&payer, &[Request::Value], &market)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 let receiver_pv = pricer
                     .evaluate(&receiver, &[Request::Value], &market)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 assert!((payer_pv - receiver_pv - swap_pv).abs() < 1e-7);
                 if sigma == 0.0 {
                     assert!((payer_pv - swap_pv.max(0.0)).abs() < 1e-7);
@@ -1242,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_curve_discounting_reports_both_curve_sensitivities() -> Result<()> {
+    fn dual_curve_discounting_reports_both_curve_sensitivities() -> crate::TestResult {
         let trade = build_trade(SwaptionType::Payer, Side::LongReceive)?;
         let mut pricer = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, SIGMA);
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
@@ -1254,12 +1262,12 @@ mod tests {
             &[Request::Value, Request::Sensitivities],
             &dual_curve_provider(RATE, 0.03),
         )?;
-        let risk = results.sensitivities().unwrap();
+        let risk = results.sensitivities().ok_or("missing sensitivities")?;
         let bump = 1e-6;
         for (label, forward_shift, discount_shift) in
             [("SOFR_flat", bump, 0.0), ("discount_flat", 0.0, bump)]
         {
-            let price = |direction: f64| -> Result<f64> {
+            let price = |direction: f64| -> crate::TestResult<f64> {
                 let market = dual_curve_provider(
                     direction.mul_add(forward_shift, RATE),
                     direction.mul_add(discount_shift, 0.03),
@@ -1267,14 +1275,14 @@ mod tests {
                 Ok(pricer
                     .evaluate(&trade, &[Request::Value], &market)?
                     .price()
-                    .unwrap())
+                    .ok_or("missing price")?)
             };
             let difference = (price(1.0)? - price(-1.0)?) / (2.0 * bump);
             let pillar = risk
                 .instrument_keys()
                 .iter()
                 .position(|key| key == label)
-                .unwrap();
+                .ok_or("missing risk factor")?;
             let sensitivity = risk.exposure()[pillar];
             assert!(
                 (sensitivity - difference).abs() < 1e-5 * difference.abs().max(1.0),
@@ -1285,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn compounded_index_cannot_be_replicated_by_a_swaption_bond_portfolio() -> Result<()> {
+    fn compounded_index_cannot_be_replicated_by_a_swaption_bond_portfolio() -> crate::TestResult {
         let expiry = Date::new(2026, 2, 24);
         let option = MakeSwaption::<Recorded>::default()
             .with_identifier("compound".into())
@@ -1304,7 +1312,7 @@ mod tests {
         let error = pricer
             .evaluate(&trade, &[Request::Value], &provider(RATE))
             .err()
-            .unwrap();
+            .ok_or("expected an error")?;
         assert!(
             error.to_string().contains("simple interest index"),
             "{error}"

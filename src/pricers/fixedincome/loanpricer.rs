@@ -1734,8 +1734,11 @@ mod tests {
         let euribor = pricer.evaluate(&trade, &requests, &provider)?;
         assert!(euribor.price() < estr.price());
         assert_eq!(
-            estr.cashflows().map(|table| table.amounts()),
-            euribor.cashflows().map(|table| table.amounts())
+            estr.cashflows()
+                .map(crate::core::evaluationresults::CashflowsTable::amounts),
+            euribor
+                .cashflows()
+                .map(crate::core::evaluationresults::CashflowsTable::amounts)
         );
         assert!(trade
             .instrument()
@@ -1969,10 +1972,13 @@ mod tests {
                     }
                 }
             }
-            prefix_value += (side.sign() * 100_000.0 - repaid)
-                * (-0.03 * DayCounter::Actual365.year_fraction(provider.date, end)).exp();
+            let outstanding = side.sign().mul_add(100_000.0, -repaid);
+            prefix_value = outstanding.mul_add(
+                (-0.03 * DayCounter::Actual365.year_fraction(provider.date, end)).exp(),
+                prefix_value,
+            );
             assert!(
-                (prefix_value - side.sign() * 100_000.0).abs() < 1e-5,
+                side.sign().mul_add(-100_000.0, prefix_value).abs() < 1e-5,
                 "segment {segment}, rebuild={rebuild}: {prefix_value}"
             );
         }
@@ -2049,7 +2055,9 @@ mod tests {
                         &provider,
                     )?;
                     assert!(
-                        (par.price().unwrap_or_default() - side.sign() * 100_000.0).abs() < 1e-5
+                        f64::mul_add(side.sign(), -100_000.0, par.price().unwrap_or_default())
+                            .abs()
+                            < 1e-5
                     );
                     let table = par
                         .cashflows()
@@ -2057,8 +2065,12 @@ mod tests {
                     assert_prefixes_at_par(table, &provider, side, rebuild)?;
                     assert_eq!(original.price(), result.price());
                     assert_eq!(
-                        original.cashflows().map(|table| table.amounts()),
-                        result.cashflows().map(|table| table.amounts())
+                        original
+                            .cashflows()
+                            .map(crate::core::evaluationresults::CashflowsTable::amounts),
+                        result
+                            .cashflows()
+                            .map(crate::core::evaluationresults::CashflowsTable::amounts)
                     );
                 }
             }
@@ -2122,7 +2134,7 @@ mod tests {
         let builder = default_loan_builder()
             .with_coupons(coupons(0.01, 0.06))
             .with_initial_amortization_rate(0.05);
-        let trade = LoanTrade::new(builder.clone().build()?, provider.date, Side::LongReceive);
+        let trade = LoanTrade::new(builder.build()?, provider.date, Side::LongReceive);
         for rebuild in [false, true] {
             let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
             let rates = (0..2)
@@ -2200,7 +2212,7 @@ mod tests {
                 .with_notional(250_000.0)
                 .with_coupons(vec![rate])
                 .with_initial_amortization_rate(if floating { 0.05 } else { 0.06 });
-            let trade = LoanTrade::new(builder.clone().build()?, provider.date, Side::LongReceive);
+            let trade = LoanTrade::new(builder.build()?, provider.date, Side::LongReceive);
             let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(true);
             let fair = pricer
                 .evaluate(&trade, &[Request::FairRate(0)], &provider)?
@@ -2258,11 +2270,7 @@ mod tests {
             let original_builder = default_loan_builder()
                 .with_coupons(vec![rate])
                 .with_initial_amortization_rate(original_rate);
-            let trade = LoanTrade::new(
-                original_builder.clone().build()?,
-                provider.date,
-                Side::LongReceive,
-            );
+            let trade = LoanTrade::new(original_builder.build()?, provider.date, Side::LongReceive);
             let snapshot = contractual_redemptions(trade.instrument());
             for rebuild in [false, true] {
                 let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
@@ -2413,7 +2421,10 @@ mod tests {
         let (growth, annuity) = periods
             .iter()
             .fold((1.0, 0.0), |(growth, annuity), (rate, _)| {
-                (growth * (1.0 + rate), annuity * (1.0 + rate) + 1.0)
+                (
+                    growth * (1.0 + rate),
+                    f64::mul_add(annuity, 1.0 + rate, 1.0),
+                )
             });
         let installment = principal * growth / annuity;
         let mut balance = principal;
@@ -2433,9 +2444,9 @@ mod tests {
             balance -= redemption;
             let discounted = receipt * (-discount_rate * time).exp();
             expected_pv += discounted;
-            expected_sensitivity -= time * discounted;
-            up_pv += receipt * (-(discount_rate + bump) * time).exp();
-            down_pv += receipt * (-(discount_rate - bump) * time).exp();
+            expected_sensitivity = f64::mul_add(time, -discounted, expected_sensitivity);
+            up_pv = f64::mul_add(receipt, (-(discount_rate + bump) * time).exp(), up_pv);
+            down_pv = f64::mul_add(receipt, (-(discount_rate - bump) * time).exp(), down_pv);
         }
         let provider = build_test_market(discount_rate, 0.04, 0.0);
         let loan = default_loan_builder()
@@ -2552,7 +2563,7 @@ mod tests {
         let risk = result
             .sensitivities()
             .ok_or_else(|| QSError::ValueNotSetErr("Loan risk".into()))?;
-        assert!(!risk.instrument_keys().is_empty());
+        assert_ne!(risk.instrument_keys(), [] as [String; 0]);
         assert_eq!(risk.instrument_keys().len(), risk.exposure().len());
         let exposures = risk
             .instrument_keys()

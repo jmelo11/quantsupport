@@ -207,10 +207,10 @@ mod tests {
     }
 
     #[test]
-    fn builder_supports_single_quote_and_propagates_extrapolation_policy() -> Result<()> {
+    fn builder_supports_single_quote_and_propagates_extrapolation_policy() -> crate::TestResult {
         for policy in [ExtrapolationPolicy::Reject, ExtrapolationPolicy::Flat] {
             let elements = build(&[(QUOTE, 0.20)], policy)?;
-            let element = elements.get(&MarketIndex::SOFR).expect("built cube").cube();
+            let element = elements.get(&MarketIndex::SOFR).ok_or("built cube")?.cube();
             assert!(
                 (element
                     .volatility_from_period(
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_rejects_empty_invalid_and_aliased_nodes() {
+    fn builder_rejects_empty_invalid_and_aliased_nodes() -> crate::TestResult {
         for policy in [ExtrapolationPolicy::Reject, ExtrapolationPolicy::Flat] {
             assert!(build(&[], policy).is_err());
             for value in [-0.01, f64::NAN, f64::INFINITY] {
@@ -261,9 +261,10 @@ mod tests {
             ] {
                 let error = build(&nodes, policy)
                     .err()
-                    .expect("aliased coordinates must fail");
+                    .ok_or("aliased coordinates must fail")?;
                 assert!(error.to_string().contains("Duplicate"));
             }
         }
+        Ok(())
     }
 }

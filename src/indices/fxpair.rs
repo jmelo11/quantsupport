@@ -115,17 +115,18 @@ mod tests {
     }
 
     #[test]
-    fn inverted_swaps_base_and_quote() {
-        let pair = FxPair::new(Currency::EUR, Currency::USD).unwrap();
+    fn inverted_swaps_base_and_quote() -> crate::TestResult {
+        let pair = FxPair::new(Currency::EUR, Currency::USD)?;
         let inv = pair.inverted();
         assert_eq!(inv.base(), Currency::USD);
         assert_eq!(inv.quote(), Currency::EUR);
+        Ok(())
     }
 
     #[test]
-    fn canonical_is_stable() {
-        let eurusd = FxPair::new(Currency::EUR, Currency::USD).unwrap();
-        let usdeur = FxPair::new(Currency::USD, Currency::EUR).unwrap();
+    fn canonical_is_stable() -> crate::TestResult {
+        let eurusd = FxPair::new(Currency::EUR, Currency::USD)?;
+        let usdeur = FxPair::new(Currency::USD, Currency::EUR)?;
 
         let (c1, inv1) = eurusd.canonical();
         let (c2, inv2) = usdeur.canonical();
@@ -136,22 +137,25 @@ mod tests {
         );
         assert!(!inv1, "EURUSD should already be canonical (EUR < USD)");
         assert!(inv2, "USDEUR should be flagged as inverted");
+        Ok(())
     }
 
     #[test]
-    fn canonical_key_matches_for_both_orientations() {
-        let eurusd = FxPair::new(Currency::EUR, Currency::USD).unwrap();
+    fn canonical_key_matches_for_both_orientations() -> crate::TestResult {
+        let eurusd = FxPair::new(Currency::EUR, Currency::USD)?;
         let usdeur = eurusd.inverted();
         assert_eq!(eurusd.canonical_key(), usdeur.canonical_key());
+        Ok(())
     }
 
     #[test]
-    fn display_and_from_str_round_trip() {
-        let pair = FxPair::new(Currency::EUR, Currency::USD).unwrap();
+    fn display_and_from_str_round_trip() -> crate::TestResult {
+        let pair = FxPair::new(Currency::EUR, Currency::USD)?;
         let s = pair.to_string();
         assert_eq!(s, "EURUSD");
-        let parsed: FxPair = s.parse().unwrap();
+        let parsed: FxPair = s.parse()?;
         assert_eq!(parsed, pair);
+        Ok(())
     }
 
     #[test]

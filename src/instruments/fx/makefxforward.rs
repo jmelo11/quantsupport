@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_deliverable_outright_forward() {
+    fn builds_deliverable_outright_forward() -> crate::TestResult {
         let fx_forward = MakeFxForward::default()
             .with_identifier("EURUSD-1M".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
@@ -298,17 +298,17 @@ mod tests {
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
             .with_day_counter(DayCounter::Actual360)
-            .build()
-            .expect("deliverable outright forward should build");
+            .build()?;
 
         assert_eq!(fx_forward.forward_price(), Some(1.1025));
         assert_eq!(fx_forward.forward_points(), None);
         assert!(fx_forward.is_outright());
         assert!(fx_forward.is_deliverable());
+        Ok(())
     }
 
     #[test]
-    fn builds_ndf_with_forward_points() {
+    fn builds_ndf_with_forward_points() -> crate::TestResult {
         let fixing_date = Date::new(2026, 4, 3);
         let delivery_date = Date::new(2026, 4, 6);
 
@@ -319,8 +319,7 @@ mod tests {
             .with_base_currency(Currency::USD)
             .with_quote_currency(Currency::KRW)
             .as_ndf(fixing_date, Currency::USD)
-            .build()
-            .expect("ndf with forward points should build");
+            .build()?;
 
         assert_eq!(fx_forward.forward_price(), None);
         assert_eq!(fx_forward.forward_points(), Some(12.5));
@@ -335,25 +334,28 @@ mod tests {
                 settlement_currency: Currency::USD,
             }
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_missing_forward_quote() {
+    fn rejects_missing_forward_quote() -> crate::TestResult {
         let err = MakeFxForward::default()
             .with_identifier("EURUSD-1M".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
             .build()
-            .expect_err("missing forward quote should fail");
+            .err()
+            .ok_or("missing forward quote should fail")?;
 
         assert!(err
             .to_string()
             .contains("Either forward price or forward points"));
+        Ok(())
     }
 
     #[test]
-    fn rejects_ndf_fixing_after_delivery() {
+    fn rejects_ndf_fixing_after_delivery() -> crate::TestResult {
         let err = MakeFxForward::default()
             .with_identifier("USDKRW-1M-NDF".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
@@ -362,11 +364,13 @@ mod tests {
             .with_quote_currency(Currency::KRW)
             .as_ndf(Date::new(2026, 4, 7), Currency::USD)
             .build()
-            .expect_err("invalid ndf fixing should fail");
+            .err()
+            .ok_or("invalid ndf fixing should fail")?;
 
         assert!(err
             .to_string()
             .contains("NDF fixing date cannot be after delivery date"));
+        Ok(())
     }
 }
 

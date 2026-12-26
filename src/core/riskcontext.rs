@@ -619,7 +619,7 @@ mod tests {
     /// Evaluates a discount factor and its reported market sensitivities.
     fn factor_risk(
         provider: &impl MarketDataProvider,
-        index: MarketIndex,
+        index: &MarketIndex,
         date: Date,
     ) -> Result<(f64, HashMap<String, f64>)> {
         let _capture = RecordingScope::new();
@@ -632,7 +632,7 @@ mod tests {
         let element = market
             .constructed_elements_mut()
             .discount_curves_mut()
-            .get_mut(&index)
+            .get_mut(index)
             .ok_or_else(|| QSError::NotFoundErr(format!("discount curve {index}")))?;
         Recording::start();
         element.curve_mut().register_pillars();
@@ -640,7 +640,9 @@ mod tests {
         let factor = curve.discount_factor(date)?;
         factor.differentiate()?;
         let mut risk = HashMap::new();
-        let pillars = curve.pillars().expect("labelled discount inputs");
+        let pillars = curve
+            .pillars()
+            .ok_or_else(|| QSError::NotFoundErr("labelled discount inputs".into()))?;
         assert!(!pillars.is_empty(), "missing risk inputs for {index}");
         for (label, value) in pillars {
             *risk.entry(label).or_insert(0.0) += value.derivative()?.value();
@@ -654,17 +656,20 @@ mod tests {
     }
 
     #[test]
-    fn zero_risk_matches_node_bumps_and_preserves_off_grid_prices() -> Result<()> {
+    fn zero_risk_matches_node_bumps_and_preserves_off_grid_prices() -> crate::TestResult {
         let context = context()?;
         let index = MarketIndex::ESTR;
         let view =
             context.with_zero_rate_risk(&[ZeroRateRisk::new(index.clone(), definition())])?;
         let query = Date::new(2027, 7, 15);
-        let (base_value, _) = factor_risk(&context, index.clone(), query)?;
-        let (value, risk) = factor_risk(&view, index.clone(), query)?;
+        let (base_value, _) = factor_risk(&context, &index, query)?;
+        let (value, risk) = factor_risk(&view, &index, query)?;
         assert_eq!(value, base_value);
         let curves = requested_curves(&context, &[index])?;
-        let nodes = curves[&MarketIndex::ESTR].curve().nodes().unwrap();
+        let nodes = curves[&MarketIndex::ESTR]
+            .curve()
+            .nodes()
+            .ok_or("missing nodes")?;
         let dates: Vec<_> = nodes.iter().map(|(date, _)| *date).collect();
         assert_eq!(view.target_labels().len(), dates.len() - 1);
         for (column, label) in view.target_labels().iter().enumerate() {
@@ -702,7 +707,7 @@ mod tests {
 
     /// Checks custom risk dates and rate conventions through the ordinary pricer interface.
     #[test]
-    fn zero_risk_conventions_custom_dates_and_pricer_integration() -> Result<()> {
+    fn zero_risk_conventions_custom_dates_and_pricer_integration() -> crate::TestResult {
         let context = context()?;
         let maturity = Date::new(2027, 7, 15);
         let rate_definition = RateDefinition::new(
@@ -740,17 +745,17 @@ mod tests {
             let result =
                 pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &view)?;
             assert_eq!(
-                result.price().expect("projected price"),
-                base.price().expect("native price")
+                result.price().ok_or("projected price")?,
+                base.price().ok_or("native price")?
             );
-            let sensitivities = result.sensitivities().expect("projected zero-rate risk");
+            let sensitivities = result.sensitivities().ok_or("projected zero-rate risk")?;
             assert_eq!(sensitivities.instrument_keys(), view.target_labels());
             assert!(sensitivities
                 .exposure()
                 .iter()
                 .any(|value| value.abs() > 0.0));
         }
-        let (factor, risk) = factor_risk(&view, MarketIndex::ESTR, Date::new(2027, 1, 15))?;
+        let (factor, risk) = factor_risk(&view, &MarketIndex::ESTR, Date::new(2027, 1, 15))?;
         let zero = view.target_values()[0];
         let time =
             DayCounter::Actual360.year_fraction(context.evaluation_date(), Date::new(2027, 1, 15));
@@ -769,8 +774,8 @@ mod tests {
             .collect::<Result<_>>()?;
         let view = context.reproject_risk(&targets)?;
         let query = Date::new(2027, 7, 15);
-        let (value, risk) = factor_risk(&view, MarketIndex::ESTR, query)?;
-        assert_eq!(value, factor_risk(&context, MarketIndex::ESTR, query)?.0);
+        let (value, risk) = factor_risk(&view, &MarketIndex::ESTR, query)?;
+        assert_eq!(value, factor_risk(&context, &MarketIndex::ESTR, query)?.0);
         assert_eq!(view.target_labels().len(), targets.len());
         for (column, label) in view.target_labels().iter().enumerate() {
             let finite_difference = central_difference(|shift| {
@@ -794,7 +799,7 @@ mod tests {
                     .clone()
                     .with_quote_store(quotes)
                     .with_curve_configurations(vec![config]);
-                Ok(factor_risk(&bumped, MarketIndex::ESTR, query)?.0)
+                Ok(factor_risk(&bumped, &MarketIndex::ESTR, query)?.0)
             })?;
             assert!(
                 (risk[label] - finite_difference).abs() < 5e-4,
@@ -807,7 +812,7 @@ mod tests {
 
     /// Checks that an identity projection uses the selected market quote side.
     #[test]
-    fn identity_reprojection_respects_selected_quote_side() -> Result<()> {
+    fn identity_reprojection_respects_selected_quote_side() -> crate::TestResult {
         for level in [Level::Mid, Level::Bid, Level::Ask] {
             let context = context()?.with_quote_level(level);
             let targets: Vec<_> = context.curve_configurations()[0]
@@ -817,8 +822,8 @@ mod tests {
                 .collect::<Result<_>>()?;
             let view = context.reproject_risk(&targets)?;
             let query = Date::new(2027, 7, 15);
-            let native = factor_risk(&context, MarketIndex::ESTR, query)?;
-            let projected = factor_risk(&view, MarketIndex::ESTR, query)?;
+            let native = factor_risk(&context, &MarketIndex::ESTR, query)?;
+            let projected = factor_risk(&view, &MarketIndex::ESTR, query)?;
             assert_eq!(native.0, projected.0);
             assert_eq!(native.1.len(), targets.len());
             assert_eq!(projected.1.len(), targets.len());
@@ -831,7 +836,7 @@ mod tests {
                     (context
                         .quote_store()
                         .quote(label)
-                        .unwrap()
+                        .ok_or("missing quote")?
                         .levels()
                         .value(level)?
                         - value)
@@ -845,30 +850,34 @@ mod tests {
 
     /// Checks that constructing a risk view preserves its enclosing capture and the native pillars.
     #[test]
-    fn transformation_preserves_existing_capture_and_native_pillars() -> Result<()> {
+    fn transformation_preserves_existing_capture_and_native_pillars() -> crate::TestResult {
         let context = context()?;
         let curves = requested_curves(&context, &[MarketIndex::ESTR])?;
         let _capture = RecordingScope::new();
         Recording::start();
         let x = Recorded::new(2.0);
-        let y: Recorded = (x * x).into();
+        let y: Recorded = x * x;
         let mut curve = curves[&MarketIndex::ESTR].clone();
         curve.curve_mut().register_pillars();
-        let pillar_ids = || {
+        let pillar_ids = || -> crate::TestResult<Vec<_>> {
             curve
                 .curve()
                 .pillars()
-                .expect("native pillars")
+                .ok_or("native pillars")?
                 .into_iter()
-                .map(|(_, value)| value.identity().expect("registered input"))
-                .collect::<Vec<_>>()
+                .map(|(_, value)| {
+                    value
+                        .identity()
+                        .ok_or_else(|| "missing registered input".into())
+                })
+                .collect()
         };
-        let original = pillar_ids();
+        let original = pillar_ids()?;
         assert_eq!(original.len(), 2);
         let view =
             context.with_zero_rate_risk(&[ZeroRateRisk::new(MarketIndex::ESTR, definition())])?;
-        assert_eq!(original, pillar_ids());
-        let _ = factor_risk(&view, MarketIndex::ESTR, Date::new(2027, 7, 15))?;
+        assert_eq!(original, pillar_ids()?);
+        let _ = factor_risk(&view, &MarketIndex::ESTR, Date::new(2027, 7, 15))?;
         assert!(context.with_zero_rate_risk(&[]).is_err());
         y.differentiate()?;
         assert_eq!(x.derivative()?.value(), 4.0);
@@ -922,7 +931,7 @@ mod tests {
             .with_dates(vec![Date::new(2027, 1, 15), Date::new(2028, 1, 15)]);
         let view = context.with_zero_rate_risk(&[grid])?;
         let query = Date::new(2027, 7, 15);
-        let (value, risk) = factor_risk(&view, MarketIndex::ESTR, query)?;
+        let (value, risk) = factor_risk(&view, &MarketIndex::ESTR, query)?;
         let time = DayCounter::Actual365.year_fraction(date, query);
         assert_eq!(view.target_labels().len(), 2);
         for label in view.target_labels() {
@@ -967,12 +976,12 @@ mod tests {
             .with_quote_store(quotes)
             .with_curve_configurations(configurations);
         let query = Date::new(2028, 2, 24);
-        let (base, native) = factor_risk(&context, MarketIndex::TermSOFR3m, query)?;
+        let (base, native) = factor_risk(&context, &MarketIndex::TermSOFR3m, query)?;
         assert!(parent.iter().any(|label| native[*label].abs() > 1e-5));
 
         let partial =
             context.with_zero_rate_risk(&[ZeroRateRisk::new(MarketIndex::SOFR, definition())])?;
-        let (partial_value, partial_risk) = factor_risk(&partial, MarketIndex::TermSOFR3m, query)?;
+        let (partial_value, partial_risk) = factor_risk(&partial, &MarketIndex::TermSOFR3m, query)?;
         assert_eq!(partial_value, base);
         for label in child {
             assert!((partial_risk[label] - native[label]).abs() < 1e-10);
@@ -985,7 +994,7 @@ mod tests {
             ZeroRateRisk::new(MarketIndex::SOFR, definition()),
             ZeroRateRisk::new(MarketIndex::TermSOFR3m, definition()),
         ])?;
-        let (joint_value, joint_risk) = factor_risk(&joint, MarketIndex::TermSOFR3m, query)?;
+        let (joint_value, joint_risk) = factor_risk(&joint, &MarketIndex::TermSOFR3m, query)?;
         assert_eq!(joint_value, base);
         for label in &joint.target_labels()[..2] {
             assert!(joint_risk[label].abs() < 1e-8);
@@ -997,7 +1006,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let identity = context.reproject_risk(&targets)?;
         let (projected_value, projected_risk) =
-            factor_risk(&identity, MarketIndex::TermSOFR3m, query)?;
+            factor_risk(&identity, &MarketIndex::TermSOFR3m, query)?;
         assert_eq!(projected_value, base);
         for (label, exposure) in native {
             assert!((exposure - projected_risk[&label]).abs() < 1e-4, "{label}");

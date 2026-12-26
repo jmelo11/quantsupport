@@ -1727,7 +1727,7 @@ mod preparation_tests {
                 let mut draws = [0.0; 3];
                 for path in 0..model.n_paths() {
                     plan.fill_draws(path, &mut draws, &mut [0.0; 3])?;
-                    covariance += draws[0] * draws[2];
+                    covariance = f64::mul_add(draws[0], draws[2], covariance);
                     rate_variance += draws[0].powi(2);
                     fx_variance += draws[2].powi(2);
                 }
@@ -1859,21 +1859,26 @@ mod preparation_tests {
     }
 
     #[test]
-    fn changing_just_the_projection_start_invalidates_the_prepared_binding() -> Result<()> {
+    fn changing_just_the_projection_start_invalidates_the_prepared_binding() -> crate::TestResult {
         let start = Date::new(2025, 1, 1);
         let (mut engine, mut sets, _) = fixture(false, 0.94)?;
         let (mut fresh_engine, mut fresh, _) = fixture(false, 0.94)?;
-        let set_start = |sets: &mut HashMap<String, NettingSet>, forecast_start| {
-            let coupon = &mut sets.get_mut("client").unwrap().claims_mut()[1];
-            coupon.set_partial_fixing(1.002, start, forecast_start);
-            coupon.set_idx(1);
-        };
-        set_start(&mut sets, start + 30);
+        let set_start =
+            |sets: &mut HashMap<String, NettingSet>, forecast_start| -> crate::TestResult {
+                let coupon = &mut sets
+                    .get_mut("client")
+                    .ok_or("missing netting set")?
+                    .claims_mut()[1];
+                coupon.set_partial_fixing(1.002, start, forecast_start);
+                coupon.set_idx(1);
+                Ok(())
+            };
+        set_start(&mut sets, start + 30)?;
         let previous = engine.run(&mut sets)?;
         let key = binding_key(&sets);
-        set_start(&mut sets, start + 60);
+        set_start(&mut sets, start + 60)?;
         assert_ne!(key, binding_key(&sets));
-        set_start(&mut fresh, start + 60);
+        set_start(&mut fresh, start + 60)?;
         let result = engine.run(&mut sets)?;
         check(&result, &fresh_engine.run(&mut fresh)?);
         assert_ne!(values(&previous), values(&result));
@@ -1957,19 +1962,20 @@ mod preparation_tests {
     }
 
     #[test]
-    fn claim_mutation_invalidates_prepared_values() -> Result<()> {
+    fn claim_mutation_invalidates_prepared_values() -> crate::TestResult {
         let original = portfolio(false, 15.0, 0.001, None);
         let mut updated = portfolio(false, 15.0, 0.001, None);
         updated
             .get_mut("client")
-            .unwrap()
+            .ok_or("missing netting set")?
             .claims_vec_mut()
             .remove(0);
-        check_rebinding(original, updated)
+        check_rebinding(original, updated)?;
+        Ok(())
     }
 
     #[test]
-    fn fixing_a_projected_coupon_removes_the_forward_request() -> Result<()> {
+    fn fixing_a_projected_coupon_removes_the_forward_request() -> crate::TestResult {
         let (mut engine, mut sets, _) = fixture(false, 0.94)?;
         let old = engine.run(&mut sets)?;
         assert!(engine
@@ -1977,7 +1983,10 @@ mod preparation_tests {
             .requests
             .iter()
             .any(|request| request.forward_rate_request.is_some()));
-        sets.get_mut("client").unwrap().claims_mut()[1].set_realized_fixing(0.02);
+        sets.get_mut("client")
+            .ok_or("missing netting set")?
+            .claims_mut()[1]
+            .set_realized_fixing(0.02);
         let (mut fresh_engine, _, _) = fixture(false, 0.94)?;
         let mut fresh_sets = portfolio(false, 15.0, 0.001, Some(0.02));
         let expected = reference(&mut fresh_engine, &mut fresh_sets)?;

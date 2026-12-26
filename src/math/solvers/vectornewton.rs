@@ -164,7 +164,7 @@ mod tests {
 
     impl ContFunc<[f64], Vec<f64>> for SquareRootProblem {
         fn call(&self, x: &[f64]) -> Result<Vec<f64>> {
-            Ok(vec![x[0] * x[0] - self.target])
+            Ok(vec![x[0].mul_add(x[0], -self.target)])
         }
     }
 
@@ -177,22 +177,21 @@ mod tests {
     impl VectorFunc<f64, f64> for SquareRootProblem {}
 
     #[test]
-    fn solves_f64_system_and_reuses_jacobian() {
+    fn solves_f64_system_and_reuses_jacobian() -> crate::TestResult {
         let _guard = TEST_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let solver = VectorNewton::<SquareRootProblem>::new(1e-12, 32);
-        let solution = solver
-            .solve(&SquareRootProblem { target: 4.0 }, &[1.5])
-            .expect("vector Newton should converge");
+        let solution = solver.solve(&SquareRootProblem { target: 4.0 }, &[1.5])?;
 
         assert!((solution.x[0] - 2.0).abs() < 1e-10);
-        let jacobian = solution.jacobian.as_ref().expect("solver jacobian");
+        let jacobian = solution.jacobian.as_ref().ok_or("solver jacobian")?;
         assert!((jacobian[0][0] - 4.0).abs() < 1e-8);
 
         let problem = SquareRootProblem { target: 4.0 };
-        let ift = problem.solve_ift(&solution.x, &[1.0]).expect("ift solve");
+        let ift = problem.solve_ift(&solution.x, &[1.0])?;
         assert!((ift[0][0] + 0.25).abs() < 1e-8);
+        Ok(())
     }
 }

@@ -95,7 +95,7 @@ mod tests {
     use super::ClosedFormHullWhiteCapPricer;
 
     #[test]
-    fn quarterly_cap_and_floor_match_sums_of_hull_white_bond_options() -> Result<()> {
+    fn quarterly_cap_and_floor_match_sums_of_hull_white_bond_options() -> crate::TestResult {
         let engine = ClosedFormHullWhiteCapPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
         let market = flat_market(SIMPLE_RATE);
         let curve = FlatForwardTermStructure::new(today(), SIMPLE_RATE, RateDefinition::default());
@@ -128,8 +128,9 @@ mod tests {
                 };
                 expected += premium;
             }
+            let price = result.price().ok_or("missing price")?;
             assert!(
-                (result.price().unwrap() - NOTIONAL_USD * expected).abs() < 1e-4,
+                NOTIONAL_USD.mul_add(-expected, price).abs() < 1e-4,
                 "{kind:?}"
             );
         }

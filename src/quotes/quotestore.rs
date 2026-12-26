@@ -155,29 +155,29 @@ impl QuoteSelector for QuoteStore {
 mod tests {
     use super::*;
 
-    fn quote(identifier: &str, mid: f64) -> Quote {
-        Quote::new(identifier.parse().unwrap(), QuoteLevels::with_mid(mid))
+    fn quote(identifier: &str, mid: f64) -> Result<Quote, QSError> {
+        Ok(Quote::new(identifier.parse()?, QuoteLevels::with_mid(mid)))
     }
 
     #[test]
-    fn lookup_selection_and_replacement_ignore_identifier_case() {
+    fn lookup_selection_and_replacement_ignore_identifier_case() -> crate::TestResult {
         let mut store = QuoteStore::new(Date::new(2026, 1, 15));
-        store.add_quote(quote("Swap_USD_SOFR_5Y_Annual", 0.03));
+        store.add_quote(quote("Swap_USD_SOFR_5Y_Annual", 0.03)?);
         assert_eq!(
             store
                 .quote("sWaP_usd_sofr_5y_annual")
-                .unwrap()
+                .ok_or("missing quote")?
                 .levels()
                 .mid(),
             Some(0.03)
         );
         assert!(store.select("SWAP_USD_SOFR_5Y_ANNUAL").is_some());
-        store.add_quote(quote("swap_usd_sofr_5y_annual", 0.04));
+        store.add_quote(quote("swap_usd_sofr_5y_annual", 0.04)?);
         assert_eq!(store.quotes().len(), 1);
         assert_eq!(
             store
                 .quote("Swap_USD_SOFR_5Y_Annual")
-                .unwrap()
+                .ok_or("missing quote")?
                 .levels()
                 .mid(),
             Some(0.04)
@@ -185,35 +185,38 @@ mod tests {
         assert_eq!(
             store
                 .quote("SWAP_USD_SOFR_5Y_ANNUAL")
-                .unwrap()
+                .ok_or("missing quote")?
                 .details()
                 .identifier(),
             "swap_usd_sofr_5y_annual"
         );
         assert!(store.remove_quote("SWAP_USD_SOFR_5Y_ANNUAL").is_some());
         assert!(store.quotes().is_empty());
+        Ok(())
     }
 
     #[test]
-    fn native_serde_rebuilds_the_lookup_index_and_preserves_display_names() {
+    fn native_serde_rebuilds_the_lookup_index_and_preserves_display_names() -> crate::TestResult {
         let mut store = QuoteStore::new(Date::new(2026, 1, 15));
         store.add_quote(quote(
             "FixedRateBond_USD_SOFR_5Y_Annual_0.04_AnchorPrice",
             99.0,
-        ));
-        let encoded = serde_json::to_value(&store).unwrap();
+        )?);
+        let encoded = serde_json::to_value(&store)?;
         assert!(encoded.get("identifiers").is_none());
-        let decoded: QuoteStore = serde_json::from_value(encoded).unwrap();
+        let decoded: QuoteStore = serde_json::from_value(encoded)?;
         assert!(decoded
             .select("fixedratebond_usd_sofr_5y_annual_0.04_anchorprice")
             .is_some());
         assert!(decoded
             .quotes()
             .contains_key("FixedRateBond_USD_SOFR_5Y_Annual_0.04_AnchorPrice"));
+        Ok(())
     }
 
     #[test]
-    fn imports_reject_duplicates_in_either_order_but_updates_replace_all_levels() {
+    fn imports_reject_duplicates_in_either_order_but_updates_replace_all_levels(
+    ) -> crate::TestResult {
         let reference_date = Date::new(2026, 1, 15);
         let original = QuoteRecord {
             identifier: "OIS_USD_SOFR_1Y".into(),
@@ -242,17 +245,19 @@ mod tests {
         let mut store = QuoteStore::try_from(QuoteStoreRecords {
             reference_date,
             quotes: vec![original],
-        })
-        .unwrap();
-        store.add_quote(quote("ois_usd_sofr_1y", 0.04));
-        let levels = store.quote("OIS_USD_SOFR_1Y").unwrap().levels();
+        })?;
+        store.add_quote(quote("ois_usd_sofr_1y", 0.04)?);
+        let levels = store
+            .quote("OIS_USD_SOFR_1Y")
+            .ok_or("missing quote")?
+            .levels();
         assert_eq!(
             (levels.mid(), levels.bid(), levels.ask()),
             (Some(0.04), None, None)
         );
-        let mut encoded = serde_json::to_value(&store).unwrap();
-        encoded["quotes"]["duplicate"] =
-            serde_json::to_value(quote("OIS_USD_SOFR_1Y", 0.05)).unwrap();
+        let mut encoded = serde_json::to_value(&store)?;
+        encoded["quotes"]["duplicate"] = serde_json::to_value(quote("OIS_USD_SOFR_1Y", 0.05)?)?;
         assert!(serde_json::from_value::<QuoteStore>(encoded).is_err());
+        Ok(())
     }
 }

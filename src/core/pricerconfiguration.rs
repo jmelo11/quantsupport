@@ -485,9 +485,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loan_configuration_defaults_roundtrips_and_rejects_incompatible_pricers() {
+    fn loan_configuration_defaults_roundtrips_and_rejects_incompatible_pricers() -> crate::TestResult
+    {
         let configuration: PricerConfiguration =
-            serde_json::from_str(r#"{"instrument_type":"Loan","pricer":{"Loan":{}}}"#).unwrap();
+            serde_json::from_str(r#"{"instrument_type":"Loan","pricer":{"Loan":{}}}"#)?;
         assert!(configuration.validate().is_ok());
         assert!(matches!(
             configuration.pricer(),
@@ -496,8 +497,8 @@ mod tests {
                 rebuild_amortization_for_fair_rate: false,
             }
         ));
-        let serialized = serde_json::to_string(&configuration).unwrap();
-        let restored: PricerConfiguration = serde_json::from_str(&serialized).unwrap();
+        let serialized = serde_json::to_string(&configuration)?;
+        let restored: PricerConfiguration = serde_json::from_str(&serialized)?;
         assert_eq!(restored.instrument_type(), InstrumentType::Loan);
         assert!(restored.validate().is_ok());
         assert!(PricerConfiguration::new(
@@ -518,22 +519,20 @@ mod tests {
             r#"{"instrument_type":"Loan","pricer":{"Loan":{"unknown_setting":true}}}"#,
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_uses_distinct_discounted_cashflow_configuration() {
+    fn ois_uses_distinct_discounted_cashflow_configuration() -> crate::TestResult {
         let json = r#"{
             "instrument_type": "OIS",
             "pricer": "DiscountedCashflow"
         }"#;
-        let configuration: PricerConfiguration = serde_json::from_str(json).unwrap();
+        let configuration: PricerConfiguration = serde_json::from_str(json)?;
         assert_eq!(configuration.instrument_type(), InstrumentType::OIS);
         assert_ne!(configuration.instrument_type(), InstrumentType::Swap);
         assert!(configuration.validate().is_ok());
-        assert_eq!(
-            serde_json::to_string(&InstrumentType::OIS).unwrap(),
-            "\"OIS\""
-        );
+        assert_eq!(serde_json::to_string(&InstrumentType::OIS)?, "\"OIS\"");
         let incompatible = PricerConfiguration::new(
             InstrumentType::OIS,
             PricerImplementation::TreeBased {
@@ -542,6 +541,7 @@ mod tests {
             Vec::new(),
         );
         assert!(incompatible.validate().is_err());
+        Ok(())
     }
 
     #[test]

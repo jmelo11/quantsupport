@@ -153,9 +153,8 @@ mod tests {
 
         let ctx = PricingContext::new();
         let result = evaluator.evaluate(&UnregisteredTrade, &[Request::Value], &ctx);
-        let err = match result {
-            Ok(_) => panic!("expected downcast failure"),
-            Err(err) => err,
+        let Err(err) = result else {
+            panic!("expected downcast failure");
         };
         assert!(
             err.to_string().contains("DummyTrade"),

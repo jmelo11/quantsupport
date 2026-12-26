@@ -243,7 +243,7 @@ mod tests {
                 match policy {
                     ExtrapolationPolicy::Reject => assert!(outside.is_err(), "{quote}"),
                     ExtrapolationPolicy::Flat => {
-                        assert!((outside?.value() - 0.20).abs() < 1e-12, "{quote}")
+                        assert!((outside?.value() - 0.20).abs() < 1e-12, "{quote}");
                     }
                 }
             }
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn caplet_surface_rejects_cross_tenor_interpolation_in_either_order() -> Result<()> {
+    fn caplet_surface_rejects_cross_tenor_interpolation_in_either_order() -> crate::TestResult {
         let three_month = (
             "CapletFloorlet_USD_SOFR_3M_1Y_Absolute_0.035_Straddle_Black",
             0.20,
@@ -262,7 +262,9 @@ mod tests {
             0.30,
         );
         for nodes in [[three_month, six_month], [six_month, three_month]] {
-            let error = build(&nodes, ExtrapolationPolicy::Reject).err().unwrap();
+            let error = build(&nodes, ExtrapolationPolicy::Reject)
+                .err()
+                .ok_or("expected an error")?;
             assert!(error.to_string().contains("index tenor"));
         }
         let later_expiry = (
@@ -278,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_rejects_empty_invalid_and_aliased_nodes() {
+    fn builder_rejects_empty_invalid_and_aliased_nodes() -> crate::TestResult {
         for policy in [ExtrapolationPolicy::Reject, ExtrapolationPolicy::Flat] {
             assert!(build(&[], policy).is_err());
             for value in [-0.01, f64::NAN, f64::INFINITY] {
@@ -313,9 +315,10 @@ mod tests {
             ] {
                 let error = build(&nodes, policy)
                     .err()
-                    .expect("aliased coordinates must fail");
+                    .ok_or("aliased coordinates must fail")?;
                 assert!(error.to_string().contains("Duplicate"));
             }
         }
+        Ok(())
     }
 }

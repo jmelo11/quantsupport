@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_quotes_match_builtin_indices_in_any_case() -> Result<()> {
+    fn direct_quotes_match_builtin_indices_in_any_case() -> crate::TestResult {
         let reference_date = Date::new(2026, 2, 24);
         let pillar_date = Date::new(2026, 3, 3);
         for (label, value, expected) in [
@@ -258,7 +258,9 @@ mod tests {
                 .value();
             assert!((factor - expected).abs() < 1e-12, "{label}");
             assert_eq!(
-                snapshots[&MarketIndex::EURIBOR3m].pillar_labels().unwrap(),
+                snapshots[&MarketIndex::EURIBOR3m]
+                    .pillar_labels()
+                    .ok_or("missing pillar labels")?,
                 &[label]
             );
         }
@@ -266,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_quotes_preserve_labels_and_parent_bump_coordinates() -> Result<()> {
+    fn direct_quotes_preserve_labels_and_parent_bump_coordinates() -> crate::TestResult {
         for (observations, expected, bumped) in [
             (
                 [
@@ -299,8 +301,13 @@ mod tests {
                     .abs()
                     < 1e-12
             );
-            let snapshot = snapshots.get_mut(&MarketIndex::ESTR).unwrap();
-            assert_eq!(snapshot.pillar_labels().unwrap()[0], observations[1].0);
+            let snapshot = snapshots
+                .get_mut(&MarketIndex::ESTR)
+                .ok_or("missing ESTR snapshot")?;
+            assert_eq!(
+                snapshot.pillar_labels().ok_or("missing pillar labels")?[0],
+                observations[1].0
+            );
             snapshot.bump_pillar(0, 0.01)?;
             assert!((snapshot.discount_factor(date)? - bumped).abs() < 1e-12);
         }
@@ -329,14 +336,12 @@ mod tests {
     }
 
     #[test]
-    fn direct_quote_conventions_survive_serialization() -> Result<()> {
+    fn direct_quote_conventions_survive_serialization() -> crate::TestResult {
         let label = "ZeroRate_EUR_ESTR_2027-02-24_Compounded_Semiannual";
         let (store, spec) = inputs(&[(label, 0.04)])?;
-        let store: QuoteStore =
-            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
-        let spec: CurveConfiguration =
-            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
-        let quote = store.quote(label).unwrap();
+        let store: QuoteStore = serde_json::from_str(&serde_json::to_string(&store)?)?;
+        let spec: CurveConfiguration = serde_json::from_str(&serde_json::to_string(&spec)?)?;
+        let quote = store.quote(label).ok_or("missing quote")?;
         assert_eq!(quote.details().compounding(), Some(Compounding::Compounded));
         assert_eq!(quote.details().frequency(), Some(Frequency::Semiannual));
         let policy = BootstrapDiscountPolicy::new(MarketIndex::ESTR, Currency::EUR);

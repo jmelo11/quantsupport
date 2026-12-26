@@ -99,17 +99,16 @@ impl IsCalendar for JointCalendar {}
 mod tests {
     use super::*;
     #[test]
-    fn joint_rules_and_overrides() {
-        let uk = Calendar::try_from("UnitedKingdom(Settlement)".to_string()).unwrap();
-        let mut jp = Calendar::try_from("Japan".to_string()).unwrap();
+    fn joint_rules_and_overrides() -> crate::TestResult {
+        let uk = Calendar::try_from("UnitedKingdom(Settlement)".to_string())?;
+        let mut jp = Calendar::try_from("Japan".to_string())?;
         let date = Date::new(2026, 5, 4);
         jp.remove_holiday(date);
         let mut both = JointCalendar::new(
             vec![uk.clone(), jp.clone()],
             JointCalendarRule::JoinHolidays,
-        )
-        .unwrap();
-        let either = JointCalendar::new(vec![uk, jp], JointCalendarRule::JoinBusinessDays).unwrap();
+        )?;
+        let either = JointCalendar::new(vec![uk, jp], JointCalendarRule::JoinBusinessDays)?;
         assert!(both.is_holiday(&date));
         assert!(either.is_business_day(&date));
         both.remove_holiday(date);
@@ -118,16 +117,17 @@ mod tests {
         assert!(both.is_holiday(&date));
         assert!(JointCalendar::new(vec![], JointCalendarRule::JoinHolidays).is_err());
         assert_eq!(both.holiday_list(date, date, false), vec![date]);
+        Ok(())
     }
     #[test]
-    fn joint_weekends_follow_the_combination_rule() {
+    fn joint_weekends_follow_the_combination_rule() -> crate::TestResult {
         let either =
-            Calendar::try_from("JointCalendar(JoinBusinessDays,NullCalendar,Japan)".to_string())
-                .unwrap();
+            Calendar::try_from("JointCalendar(JoinBusinessDays,NullCalendar,Japan)".to_string())?;
         assert!(!either.is_weekend(&Weekday::Saturday));
         assert!(either.is_business_day(&Date::new(2026, 1, 3)));
-        let both = Calendar::try_from("JointCalendar(JoinHolidays,NullCalendar,Japan)".to_string())
-            .unwrap();
+        let both =
+            Calendar::try_from("JointCalendar(JoinHolidays,NullCalendar,Japan)".to_string())?;
         assert!(both.is_weekend(&Weekday::Saturday));
+        Ok(())
     }
 }

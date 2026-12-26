@@ -486,7 +486,7 @@ mod tests {
 
     /// Quarterly payments approximate the continuous premium and protection legs.
     #[test]
-    fn matches_continuous_time_closed_form() -> Result<()> {
+    fn matches_continuous_time_closed_form() -> crate::TestResult {
         let ref_date = Date::new(2025, 1, 2);
         let (discount_rate, hazard_rate, recovery, notional) = (0.03, 0.05, 0.4, 1_000_000.0);
         let lgd = 1.0 - recovery;
@@ -539,7 +539,7 @@ mod tests {
             notional,
         )?;
         let seller_value = CdsPricer::new().evaluate(&seller, &[Request::Value], &provider)?;
-        assert!((price + seller_value.price().unwrap()).abs() < 1e-8);
+        assert!((price + seller_value.price().ok_or("missing price")?).abs() < 1e-8);
         Ok(())
     }
 
@@ -598,7 +598,10 @@ mod tests {
             .build()?;
         for w in schedule.dates().windows(2) {
             let delta = DC.year_fraction(w[0], w[1]);
-            annuity += delta * (-discount_rate * DC.year_fraction(ref_date, w[1])).exp();
+            annuity = delta.mul_add(
+                (-discount_rate * DC.year_fraction(ref_date, w[1])).exp(),
+                annuity,
+            );
         }
         let expected = -notional * spread * annuity;
         assert!(

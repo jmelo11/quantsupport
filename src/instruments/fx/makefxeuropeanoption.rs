@@ -209,7 +209,7 @@ mod tests {
     };
 
     #[test]
-    fn builds_fx_call_option() {
+    fn builds_fx_call_option() -> crate::TestResult {
         let fx_opt = MakeFxEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
@@ -217,18 +217,18 @@ mod tests {
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD).unwrap())
-            .build()
-            .expect("call option should build");
+            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .build()?;
 
         assert_eq!(fx_opt.strike(), Strike::Absolute(1.12));
         assert_eq!(fx_opt.option_type(), EuroOptionType::Call);
         assert_eq!(fx_opt.base_currency(), Currency::EUR);
         assert_eq!(fx_opt.quote_currency(), Currency::USD);
+        Ok(())
     }
 
     #[test]
-    fn builds_fx_put_option() {
+    fn builds_fx_put_option() -> crate::TestResult {
         let fx_opt = MakeFxEuropeanOption::default()
             .with_identifier("EURUSD-1Y-PUT".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
@@ -236,15 +236,15 @@ mod tests {
             .with_option_type(EuroOptionType::Put)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD).unwrap())
-            .build()
-            .expect("put option should build");
+            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .build()?;
 
         assert_eq!(fx_opt.option_type(), EuroOptionType::Put);
+        Ok(())
     }
 
     #[test]
-    fn preserves_relative_strike() {
+    fn preserves_relative_strike() -> crate::TestResult {
         let fx_opt = MakeFxEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
@@ -252,25 +252,26 @@ mod tests {
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD).unwrap())
-            .build()
-            .expect("call option should build");
+            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .build()?;
 
         assert_eq!(fx_opt.strike(), Strike::Relative(0.05));
+        Ok(())
     }
 
     #[test]
-    fn missing_strike_fails() {
+    fn missing_strike_fails() -> crate::TestResult {
         let result = MakeFxEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD).unwrap())
+            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
             .build();
 
         assert!(result.is_err());
+        Ok(())
     }
 }
 

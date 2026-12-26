@@ -428,6 +428,7 @@ pub mod test_support {
     };
 
     /// Creates a tree pricer with the test discount policy.
+    #[must_use]
     pub fn tree_pricer() -> TreeBasedBondPricer {
         let mut pricer = TreeBasedBondPricer::new();
         pricer.set_discount_policy(policy());
@@ -435,6 +436,10 @@ pub mod test_support {
     }
 
     /// Creates a semiannual bullet bond with the supplied issuer-call schedule.
+    ///
+    /// # Panics
+    /// Panics if the fixture dates or call terms prevent construction of the bond.
+    #[must_use]
     pub fn bond(
         evaluation_date: Date,
         maturity_date: Date,
@@ -469,6 +474,9 @@ pub mod test_support {
     }
 
     /// Two-year principal repayment less a one-year call struck at 95 per 100.
+    ///
+    /// # Errors
+    /// Returns the curve or pricing error if the benchmark cannot be valued.
     pub fn callable_zero_coupon(
         curve: &FlatForwardTermStructure<f64>,
     ) -> Result<(SteppedCouponBondTrade<Recorded>, f64)> {
@@ -485,7 +493,11 @@ pub mod test_support {
         Ok((trade, benchmark))
     }
 
-    /// Returns a bond's tree value, panicking if evaluation fails.
+    /// Returns a bond's tree value.
+    ///
+    /// # Panics
+    /// Panics if the pricer fails or omits the requested price.
+    #[must_use]
     pub fn value(
         pricer: &TreeBasedBondPricer,
         trade: &SteppedCouponBondTrade<Recorded>,
@@ -1218,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn engines_agree_for_positional_mixed_coupons_and_amortization() {
+    fn engines_agree_for_positional_mixed_coupons_and_amortization() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
         let instrument = MakeSteppedCouponBond::<Recorded>::default()
             .with_identifier("MIXED-STEP-BOND".into())
@@ -1237,8 +1249,7 @@ mod tests {
                 CallScheduleEntry::new(Date::new(2028, 1, 1), 101.0),
                 CallScheduleEntry::new(Date::new(2029, 1, 1), 100.0),
             ])
-            .build()
-            .unwrap_or_else(|error| panic!("mixed stepped bond: {error}"));
+            .build()?;
         let trade = SteppedCouponBondTrade::new(
             instrument,
             evaluation_date,
@@ -1262,6 +1273,7 @@ mod tests {
         );
         assert!(tree.is_finite() && fourier.is_finite());
         assert!((tree - fourier).abs() < 0.15, "{tree} vs {fourier}");
+        Ok(())
     }
 
     #[test]
@@ -1345,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn oas_price_anchor_round_trip_and_sensitivity_share_the_risk_table() {
+    fn oas_price_anchor_round_trip_and_sensitivity_share_the_risk_table() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
         let (provider, _) = provider(evaluation_date, 24);
         let trade = bond(
@@ -1356,36 +1368,32 @@ mod tests {
         );
         let oas = 0.0075;
         let direct = tree_pricer();
-        let results = direct
-            .evaluate(
-                &trade
-                    .clone()
-                    .with_pricing_anchor(BondPricingAnchor::OAS(oas)),
-                &[Request::Value, Request::OAS, Request::Sensitivities],
-                &provider,
-            )
-            .unwrap_or_else(|error| panic!("callable bond: {error}"));
+        let results = direct.evaluate(
+            &trade
+                .clone()
+                .with_pricing_anchor(BondPricingAnchor::OAS(oas)),
+            &[Request::Value, Request::OAS, Request::Sensitivities],
+            &provider,
+        )?;
         assert_eq!(results.oas(), Some(oas));
-        let direct_value = results.price().unwrap_or_default();
+        let direct_value = results.price().ok_or("missing bond value")?;
         let implied = tree_pricer();
-        let implied_results = implied
-            .evaluate(
-                &trade
-                    .clone()
-                    .with_pricing_anchor(BondPricingAnchor::DirtyPrice(direct_value)),
-                &[Request::Value, Request::OAS, Request::Sensitivities],
-                &provider,
-            )
-            .unwrap_or_else(|error| panic!("OAS solve: {error}"));
-        assert!((implied_results.price().unwrap_or_default() - direct_value).abs() < 1e-9);
-        assert!((implied_results.oas().unwrap_or_default() - oas).abs() < 1.0e-9);
+        let implied_results = implied.evaluate(
+            &trade
+                .clone()
+                .with_pricing_anchor(BondPricingAnchor::DirtyPrice(direct_value)),
+            &[Request::Value, Request::OAS, Request::Sensitivities],
+            &provider,
+        )?;
+        assert!((implied_results.price().ok_or("missing bond value")? - direct_value).abs() < 1e-9);
+        assert!((implied_results.oas().ok_or("missing implied OAS")? - oas).abs() < 1.0e-9);
 
         let risk = results
             .sensitivities()
-            .unwrap_or_else(|| panic!("callable sensitivity result"));
+            .ok_or("callable sensitivity result")?;
         let implied_risk = implied_results
             .sensitivities()
-            .unwrap_or_else(|| panic!("missing implied risk"));
+            .ok_or("missing implied risk")?;
         assert_eq!(risk.instrument_keys(), implied_risk.instrument_keys());
         for (direct_risk, solved_risk) in risk.exposure().iter().zip(implied_risk.exposure()) {
             assert!((direct_risk - solved_risk).abs() < 1e-7);
@@ -1395,7 +1403,7 @@ mod tests {
             .iter()
             .zip(risk.exposure())
             .find_map(|(label, exposure)| (label == "TEST-BOND.OAS").then_some(*exposure))
-            .unwrap_or_else(|| panic!("OAS sensitivity"));
+            .ok_or("OAS sensitivity")?;
         let bump = 1.0e-5;
         let finite_difference = (value(
             &tree_pricer(),
@@ -1409,6 +1417,7 @@ mod tests {
             &provider,
         )) / (2.0 * bump);
         assert!((oas_risk - finite_difference).abs() < 0.02);
+        Ok(())
     }
 
     #[test]

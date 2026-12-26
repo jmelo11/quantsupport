@@ -424,8 +424,10 @@ mod tests {
         expiry_date: Date,
         pair: &MarketIndex,
         spot: f64,
-    ) -> MarketData {
-        let days_to_expiry = expiry_date - trade_date;
+    ) -> Result<MarketData> {
+        let days_to_expiry = i32::try_from(expiry_date - trade_date).map_err(|_| {
+            QSError::InvalidValueErr("FX option expiry outside the supported period".into())
+        })?;
 
         let base_curve = FlatForwardTermStructure::new(
             trade_date,
@@ -452,11 +454,11 @@ mod tests {
         ];
 
         surface_points.insert(
-            Period::new(days_to_expiry as i32, TimeUnit::Days),
+            Period::new(days_to_expiry, TimeUnit::Days),
             strikes.iter().cloned().collect(),
         );
         surface_points.insert(
-            Period::new(days_to_expiry as i32 + 365, TimeUnit::Days),
+            Period::new(days_to_expiry + 365, TimeUnit::Days),
             strikes.iter().cloned().collect(),
         );
 
@@ -497,7 +499,7 @@ mod tests {
         let mut fx_store = FxStore::new();
         fx_store.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(spot));
 
-        MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store)
+        Ok(MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store))
     }
 
     fn price_eur_usd(
@@ -513,7 +515,7 @@ mod tests {
         let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
         let provider = SimpleMarketDataProvider {
             evaluation_date: today,
-            market_data: eur_usd_market(today, expiry, &pair, spot),
+            market_data: eur_usd_market(today, expiry, &pair, spot)?,
         };
         let option = FxEuropeanOption::new(
             "EURUSD-6M".into(),
@@ -537,14 +539,14 @@ mod tests {
     }
 
     #[test]
-    fn eur_usd_put_call_parity_discounting_each_currency_separately() -> Result<()> {
+    fn eur_usd_put_call_parity_discounting_each_currency_separately() -> crate::TestResult {
         // Six months from January 2 to July 2 span 181 days in 2025.
         let years = 181.0 / 360.0;
-        let eur_discount = 1.0 / (1.0 + EUR_RATE * years);
-        let usd_discount = 1.0 / (1.0 + USD_RATE * years);
+        let eur_discount = 1.0 / EUR_RATE.mul_add(years, 1.0);
+        let usd_discount = 1.0 / USD_RATE.mul_add(years, 1.0);
         for strike in [1.08, 1.12] {
             let premium = |kind| -> Result<f64> {
-                Ok(price_eur_usd(
+                price_eur_usd(
                     kind,
                     strike,
                     Side::LongReceive,
@@ -553,19 +555,19 @@ mod tests {
                     &[Request::Value],
                 )?
                 .price()
-                .expect("premium in USD per EUR"))
+                .ok_or_else(|| QSError::ValueNotSetErr("Premium in USD per EUR".into()))
             };
             let call = premium(EuroOptionType::Call)?;
             let put = premium(EuroOptionType::Put)?;
             assert!(call > 0.0 && put > 0.0);
-            let forward_value = USD_PER_EUR * eur_discount - strike * usd_discount;
+            let forward_value = f64::mul_add(strike, -usd_discount, USD_PER_EUR * eur_discount);
             assert!((call - put - forward_value).abs() < 1e-8);
         }
         Ok(())
     }
 
     #[test]
-    fn selling_an_option_reverses_the_premium_and_each_market_sensitivity() -> Result<()> {
+    fn selling_an_option_reverses_the_premium_and_each_market_sensitivity() -> crate::TestResult {
         for (kind, strike) in [(EuroOptionType::Call, 1.12), (EuroOptionType::Put, 1.08)] {
             let evaluate = |side| {
                 price_eur_usd(
@@ -579,13 +581,13 @@ mod tests {
             };
             let bought = evaluate(Side::LongReceive)?;
             let sold = evaluate(Side::PayShort)?;
-            let premium = bought.price().expect("long premium");
+            let premium = bought.price().ok_or("long premium")?;
             assert!(premium > 0.0);
-            assert!((premium + sold.price().expect("short premium")).abs() < 1e-8);
-            let long = bought.sensitivities().expect("long risk");
-            let short = sold.sensitivities().expect("short risk");
+            assert!((premium + sold.price().ok_or("short premium")?).abs() < 1e-8);
+            let long = bought.sensitivities().ok_or("long risk")?;
+            let short = sold.sensitivities().ok_or("short risk")?;
             assert_eq!(long.instrument_keys(), short.instrument_keys());
-            assert!(!long.exposure().is_empty());
+            assert_ne!(long.exposure(), [0.0_f64; 0]);
             for (buy_risk, sell_risk) in long.exposure().iter().zip(short.exposure()) {
                 assert!((buy_risk + sell_risk).abs() < 1e-8);
             }
@@ -594,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn call_delta_matches_repricing_and_vega_belongs_to_the_quoted_strike() -> Result<()> {
+    fn call_delta_matches_repricing_and_vega_belongs_to_the_quoted_strike() -> crate::TestResult {
         let evaluate = |spot, requests: &[Request]| {
             price_eur_usd(
                 EuroOptionType::Call,
@@ -606,28 +608,27 @@ mod tests {
             )
         };
         let result = evaluate(USD_PER_EUR, &[Request::Value, Request::Sensitivities])?;
-        let risk = result.sensitivities().expect("call sensitivities");
+        let risk = result.sensitivities().ok_or("call sensitivities")?;
         let derivative = |key: &str| {
-            let index = risk
-                .instrument_keys()
+            risk.instrument_keys()
                 .iter()
-                .position(|label| label == key)
-                .unwrap_or_else(|| panic!("missing {key} in {risk:?}"));
-            risk.exposure()[index]
+                .zip(risk.exposure())
+                .find_map(|(label, &amount)| (label == key).then_some(amount))
+                .ok_or_else(|| format!("Missing sensitivity to {key}"))
         };
         let bump = 1e-5;
         let above = evaluate(USD_PER_EUR + bump, &[Request::Value])?
             .price()
-            .expect("higher spot");
+            .ok_or("higher spot")?;
         let below = evaluate(USD_PER_EUR - bump, &[Request::Value])?
             .price()
-            .expect("lower spot");
+            .ok_or("lower spot")?;
         let delta = (above - below) / (2.0 * bump);
         assert!(delta > 0.0 && delta < EUR_NOTIONAL);
-        assert!((derivative("EUR/USD") - delta).abs() < 0.1);
-        assert!(derivative("base_rate") < 0.0);
-        assert!(derivative("quote_rate") > 0.0);
-        assert!(derivative("vol_6m_1.1") > 0.0);
+        assert!((derivative("EUR/USD")? - delta).abs() < 0.1);
+        assert!(derivative("base_rate")? < 0.0);
+        assert!(derivative("quote_rate")? > 0.0);
+        assert!(derivative("vol_6m_1.1")? > 0.0);
         for (label, amount) in risk.instrument_keys().iter().zip(risk.exposure()) {
             if label.starts_with("vol_") && label != "vol_6m_1.1" {
                 assert!(amount.abs() < 1e-8, "unexpected vega for {label}");

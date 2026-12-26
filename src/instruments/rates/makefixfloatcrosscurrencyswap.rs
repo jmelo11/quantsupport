@@ -440,18 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_cross_currency_swap_success() {
+    fn test_build_cross_currency_swap_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(
             result.is_ok(),
             "expected cross-currency swap build to succeed"
         );
 
-        let swap = result.unwrap();
+        let swap = result?;
         assert_eq!(swap.identifier(), "xccy_swap_test");
         assert_eq!(swap.domestic_currency(), Currency::USD);
         assert_eq!(swap.foreign_currency(), Currency::EUR);
         assert_eq!(swap.forward_index(), MarketIndex::TermSOFR3m);
+        Ok(())
     }
 
     #[test]

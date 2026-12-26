@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn futures_use_the_contract_day_count_when_the_curve_day_count_varies() -> Result<()> {
+    fn futures_use_the_contract_day_count_when_the_curve_day_count_varies() -> crate::TestResult {
         use crate::prelude::{
             Currency, CurveConfiguration, DayCounter, Interpolator, PricingContext, Quote,
             QuoteLevels, QuoteStore,
@@ -329,12 +329,12 @@ mod tests {
                 )
             };
             let quote = reprice(96.0)?;
-            assert!((quote.price().unwrap() - 96.0).abs() < 1e-8);
+            assert!((quote.price().ok_or("missing price")? - 96.0).abs() < 1e-8);
             let bump = 1e-3;
-            let central = (reprice(96.0 + bump)?.price().unwrap()
-                - reprice(96.0 - bump)?.price().unwrap())
+            let central = (reprice(96.0 + bump)?.price().ok_or("missing price")?
+                - reprice(96.0 - bump)?.price().ok_or("missing price")?)
                 / (2.0 * bump);
-            let risk = quote.sensitivities().unwrap();
+            let risk = quote.sensitivities().ok_or("missing sensitivities")?;
             assert_eq!(risk.exposure().len(), 1);
             assert!((central - 1.0).abs() < 1e-6);
             assert!((risk.exposure()[0] - central).abs() < 1e-6);

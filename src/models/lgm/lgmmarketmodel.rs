@@ -1554,7 +1554,7 @@ mod sampling_tests {
     };
 
     #[test]
-    fn expired_requests_keep_empty_global_response_slots() {
+    fn expired_requests_keep_empty_global_response_slots() -> crate::TestResult {
         let reference_date = Date::new(2026, 1, 1);
         let active_date = Date::new(2026, 1, 2);
         let expiration_date = Date::new(2026, 1, 3);
@@ -1575,12 +1575,13 @@ mod sampling_tests {
             ..SimulationRequest::default()
         }]);
 
-        let scenario = model.generate_path(0).unwrap();
+        let scenario = model.generate_path(0)?;
 
         assert_eq!(scenario[0].len(), 1);
         assert!(scenario[0][0].discounts.is_some());
         assert_eq!(scenario[1].len(), 1);
         assert!(scenario[1][0].discounts.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1682,7 +1683,7 @@ mod sampling_tests {
     }
 
     #[test]
-    fn fx_pairs_agree_on_simulated_replayed_and_stored_states() -> Result<()> {
+    fn fx_pairs_agree_on_simulated_replayed_and_stored_states() -> crate::TestResult {
         let reference = Date::new(2026, 1, 1);
         let date = Date::new(2026, 7, 1);
         let curve = FlatForwardTermStructure::new(reference, 0.03, RateDefinition::default());
@@ -1723,8 +1724,8 @@ mod sampling_tests {
         let mut draws = vec![0.0; plan.draw_count()];
         plan.fill_draws(0, &mut draws, &mut vec![0.0; plan.factor_count()])?;
         let replay = plan.replay(plan.parameters(), &draws)?;
-        let euro = path[0][1].fx_rates.unwrap();
-        let yen = path[0][2].fx_rates.unwrap();
+        let euro = path[0][1].fx_rates.ok_or("missing FX rates")?;
+        let yen = path[0][2].fx_rates.ok_or("missing FX rates")?;
         assert!((euro - 1.0).abs() > 0.01 && yen < 0.1);
         model
             .state
@@ -1738,8 +1739,10 @@ mod sampling_tests {
             .into_iter()
             .enumerate()
         {
-            assert!((path[0][index].fx_rates.unwrap() - expected).abs() < 1e-10);
-            assert!((replay[0][index].fx_rates.unwrap() - expected).abs() < 1e-10);
+            assert!((path[0][index].fx_rates.ok_or("missing FX rates")? - expected).abs() < 1e-10);
+            assert!(
+                (replay[0][index].fx_rates.ok_or("missing FX rates")? - expected).abs() < 1e-10
+            );
             assert!((model.resolve_fx_request(date, &requests[index])? - expected).abs() < 1e-10);
         }
 

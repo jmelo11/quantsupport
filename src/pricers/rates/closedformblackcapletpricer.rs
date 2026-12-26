@@ -165,14 +165,15 @@ mod tests {
 
     fn price(trade: &CapletFloorletTrade, volatility: f64) -> Result<f64> {
         let market = black_market(SIMPLE_RATE, volatility);
-        Ok(ClosedFormBlackCapletPricer::new()
+        ClosedFormBlackCapletPricer::new()
             .evaluate(trade, &[Request::Value], &market)?
             .price()
-            .unwrap())
+            .ok_or_else(|| QSError::ValueNotSetErr("caplet price".into()))
     }
 
     #[test]
-    fn unshifted_black_handles_zero_and_rejects_negative_forwards_and_strikes() -> Result<()> {
+    fn unshifted_black_handles_zero_and_rejects_negative_forwards_and_strikes() -> crate::TestResult
+    {
         let engine = ClosedFormBlackCapletPricer::new();
         let requests = [Request::Value, Request::Sensitivities];
         for kind in [CapletFloorletType::Caplet, CapletFloorletType::Floorlet] {
@@ -190,10 +191,10 @@ mod tests {
                 CapletFloorletType::Caplet => 0.0,
                 CapletFloorletType::Floorlet => NOTIONAL_USD * 0.04 * 92.0 / 360.0,
             };
-            assert!((result.price().unwrap() - expected).abs() < 1e-8);
+            assert!((result.price().ok_or("missing price")? - expected).abs() < 1e-8);
             assert!(result
                 .sensitivities()
-                .unwrap()
+                .ok_or("missing sensitivities")?
                 .exposure()
                 .iter()
                 .all(|risk| risk.is_finite()));
@@ -232,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn term_sofr_uses_act_360_even_when_the_curve_uses_act_365_fixed() -> Result<()> {
+    fn term_sofr_uses_act_360_even_when_the_curve_uses_act_365_fixed() -> crate::TestResult {
         // Both curves imply 1% growth from 2 January to 2 April (90 days).
         // The Term SOFR fixing is projected today at 1% / (90/360) = 4%.
         let strike = 0.03;
@@ -251,7 +252,7 @@ mod tests {
             let market = flat_market_with_day_counter(curve_rate, curve_day_counter);
             let result =
                 ClosedFormBlackCapletPricer::new().evaluate(&trade, &[Request::Value], &market)?;
-            let price = result.price().expect("discounted caplet payoff");
+            let price = result.price().ok_or("discounted caplet payoff")?;
             assert!(
                 (price - expected).abs() < 1e-8,
                 "{curve_day_counter:?} curve gave {price}, expected {expected}"
@@ -288,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn black_caplet_vega_matches_parallel_surface_shift() -> Result<()> {
+    fn black_caplet_vega_matches_parallel_surface_shift() -> crate::TestResult {
         let caplet = trade(CapletFloorletType::Caplet, Strike::Absolute(0.05));
         let results = ClosedFormBlackCapletPricer::new().evaluate(
             &caplet,
@@ -296,8 +297,8 @@ mod tests {
             &black_market(SIMPLE_RATE, BLACK_VOL),
         )?;
         let (_, expected) = black_price_and_vega(caplet.instrument(), 0.05);
-        assert!(results.price().unwrap() > 0.0);
-        assert!((parallel_vega(&results) - expected).abs() < 0.01);
+        assert!(results.price().ok_or("missing price")? > 0.0);
+        assert!((parallel_vega(&results)? - expected).abs() < 0.01);
         Ok(())
     }
 
@@ -338,7 +339,8 @@ mod tests {
         let start_discount = discount(Date::new(2025, 7, 2));
         let payment_discount = discount(Date::new(2025, 10, 2));
         let cap_bound = NOTIONAL_USD * (start_discount - payment_discount);
-        let intrinsic = cap_bound - NOTIONAL_USD * (92.0 / 360.0) * payment_discount * 0.02;
+        let intrinsic =
+            (NOTIONAL_USD * (92.0 / 360.0) * payment_discount).mul_add(-0.02, cap_bound);
         for volatility in [0.0, 1e-6] {
             assert!((price(&caplet(0.02), volatility)? - intrinsic).abs() / intrinsic < 1e-8);
             assert!(price(&caplet(0.08), volatility)?.abs() < 1e-8);
@@ -402,12 +404,20 @@ mod lifecycle_tests {
         )
     }
 
-    fn assert_scale(reference: &EvaluationResults, result: &EvaluationResults, scale: f64) {
-        let expected = reference.price().unwrap() * scale;
+    fn assert_scale(
+        reference: &EvaluationResults,
+        result: &EvaluationResults,
+        scale: f64,
+    ) -> crate::TestResult {
+        let expected = reference.price().ok_or("missing reference price")? * scale;
         assert!(expected.abs() > 0.0);
-        assert!((result.price().unwrap() - expected).abs() < 1e-8);
-        let risk = result.sensitivities().unwrap();
-        let base_risk = reference.sensitivities().unwrap();
+        assert!((result.price().ok_or("missing result price")? - expected).abs() < 1e-8);
+        let risk = result
+            .sensitivities()
+            .ok_or("missing result sensitivities")?;
+        let base_risk = reference
+            .sensitivities()
+            .ok_or("missing reference sensitivities")?;
         assert_eq!(base_risk.instrument_keys(), risk.instrument_keys());
         assert!(risk
             .instrument_keys()
@@ -415,15 +425,16 @@ mod lifecycle_tests {
             .any(|label| label == "USD/EUR"));
         assert!(risk.exposure().iter().any(|value| value.abs() > 0.0));
         for (original, actual) in base_risk.exposure().iter().zip(risk.exposure()) {
-            assert!((original * scale - actual).abs() < 1e-7);
+            assert!(original.mul_add(scale, -actual).abs() < 1e-7);
         }
+        Ok(())
     }
 
     fn check_optionlet_sign_and_requests(
         single: &impl Pricer<Item = CapletFloorletTrade>,
         strip: &impl Pricer<Item = CapFloorTrade>,
         provider: &FlatMarket,
-    ) -> Result<()> {
+    ) -> crate::TestResult {
         let today = provider.evaluation_date();
         let requests = [Request::Value, Request::Sensitivities];
         let repeated = [
@@ -439,7 +450,7 @@ mod lifecycle_tests {
             let trade = |side| CapletFloorletTrade::new(coupon.clone(), today, 1_000_000.0, side);
             let long = single.evaluate(&trade(Side::LongReceive), &requests, provider)?;
             let short = single.evaluate(&trade(Side::PayShort), &repeated, provider)?;
-            assert_scale(&long, &short, -1.0);
+            assert_scale(&long, &short, -1.0)?;
 
             let instrument = CapFloor::new(
                 "DOUBLE".into(),
@@ -454,8 +465,8 @@ mod lifecycle_tests {
             let position = |side| CapFloorTrade::new(instrument.clone(), today, 1_000_000.0, side);
             let long_strip = strip.evaluate(&position(Side::LongReceive), &requests, provider)?;
             let short_strip = strip.evaluate(&position(Side::PayShort), &repeated, provider)?;
-            assert_scale(&long, &long_strip, 2.0);
-            assert_scale(&long, &short_strip, -2.0);
+            assert_scale(&long, &long_strip, 2.0)?;
+            assert_scale(&long, &short_strip, -2.0)?;
 
             let override_trade = CapletFloorletTrade::new(
                 coupon.with_day_counter(DayCounter::Actual365),
@@ -467,13 +478,13 @@ mod lifecycle_tests {
                 &long,
                 &single.evaluate(&override_trade, &requests, provider)?,
                 360.0 / 365.0,
-            );
+            )?;
         }
         Ok(())
     }
 
     #[test]
-    fn both_engines_sign_price_and_each_risk_once_in_reporting_currency() -> Result<()> {
+    fn both_engines_sign_price_and_each_risk_once_in_reporting_currency() -> crate::TestResult {
         let provider = optionlet_provider();
         check_optionlet_sign_and_requests(
             &ClosedFormBlackCapletPricer::new(),
@@ -487,7 +498,7 @@ mod lifecycle_tests {
         )
     }
 
-    fn check_fixings(pricer: &impl Pricer<Item = CapletFloorletTrade>) -> Result<()> {
+    fn check_fixings(pricer: &impl Pricer<Item = CapletFloorletTrade>) -> crate::TestResult {
         let mut provider = optionlet_provider();
         let today = provider.evaluation_date();
         let past = Date::new(2024, 12, 31);
@@ -512,29 +523,33 @@ mod lifecycle_tests {
             data.constructed_elements().clone(),
         )
         .with_base_currency(Currency::EUR)
-        .with_fx_store(data.fx_store().unwrap().clone());
+        .with_fx_store(data.fx_store().ok_or("missing FX store")?.clone());
         let fixed = pricer.evaluate(&long, &requests, &provider)?;
         let short = pricer.evaluate(&trade(past, Side::PayShort), &requests, &provider)?;
-        assert_scale(&fixed, &short, -1.0);
+        assert_scale(&fixed, &short, -1.0)?;
         let payment_date = Date::new(2025, 10, 2);
         let accrual = DayCounter::Actual360.year_fraction(Date::new(2025, 7, 2), payment_date);
         let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment_date) * 0.9;
-        assert!((fixed.price().unwrap() - expected_eur).abs() < 1e-8);
+        let fixed_value = fixed.price().ok_or("missing fixed caplet price")?;
+        assert!((fixed_value - expected_eur).abs() < 1e-8);
         provider.evaluation_date = Date::new(2025, 10, 3);
         let settled = pricer.evaluate(&long, &requests, &provider)?;
         assert_eq!(settled.price(), Some(0.0));
-        assert!(settled.sensitivities().unwrap().exposure().is_empty());
+        let settled_risk = settled
+            .sensitivities()
+            .ok_or("missing settled caplet risk")?;
+        assert_eq!(settled_risk.exposure(), [] as [f64; 0]);
         Ok(())
     }
 
     #[test]
-    fn fixing_and_payment_boundaries_are_shared_across_models() -> Result<()> {
+    fn fixing_and_payment_boundaries_are_shared_across_models() -> crate::TestResult {
         check_fixings(&ClosedFormBlackCapletPricer::new())?;
         check_fixings(&ClosedFormHullWhiteCapletPricer::new(0.05, 0.01))
     }
 
     #[test]
-    fn hull_white_rejects_invalid_parameters_and_handles_degenerate_limits() -> Result<()> {
+    fn hull_white_rejects_invalid_parameters_and_handles_degenerate_limits() -> crate::TestResult {
         let provider = optionlet_provider();
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let trade = CapletFloorletTrade::new(
@@ -559,10 +574,10 @@ mod lifecycle_tests {
         for (alpha, sigma) in [(0.05, 0.0), (1e-16, 0.01)] {
             let engine = ClosedFormHullWhiteCapletPricer::new(alpha, sigma);
             let result = engine.evaluate(&trade, &requests, &provider)?;
-            assert!(result.price().unwrap().is_finite());
+            assert!(result.price().ok_or("missing price")?.is_finite());
             assert!(result
                 .sensitivities()
-                .unwrap()
+                .ok_or("missing sensitivities")?
                 .exposure()
                 .iter()
                 .all(|value| value.is_finite()));
@@ -571,7 +586,7 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn black_rejects_normal_volatility_even_for_a_valid_coupon() -> Result<()> {
+    fn black_rejects_normal_volatility_even_for_a_valid_coupon() {
         let mut provider = optionlet_provider();
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let trade = CapletFloorletTrade::new(coupon, today(), NOTIONAL_USD, Side::LongReceive);
@@ -595,11 +610,10 @@ mod lifecycle_tests {
         let black = ClosedFormBlackCapletPricer::new();
         assert!(matches!(black.evaluate(&trade, &requests, &provider),
             Err(QSError::InvalidValueErr(message)) if message.contains("lognormal")));
-        Ok(())
     }
 
     #[test]
-    fn held_curve_read_returns_an_error_and_allows_retry() -> Result<()> {
+    fn held_curve_read_returns_an_error_and_allows_retry() -> crate::TestResult {
         let provider = optionlet_provider();
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let index = coupon.market_index();
@@ -623,7 +637,7 @@ mod lifecycle_tests {
         drop(curve);
         let value =
             pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)?;
-        assert!(value.price().unwrap() > 0.0);
+        assert!(value.price().ok_or("missing price")? > 0.0);
         assert!(value.sensitivities().is_some());
         Ok(())
     }

@@ -945,7 +945,7 @@ mod node_tests {
         let evaluator = SingleScenarioEvaluator::new().with_variables(3);
         evaluator.const_visit(&base).unwrap();
 
-        assert_eq!(evaluator.variables().get(0).unwrap(), &Value::Bool(true));
+        assert_eq!(evaluator.variables().first().unwrap(), &Value::Bool(true));
     }
 
     #[test]
@@ -1051,7 +1051,7 @@ mod node_tests {
 
         let evaluator = SingleScenarioEvaluator::new();
         evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
+        assert!(evaluator.boolean_stack().pop().unwrap());
     }
 
     #[test]
@@ -1079,7 +1079,7 @@ mod node_tests {
 
         let evaluator = SingleScenarioEvaluator::new();
         evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
+        assert!(evaluator.boolean_stack().pop().unwrap());
     }
 
     #[test]
@@ -1101,7 +1101,7 @@ mod node_tests {
 
         let evaluator = SingleScenarioEvaluator::new();
         evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), false);
+        assert!(!evaluator.boolean_stack().pop().unwrap());
     }
 
     #[test]
@@ -1181,7 +1181,7 @@ mod node_tests {
         evaluator.const_visit(&base).unwrap();
 
         assert_eq!(
-            evaluator.variables().get(0).unwrap(),
+            evaluator.variables().first().unwrap(),
             &Value::Number(NumericType::new(2.0))
         );
         assert_eq!(evaluator.variables().get(1).unwrap(), &Value::Null);
@@ -1431,7 +1431,7 @@ mod evaluator_tests {
             .with_simulation_path(&simulation_path)
             .with_variables(indexer.get_variables_size());
         let expr = events.events().first().unwrap().expr();
-        evaluator.const_visit(&expr).unwrap();
+        evaluator.const_visit(expr).unwrap();
 
         assert!((evaluator.digit_stack().pop().unwrap() - 50.0).abs() < f64::EPSILON);
     }
@@ -1469,7 +1469,7 @@ mod evaluator_tests {
             .with_simulation_path(&simulation_path)
             .with_variables(indexer.get_variables_size());
         let expr = events.events().first().unwrap().expr();
-        evaluator.const_visit(&expr).unwrap();
+        evaluator.const_visit(expr).unwrap();
 
         // 100 * 0.5 * 0.8 / 2 = 20
         assert!((evaluator.digit_stack().pop().unwrap() - 20.0).abs() < f64::EPSILON);

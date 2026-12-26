@@ -278,13 +278,13 @@ mod tests {
     };
     use std::str::FromStr;
 
-    fn store_with(identifiers: &[(&str, f64)]) -> QuoteStore {
+    fn store_with(identifiers: &[(&str, f64)]) -> crate::utils::errors::Result<QuoteStore> {
         let mut store = QuoteStore::new(Date::new(2025, 11, 11));
         for (id, mid) in identifiers {
-            let details = QuoteDetails::from_str(id).expect("valid identifier");
+            let details = QuoteDetails::from_str(id)?;
             store.add_quote(Quote::new(details, QuoteLevels::with_mid(*mid)));
         }
-        store
+        Ok(store)
     }
 
     #[test]
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_shocks_distinguish_caplet_expiries_and_apply_in_order() {
+    fn exact_shocks_distinguish_caplet_expiries_and_apply_in_order() -> crate::TestResult {
         let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
         let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
         let short_shock = Shock::exact(short.to_ascii_lowercase(), 0.01, ScenarioType::Absolute);
@@ -310,32 +310,31 @@ mod tests {
         );
         assert!(Shock::new(short, 0.01, ScenarioType::Absolute).matches(longer));
 
-        let quotes = store_with(&[(short, 0.20), (longer, 0.20)]);
+        let quotes = store_with(&[(short, 0.20), (longer, 0.20)])?;
         let scenario = Scenario::new(vec![
             short_shock,
             Shock::exact(longer, 0.01, ScenarioType::Absolute),
             Shock::exact(short, 0.10, ScenarioType::Relative),
         ]);
         for (identifier, expected) in [(short, 0.231), (longer, 0.21)] {
-            let quote = quotes.quote(identifier).expect("stored caplet quote");
+            let quote = quotes.quote(identifier).ok_or("stored caplet quote")?;
             let shocked = scenario.shock_quote(quote);
-            assert!((shocked.levels().mid().expect("mid") - expected).abs() < 1e-12);
+            assert!((shocked.levels().mid().ok_or("mid")? - expected).abs() < 1e-12);
         }
+        Ok(())
     }
 
     #[test]
-    fn shock_serialization_preserves_family_default_and_exact_opt_in() {
+    fn shock_serialization_preserves_family_default_and_exact_opt_in() -> crate::TestResult {
         let legacy = serde_json::json!({"target":"SOFR","type":"Absolute","value":0.01});
-        let family: Shock = serde_json::from_value(legacy.clone()).expect("legacy shock");
+        let family: Shock = serde_json::from_value(legacy.clone())?;
         assert!(!family.is_exact());
-        assert_eq!(serde_json::to_value(family).expect("family shock"), legacy);
+        assert_eq!(serde_json::to_value(family)?, legacy);
         let exact = Shock::exact("OIS_USD_SOFR_1Y", 0.01, ScenarioType::Absolute);
-        let serialized = serde_json::to_value(&exact).expect("exact shock");
+        let serialized = serde_json::to_value(&exact)?;
         assert_eq!(serialized["exact"], true);
-        assert_eq!(
-            serde_json::from_value::<Shock>(serialized).expect("exact shock"),
-            exact
-        );
+        assert_eq!(serde_json::from_value::<Shock>(serialized)?, exact);
+        Ok(())
     }
 
     #[test]
@@ -353,16 +352,16 @@ mod tests {
     }
 
     #[test]
-    fn applies_absolute_shock_without_changing_base_quotes() {
-        let store = store_with(&[("OIS_USD_SOFR_1Y", 0.04), ("OIS_USD_SOFR_2Y", 0.042)]);
+    fn applies_absolute_shock_without_changing_base_quotes() -> crate::TestResult {
+        let store = store_with(&[("OIS_USD_SOFR_1Y", 0.04), ("OIS_USD_SOFR_2Y", 0.042)])?;
         let context = PricingContext::new().with_quote_store(store);
         let scenario = Scenario::new(vec![Shock::new("SOFR", 0.01, ScenarioType::Absolute)]);
-        let market = scenario.apply(&context).expect("scenario applies");
+        let market = scenario.apply(&context)?;
         for (identifier, expected) in [("OIS_USD_SOFR_1Y", 0.05), ("OIS_USD_SOFR_2Y", 0.052)] {
             let mid = market
                 .select(identifier)
                 .and_then(|quote| quote.levels().mid())
-                .expect("mid exists");
+                .ok_or("mid exists")?;
             assert!((mid - expected).abs() < 1e-12);
         }
         assert_eq!(
@@ -372,13 +371,14 @@ mod tests {
                 .and_then(|quote| quote.levels().mid()),
             Some(0.04)
         );
+        Ok(())
     }
 
     #[test]
-    fn applies_relative_shock_to_available_quote_levels() {
-        let mut store = store_with(&[("OIS_USD_SOFR_1Y", 0.04)]);
+    fn applies_relative_shock_to_available_quote_levels() -> crate::TestResult {
+        let mut store = store_with(&[("OIS_USD_SOFR_1Y", 0.04)])?;
         store.add_quote(Quote::new(
-            "OIS_USD_SOFR_1Y".parse().expect("identifier"),
+            "OIS_USD_SOFR_1Y".parse()?,
             QuoteLevels::new(Some(0.04), Some(0.03), Some(0.05)),
         ));
         let context = PricingContext::new().with_quote_store(store);
@@ -387,31 +387,28 @@ mod tests {
             0.5,
             ScenarioType::Relative,
         )]);
-        let market = scenario.apply(&context).expect("scenario applies");
-        let quote = market.select("OIS_USD_SOFR_1Y").expect("quote");
-        assert!((quote.levels().mid().expect("mid") - 0.06).abs() < 1e-12);
-        assert!((quote.levels().bid().expect("bid") - 0.045).abs() < 1e-12);
-        assert!((quote.levels().ask().expect("ask") - 0.075).abs() < 1e-12);
+        let market = scenario.apply(&context)?;
+        let quote = market.select("OIS_USD_SOFR_1Y").ok_or("quote")?;
+        assert!((quote.levels().mid().ok_or("mid")? - 0.06).abs() < 1e-12);
+        assert!((quote.levels().bid().ok_or("bid")? - 0.045).abs() < 1e-12);
+        assert!((quote.levels().ask().ok_or("ask")? - 0.075).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
-    fn errors_when_no_quote_matches() {
+    fn errors_when_no_quote_matches() -> crate::TestResult {
         let context =
-            PricingContext::new().with_quote_store(store_with(&[("OIS_USD_SOFR_1Y", 0.04)]));
+            PricingContext::new().with_quote_store(store_with(&[("OIS_USD_SOFR_1Y", 0.04)])?);
         let scenario = Scenario::new(vec![Shock::new("EURIBOR", 0.01, ScenarioType::Absolute)]);
         assert!(scenario.apply(&context).is_err());
+        Ok(())
     }
 
     #[test]
-    fn parses_scenario_type() {
-        assert_eq!(
-            "absolute".parse::<ScenarioType>().expect("parses"),
-            ScenarioType::Absolute
-        );
-        assert_eq!(
-            "Relative".parse::<ScenarioType>().expect("parses"),
-            ScenarioType::Relative
-        );
+    fn parses_scenario_type() -> crate::TestResult {
+        assert_eq!("absolute".parse::<ScenarioType>()?, ScenarioType::Absolute);
+        assert_eq!("Relative".parse::<ScenarioType>()?, ScenarioType::Relative);
         assert!("banana".parse::<ScenarioType>().is_err());
+        Ok(())
     }
 }

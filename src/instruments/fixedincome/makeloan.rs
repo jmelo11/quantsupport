@@ -1320,11 +1320,7 @@ mod tests {
             let first = requests[0];
             assert_eq!(
                 first.end_date(),
-                Some(
-                    Date::new(2026, 1, 1)
-                        .advance(period.length(), period.units())
-                        .expect("valid date advancement")
-                )
+                Some(Date::new(2026, 1, 1).advance(period.length(), period.units())?)
             );
             let distinct = requests
                 .iter()
@@ -1384,7 +1380,7 @@ mod tests {
                         * state.interval_year_fraction(),
                 )
             });
-        let loan = builder.clone().build()?;
+        let loan = builder.build()?;
         let state = PrepaymentModelState::new(
             Date::new(2026, 1, 1),
             Date::new(2026, 4, 1),

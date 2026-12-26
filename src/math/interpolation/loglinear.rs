@@ -98,11 +98,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loglinear_midpoint_is_the_geometric_mean() {
+    fn loglinear_midpoint_is_the_geometric_mean() -> crate::TestResult {
         let knots = [0.0, 1.0];
         let values = [0.1, 1.0];
-        let midpoint = LogLinearInterpolator::interpolate(0.5, &knots, &values, true).unwrap();
+        let midpoint = LogLinearInterpolator::interpolate(0.5, &knots, &values, true)?;
         let geometric_mean = (values[0] * values[1]).sqrt();
         assert!((midpoint - geometric_mean).abs() < 1e-10);
+        Ok(())
     }
 }

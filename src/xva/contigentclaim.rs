@@ -598,7 +598,8 @@ mod tests {
                     ..SimulationResponse::default()
                 };
                 assert!(
-                    (child.evaluate(&response)? - 95.0 * conversion * side.sign()).abs() < 1e-12
+                    f64::mul_add(95.0 * conversion, -side.sign(), child.evaluate(&response)?).abs()
+                        < 1e-12
                 );
                 let wrapper = payment(
                     ClaimEvaluationStrategy::ExerciseContingent {

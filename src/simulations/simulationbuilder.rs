@@ -525,17 +525,11 @@ mod tests {
             ));
         };
         assert_eq!(
-            calibration
-                .calibration_basket()
-                .expiries()
-                .map(|values| values.len()),
+            calibration.calibration_basket().expiries().map(<[_]>::len),
             Some(2)
         );
         assert_eq!(
-            calibration
-                .calibration_basket()
-                .tenors()
-                .map(|values| values.len()),
+            calibration.calibration_basket().tenors().map(<[_]>::len),
             Some(1)
         );
         assert_eq!(calibration.calibration_basket().strike(), Some(Strike::Atm));

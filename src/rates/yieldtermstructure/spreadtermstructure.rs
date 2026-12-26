@@ -329,12 +329,8 @@ mod tests {
         let base = FlatForwardTermStructure::new(ref_date, 0.03, rate_def);
 
         let tenors: Vec<Date> = (1..=10)
-            .map(|y| {
-                ref_date
-                    .advance(y, TimeUnit::Years)
-                    .expect("valid date advancement")
-            })
-            .collect();
+            .map(|year| ref_date.advance(year, TimeUnit::Years))
+            .collect::<Result<_>>()?;
 
         let spread = SpreadTermStructure::<f64>::from_curves(
             &target,
@@ -369,12 +365,8 @@ mod tests {
         let base = FlatForwardTermStructure::new(ref_date, 0.03, rate_def);
 
         let tenors: Vec<Date> = (1..=5)
-            .map(|y| {
-                ref_date
-                    .advance(y, TimeUnit::Years)
-                    .expect("valid date advancement")
-            })
-            .collect();
+            .map(|year| ref_date.advance(year, TimeUnit::Years))
+            .collect::<Result<_>>()?;
 
         let spread = SpreadTermStructure::<f64>::from_curves(
             &target,

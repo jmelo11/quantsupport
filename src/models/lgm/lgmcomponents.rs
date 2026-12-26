@@ -931,7 +931,7 @@ mod tests {
         assert!((model.zeta(0.7) - constant.zeta(0.7)).abs() < 1e-15);
 
         // alpha uses the piecewise sigma.
-        assert!((model.alpha(2.0) - s2 * (lambda * 2.0_f64).exp()).abs() < 1e-15);
+        assert!(f64::mul_add(s2, -(lambda * 2.0_f64).exp(), model.alpha(2.0)).abs() < 1e-15);
         Ok(())
     }
 

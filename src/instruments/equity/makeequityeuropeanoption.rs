@@ -172,7 +172,7 @@ mod tests {
     };
 
     #[test]
-    fn builds_equity_option_with_relative_strike() {
+    fn builds_equity_option_with_relative_strike() -> crate::TestResult {
         let option = MakeEquityEuropeanOption::default()
             .with_identifier("SPX-1Y-CALL".to_string())
             .with_market_index(MarketIndex::Equity("SPX".to_string()))
@@ -180,11 +180,11 @@ mod tests {
             .with_strike_spec(Strike::Relative(0.05))
             .with_option_type(EuroOptionType::Call)
             .with_currency(Currency::USD)
-            .build()
-            .expect("equity option should build");
+            .build()?;
 
         assert_eq!(option.strike(), Strike::Relative(0.05));
         assert_eq!(option.option_type(), &EuroOptionType::Call);
+        Ok(())
     }
 }
 
@@ -204,7 +204,7 @@ mod resolution_tests {
         let option = MakeEquityEuropeanOption::default()
             .with_identifier("equity-option".into())
             .with_expiry_tenor(p("1Y")?)
-            .with_market_index(equity.clone())
+            .with_market_index(equity)
             .with_currency(Currency::EUR)
             .with_strike(100.0)
             .with_option_type(EuroOptionType::Call)

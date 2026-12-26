@@ -334,6 +334,7 @@ pub mod test_support {
     use crate::rates::yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure;
 
     /// Creates a Fourier pricer with the test discount policy.
+    #[must_use]
     pub fn fourier_pricer() -> BackwardFourierEvolutionBondPricer {
         let mut pricer = BackwardFourierEvolutionBondPricer::new();
         pricer.set_discount_policy(policy());
@@ -341,6 +342,7 @@ pub mod test_support {
     }
 
     /// Creates a market provider with Fourier controls and a benchmark flat curve.
+    #[must_use]
     pub fn fourier_provider(
         evaluation_date: Date,
         steps_per_year: usize,
@@ -348,7 +350,11 @@ pub mod test_support {
         provider_with_method(evaluation_date, steps_per_year, true)
     }
 
-    /// Returns a bond's Fourier value, panicking if evaluation fails.
+    /// Returns a bond's Fourier value.
+    ///
+    /// # Panics
+    /// Panics if the pricer fails or omits the requested price.
+    #[must_use]
     pub fn fourier_value(
         pricer: &BackwardFourierEvolutionBondPricer,
         trade: &SteppedCouponBondTrade<Recorded>,
@@ -381,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn backward_fourier_oas_sensitivity_is_in_common_table() {
+    fn backward_fourier_oas_sensitivity_is_in_common_table() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
         let (provider, _) = fourier_provider(evaluation_date, 24);
         let trade = bond(
@@ -391,28 +397,22 @@ mod tests {
             vec![CallScheduleEntry::new(Date::new(2026, 7, 1), 100.0)],
         );
         let oas = 0.005;
-        let results = fourier_pricer()
-            .evaluate(
-                &trade
-                    .clone()
-                    .with_pricing_anchor(BondPricingAnchor::OAS(oas)),
-                &[Request::Value, Request::Sensitivities],
-                &provider,
-            )
-            .unwrap_or_else(|error| panic!("Fourier sensitivities: {error}"));
-        let oas_risk = results
+        let results = fourier_pricer().evaluate(
+            &trade
+                .clone()
+                .with_pricing_anchor(BondPricingAnchor::OAS(oas)),
+            &[Request::Value, Request::Sensitivities],
+            &provider,
+        )?;
+        let risk = results
             .sensitivities()
-            .unwrap_or_else(|| panic!("Fourier sensitivity result"))
+            .ok_or("missing Fourier sensitivities")?;
+        let oas_risk = risk
             .instrument_keys()
             .iter()
-            .zip(
-                results
-                    .sensitivities()
-                    .unwrap_or_else(|| panic!("Fourier sensitivity result"))
-                    .exposure(),
-            )
+            .zip(risk.exposure())
             .find_map(|(label, exposure)| (label == "TEST-BOND.OAS").then_some(*exposure))
-            .unwrap_or_else(|| panic!("Fourier OAS sensitivity"));
+            .ok_or("Fourier OAS sensitivity")?;
         let bump = 1.0e-5;
         let finite_difference = (fourier_value(
             &fourier_pricer(),
@@ -426,5 +426,6 @@ mod tests {
             &provider,
         )) / (2.0 * bump);
         assert!((oas_risk - finite_difference).abs() < 0.05);
+        Ok(())
     }
 }

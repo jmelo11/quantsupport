@@ -190,7 +190,7 @@ mod tests {
         let forward = MakeEquityForward::default()
             .with_identifier("equity-forward".into())
             .with_delivery_tenor(p("1Y")?)
-            .with_market_index(equity.clone())
+            .with_market_index(equity)
             .with_currency(Currency::EUR)
             .with_strike(100.0)
             .build_using(ctx)?;

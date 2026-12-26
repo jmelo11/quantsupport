@@ -289,6 +289,38 @@ pub fn floating_cashflow<T: Scalar>(
     })
 }
 
+impl From<CashflowType<f64>> for CashflowType<Recorded> {
+    fn from(value: CashflowType<f64>) -> Self {
+        match value {
+            CashflowType::FixedRateCoupon(coupon) => Self::FixedRateCoupon(coupon.into()),
+            CashflowType::FloatingRateCoupon(coupon) => Self::FloatingRateCoupon(coupon.into()),
+            CashflowType::OptionEmbeddedCoupon(coupon) => Self::OptionEmbeddedCoupon(coupon.into()),
+            CashflowType::Redemption(cashflow) => Self::Redemption(cashflow),
+            CashflowType::Disbursement(cashflow) => Self::Disbursement(cashflow),
+            CashflowType::ConstantAmount(cashflow) => Self::ConstantAmount(cashflow),
+            CashflowType::OptionEmbeddedCashflow(cashflow) => {
+                Self::OptionEmbeddedCashflow(cashflow.into())
+            }
+        }
+    }
+}
+
+impl From<CashflowType<Recorded>> for CashflowType<f64> {
+    fn from(value: CashflowType<Recorded>) -> Self {
+        match value {
+            CashflowType::FixedRateCoupon(coupon) => Self::FixedRateCoupon(coupon.into()),
+            CashflowType::FloatingRateCoupon(coupon) => Self::FloatingRateCoupon(coupon.into()),
+            CashflowType::OptionEmbeddedCoupon(coupon) => Self::OptionEmbeddedCoupon(coupon.into()),
+            CashflowType::Redemption(cashflow) => Self::Redemption(cashflow),
+            CashflowType::Disbursement(cashflow) => Self::Disbursement(cashflow),
+            CashflowType::ConstantAmount(cashflow) => Self::ConstantAmount(cashflow),
+            CashflowType::OptionEmbeddedCashflow(cashflow) => {
+                Self::OptionEmbeddedCashflow(cashflow.into())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,37 +351,5 @@ mod tests {
                 .is_err()
         );
         Ok(())
-    }
-}
-
-impl From<CashflowType<f64>> for CashflowType<Recorded> {
-    fn from(value: CashflowType<f64>) -> Self {
-        match value {
-            CashflowType::FixedRateCoupon(coupon) => Self::FixedRateCoupon(coupon.into()),
-            CashflowType::FloatingRateCoupon(coupon) => Self::FloatingRateCoupon(coupon.into()),
-            CashflowType::OptionEmbeddedCoupon(coupon) => Self::OptionEmbeddedCoupon(coupon.into()),
-            CashflowType::Redemption(cashflow) => Self::Redemption(cashflow),
-            CashflowType::Disbursement(cashflow) => Self::Disbursement(cashflow),
-            CashflowType::ConstantAmount(cashflow) => Self::ConstantAmount(cashflow),
-            CashflowType::OptionEmbeddedCashflow(cashflow) => {
-                Self::OptionEmbeddedCashflow(cashflow.into())
-            }
-        }
-    }
-}
-
-impl From<CashflowType<Recorded>> for CashflowType<f64> {
-    fn from(value: CashflowType<Recorded>) -> Self {
-        match value {
-            CashflowType::FixedRateCoupon(coupon) => Self::FixedRateCoupon(coupon.into()),
-            CashflowType::FloatingRateCoupon(coupon) => Self::FloatingRateCoupon(coupon.into()),
-            CashflowType::OptionEmbeddedCoupon(coupon) => Self::OptionEmbeddedCoupon(coupon.into()),
-            CashflowType::Redemption(cashflow) => Self::Redemption(cashflow),
-            CashflowType::Disbursement(cashflow) => Self::Disbursement(cashflow),
-            CashflowType::ConstantAmount(cashflow) => Self::ConstantAmount(cashflow),
-            CashflowType::OptionEmbeddedCashflow(cashflow) => {
-                Self::OptionEmbeddedCashflow(cashflow.into())
-            }
-        }
     }
 }

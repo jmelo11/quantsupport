@@ -1578,7 +1578,7 @@ mod tests {
     fn zero_coupon_returns_only_the_principal_at_maturity() -> Result<()> {
         let leg = fixed_leg().zero().build()?;
         let flows = payments(&leg)?;
-        assert!(flows.interest.is_empty());
+        assert_eq!(flows.interest, [] as [(Date, f64); 0]);
         assert_eq!(flows.principal, [(Date::new(2025, 1, 1), PRINCIPAL_USD)]);
         Ok(())
     }
@@ -1698,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn test_other_structure_with_disbursements_and_redemptions() {
+    fn test_other_structure_with_disbursements_and_redemptions() -> crate::TestResult {
         let start_date = Date::new(2024, 1, 1);
         let end_date = Date::new(2025, 1, 1);
 
@@ -1720,11 +1720,12 @@ mod tests {
 
         let result = leg_builder.build();
         if let Err(e) = &result {
-            panic!("Failed to build other structure leg: {}", e);
+            panic!("Failed to build other structure leg: {e}");
         }
 
-        let leg = result.unwrap();
+        let leg = result?;
         assert!(!leg.cashflows().is_empty(), "Leg should have cashflows");
+        Ok(())
     }
 
     #[test]

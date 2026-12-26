@@ -495,7 +495,7 @@ mod test {
     };
 
     #[test]
-    fn advance_rejects_empty_dates_and_preserves_calendar_conventions() {
+    fn advance_rejects_empty_dates_and_preserves_calendar_conventions() -> crate::TestResult {
         let calendar = Calendar::TARGET(TARGET::new());
         for units in [
             TimeUnit::Days,
@@ -516,27 +516,24 @@ mod test {
                 .is_err());
         }
         assert_eq!(
-            calendar
-                .advance(
-                    Date::new(2026, 2, 20),
-                    Period::new(2, TimeUnit::Days),
-                    None,
-                    false
-                )
-                .unwrap(),
+            calendar.advance(
+                Date::new(2026, 2, 20),
+                Period::new(2, TimeUnit::Days),
+                None,
+                false
+            )?,
             Date::new(2026, 2, 24)
         );
         assert_eq!(
-            calendar
-                .advance(
-                    Date::new(2026, 1, 30),
-                    Period::new(1, TimeUnit::Months),
-                    Some(BusinessDayConvention::ModifiedFollowing),
-                    true
-                )
-                .unwrap(),
+            calendar.advance(
+                Date::new(2026, 1, 30),
+                Period::new(1, TimeUnit::Months),
+                Some(BusinessDayConvention::ModifiedFollowing),
+                true
+            )?,
             Date::new(2026, 2, 27)
         );
+        Ok(())
     }
 
     #[test]
@@ -609,7 +606,7 @@ mod test {
     }
 
     #[test]
-    fn calendar_strings_have_one_canonical_spelling() {
+    fn calendar_strings_have_one_canonical_spelling() -> crate::TestResult {
         for name in [
             "NullCalendar",
             "WeekendsOnly",
@@ -630,10 +627,10 @@ mod test {
             "JointCalendar(JoinHolidays,UnitedKingdom(Settlement),Japan)",
             "JointCalendar(JoinBusinessDays,TARGET,JointCalendar(JoinHolidays,Japan,UnitedStates(Sofr)))",
         ] {
-            let calendar = Calendar::try_from(name.to_string()).unwrap();
+            let calendar = Calendar::try_from(name.to_string())?;
             assert_eq!(String::from(calendar.clone()), name);
-            let json = serde_json::to_string(&calendar).unwrap();
-            assert_eq!(serde_json::from_str::<Calendar>(&json).unwrap(), calendar);
+            let json = serde_json::to_string(&calendar)?;
+            assert_eq!(serde_json::from_str::<Calendar>(&json)?, calendar);
         }
         for spelling in [
             "target",
@@ -657,5 +654,6 @@ mod test {
             assert!(Calendar::try_from(alias.to_string()).is_err());
             assert!(serde_json::from_value::<Calendar>(serde_json::json!(alias)).is_err());
         }
+        Ok(())
     }
 }

@@ -484,15 +484,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sofr_ois_settlement_and_payment_lag() {
+    fn sofr_ois_settlement_and_payment_lag() -> crate::TestResult {
         let swap = MakeOvernightIndexSwap::<f64>::new(
             MarketIndex::SOFR,
             Date::new(2026, 10, 8),
             Period::new(1, TimeUnit::Years),
             0.04,
         )
-        .build()
-        .unwrap();
+        .build()?;
         assert_eq!(swap.fixed_leg().cashflows().len(), 1);
         assert_eq!(swap.floating_leg().cashflows().len(), 1);
         let CashflowType::FloatingRateCoupon(coupon) = &swap.floating_leg().cashflows()[0] else {
@@ -502,10 +501,11 @@ mod tests {
         assert_eq!(coupon.accrual_end_date(), Date::new(2027, 10, 13));
         assert_eq!(coupon.payment_date(), Date::new(2027, 10, 15));
         assert!(coupon.overnight_conventions().is_some());
+        Ok(())
     }
 
     #[test]
-    fn ois_payment_lag_does_not_extend_accrual() {
+    fn ois_payment_lag_does_not_extend_accrual() -> crate::TestResult {
         let conventions = OisConventions::new()
             .with_settlement_days(0)
             .with_payment_lag(2);
@@ -516,13 +516,13 @@ mod tests {
             0.04,
         )
         .with_conventions(conventions)
-        .build()
-        .unwrap();
+        .build()?;
         let CashflowType::FloatingRateCoupon(coupon) = &swap.floating_leg().cashflows()[0] else {
             panic!("expected overnight coupon")
         };
         assert_eq!(coupon.accrual_end_date(), Date::new(2026, 2, 2));
         assert_eq!(coupon.payment_date(), Date::new(2026, 2, 4));
+        Ok(())
     }
 }
 
@@ -539,23 +539,19 @@ mod resolution_tests {
         let market = empty_market(reference());
         let ctx = &market;
         let calendar = Calendar::TARGET(TARGET::new());
-        let first = calendar
-            .advance(
-                reference(),
-                p("3M")?,
-                Some(BusinessDayConvention::ModifiedFollowing),
-                false,
-            )
-            .expect("valid date advancement");
+        let first = calendar.advance(
+            reference(),
+            p("3M")?,
+            Some(BusinessDayConvention::ModifiedFollowing),
+            false,
+        )?;
         let end = reference() + p("2Y")?;
-        let last = calendar
-            .advance(
-                end,
-                Period::new(-3, TimeUnit::Months),
-                Some(BusinessDayConvention::ModifiedFollowing),
-                false,
-            )
-            .expect("valid date advancement");
+        let last = calendar.advance(
+            end,
+            Period::new(-3, TimeUnit::Months),
+            Some(BusinessDayConvention::ModifiedFollowing),
+            false,
+        )?;
         let maker = MakeOvernightIndexSwap::<f64>::from_tenor(MarketIndex::ESTR, p("2Y")?, 0.03)
             .with_conventions(
                 OisConventions::new()

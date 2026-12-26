@@ -38,7 +38,9 @@ jobs:
     - name: Build
       run: cargo +stable build -p quantsupport --verbose
     - name: Run Clippy
-      run: cargo +stable clippy -p quantsupport --lib -- -D warnings
+      env:
+        RUST_FONTCONFIG_DLOPEN: "1"
+      run: cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
     - name: Run tests
       timeout-minutes: 20
       env:

@@ -660,7 +660,10 @@ mod tests {
         };
         assert!(map(&[1.0, 2.0]).is_err());
         assert!(map(&[1.0, 2.0, 3.0, 4.0]).is_err());
-        assert!(SensitivityMap::default().aggregate()?.exposure().is_empty());
+        assert_eq!(
+            SensitivityMap::default().aggregate()?.exposure(),
+            [] as [f64; 0]
+        );
         let risk = map(&[1.0, 2.0, -1.0])?;
         assert_eq!(risk.instrument_keys(), ["B", "A"]);
         assert_eq!(risk.exposure(), [0.0, 2.0]);

@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_paths_require_exact_expiry_and_signed_payoff() -> Result<()> {
+    fn stored_paths_require_exact_expiry_and_signed_payoff() -> crate::TestResult {
         use crate::{
             core::elements::montecarlosimulationelement::MonteCarloSimulationElement,
             simulations::generatedsimulation::GeneratedMonteCarloSimulation,
@@ -410,8 +410,14 @@ mod tests {
         let short = price(expiry, Side::PayShort)?;
         assert_eq!(long.price(), Some(7.125));
         assert_eq!(short.price(), Some(-7.125));
-        let long_risk = long.sensitivities().unwrap().exposure();
-        let short_risk = short.sensitivities().unwrap().exposure();
+        let long_risk = long
+            .sensitivities()
+            .ok_or("missing sensitivities")?
+            .exposure();
+        let short_risk = short
+            .sensitivities()
+            .ok_or("missing sensitivities")?
+            .exposure();
         assert_eq!(long_risk.len(), short_risk.len());
         assert!(long_risk.iter().any(|value| value.abs() > 0.1));
         assert!(long_risk

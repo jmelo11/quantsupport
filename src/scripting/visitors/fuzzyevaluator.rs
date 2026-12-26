@@ -838,7 +838,7 @@ mod tests {
             _ => panic!("Expected y to be a number"),
         };
 
-        let result = match eval_vars.get(0).unwrap() {
+        let result = match eval_vars.first().unwrap() {
             Value::Number(n) => n.derivative().unwrap(),
             _ => panic!("Expected x to be a number"),
         };

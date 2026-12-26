@@ -697,7 +697,13 @@ mod tests {
         let accrual =
             DayCounter::Actual360.year_fraction(Date::new(2026, 1, 15), Date::new(2027, 1, 15));
         assert!(
-            (repriced - ((0.05 + 0.0025) * 400.0 + (0.05 + 0.002) * 100.0) * accrual).abs() < 1e-12
+            f64::mul_add(
+                f64::mul_add(0.05 + 0.002, 100.0, (0.05 + 0.0025) * 400.0),
+                -accrual,
+                repriced
+            )
+            .abs()
+                < 1e-12
         );
         Ok(())
     }
@@ -895,16 +901,14 @@ mod tests {
                 }
             }
         }
-        let actual360 = flows.implied_rates(RateDefinition::default())?[0]
-            .map(|rate| rate.rate())
-            .unwrap_or_default();
+        let actual360 =
+            flows.implied_rates(RateDefinition::default())?[0].map_or_default(|rate| rate.rate());
         let actual365 = flows.implied_rates(RateDefinition::new(
             DayCounter::Actual365,
             Compounding::Simple,
             Frequency::Annual,
         ))?[0]
-            .map(|rate| rate.rate())
-            .unwrap_or_default();
+            .map_or_default(|rate| rate.rate());
         assert!(actual365 > actual360);
         assert!((actual360 - 0.041).abs() < 1e-12);
         Ok(())

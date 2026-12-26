@@ -723,7 +723,7 @@ mod tests {
             math::interpolation::interpolator::Interpolator, rates::interestrate::RateDefinition,
         };
         let reference = Date::new(2026, 1, 1);
-        let dates = sim_dates(reference, &[12, 24]);
+        let dates = sim_dates(reference, &[12, 24])?;
         let curve = ZeroRateTermStructure::new(
             reference,
             vec![reference, dates[2]],
@@ -765,22 +765,29 @@ mod tests {
         Ok(())
     }
 
-    fn sim_dates(ref_date: Date, months: &[i32]) -> Vec<Date> {
-        once(ref_date)
-            .chain(months.iter().map(|m| {
-                ref_date
-                    .advance(*m, TimeUnit::Months)
-                    .expect("valid date advancement")
-            }))
+    fn sim_dates(reference: Date, months: &[i32]) -> QSResult<Vec<Date>> {
+        once(Ok(reference))
+            .chain(
+                months
+                    .iter()
+                    .map(|&month| reference.advance(month, TimeUnit::Months)),
+            )
+            .collect()
+    }
+
+    fn pillar_dates(reference: Date, years: &[i32]) -> QSResult<Vec<Date>> {
+        years
+            .iter()
+            .map(|&year| reference.advance(year, TimeUnit::Years))
             .collect()
     }
 
     /// For constant positive exposure `E`, the CVA sum telescopes exactly to
     /// `E · LGD · (1 − S(t_last))` with `S(t) = exp(−(s/LGD)·t)`.
     #[test]
-    fn cva_constant_exposure_telescopes() {
+    fn cva_constant_exposure_telescopes() -> QSResult<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[3, 6, 9, 12, 24, 36]);
+        let dates = sim_dates(ref_date, &[3, 6, 9, 12, 24, 36])?;
         let (spread, recovery, exposure) = (0.02_f64, 0.4_f64, 1_000.0_f64);
         let lgd = 1.0 - recovery;
 
@@ -794,16 +801,17 @@ mod tests {
             (cva - expected).abs() < 1e-12 * expected,
             "telescoping CVA {cva} vs analytic {expected}"
         );
+        Ok(())
     }
 
     #[test]
-    fn cva_and_dva_use_opposite_sides_of_exposure() {
+    fn cva_and_dva_use_opposite_sides_of_exposure() -> QSResult<()> {
         let reference = Date::new(2025, 1, 2);
         for (months, spread, recovery, paths, amount) in [
             (&[6, 12, 24][..], 0.02, 0.4, 1, 500.0),
             (&[3, 12, 30, 60][..], 0.015, 0.35, 4, 750.0),
         ] {
-            let dates = sim_dates(reference, months);
+            let dates = sim_dates(reference, months)?;
             let cva = CvaAggregator::<f64>::new(spread, recovery, paths, reference, &dates);
             let dva = DvaAggregator::<f64>::new(spread, recovery, paths, reference, &dates);
             let positive = vec![amount; dates.len()];
@@ -814,28 +822,26 @@ mod tests {
             let benefit = dva.aggregate_path(&negative, &dates);
             assert!(loss > 0.0 && (loss - benefit).abs() < 1e-14 * loss);
         }
+        Ok(())
     }
 
-    fn funding_curve(reference: Date, spreads: [f64; 2]) -> FundingCurveFvaFactory {
-        FundingCurveFvaFactory {
-            pillar_dates: [1, 3]
-                .into_iter()
-                .map(|years| reference.advance(years, TimeUnit::Years).unwrap())
-                .collect(),
+    fn funding_curve(reference: Date, spreads: [f64; 2]) -> QSResult<FundingCurveFvaFactory> {
+        Ok(FundingCurveFvaFactory {
+            pillar_dates: pillar_dates(reference, &[1, 3])?,
             pillar_spreads: spreads.to_vec(),
             pillar_labels: vec!["1Y".into(), "3Y".into()],
             spread_curve: None,
             n_paths: 1,
             day_counter: DC,
             system_dfs: None,
-        }
+        })
     }
 
     /// Constant exposure and spread give FVA equal to their product times elapsed years.
     #[test]
-    fn fva_constant_npv_analytic() {
+    fn fva_constant_npv_analytic() -> QSResult<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[6, 12, 24, 48]);
+        let dates = sim_dates(ref_date, &[6, 12, 24, 48])?;
         let (funding_spread, exposure) = (0.005_f64, 2_000.0_f64);
         let npvs = vec![exposure; dates.len()];
 
@@ -853,7 +859,7 @@ mod tests {
             .aggregate_path(&npvs, &dates);
         assert!((discounted - fva).abs() < 1e-15 * fva.abs());
 
-        let curve_factory = funding_curve(ref_date, [funding_spread; 2]);
+        let curve_factory = funding_curve(ref_date, [funding_spread; 2])?;
         let flat_factory = FvaFactory {
             funding_spread,
             n_paths: 1,
@@ -882,14 +888,15 @@ mod tests {
             curve_bundle.leaves.iter().any(|(l, _)| l == "FVA.1Y"),
             "pillar leaves must be labeled with the pillar ids"
         );
+        Ok(())
     }
 
     /// System discounting scales each bucket by `DF(t_d)`; verify against a
     /// direct hand-computed sum.
     #[test]
-    fn cva_system_discounts_apply_per_bucket() {
+    fn cva_system_discounts_apply_per_bucket() -> QSResult<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[12, 24, 36]);
+        let dates = sim_dates(ref_date, &[12, 24, 36])?;
         let (spread, recovery, exposure, r) = (0.02_f64, 0.4_f64, 1_000.0_f64, 0.03_f64);
         let lgd = 1.0 - recovery;
         let hazard = spread / lgd;
@@ -908,7 +915,7 @@ mod tests {
         for (d, date) in dates.iter().enumerate().skip(1) {
             let t = DC.year_fraction(ref_date, *date);
             let s = (-hazard * t).exp();
-            expected += exposure * dfs[d] * (s_prev - s);
+            expected = (exposure * dfs[d]).mul_add(s_prev - s, expected);
             s_prev = s;
         }
         expected *= lgd;
@@ -916,12 +923,13 @@ mod tests {
             (cva - expected).abs() < 1e-12 * expected,
             "discounted CVA {cva} vs hand-computed {expected}"
         );
+        Ok(())
     }
 
     /// Flat hazard implies log-linear survival on the full horizon. Check
     /// interpolation and extrapolation against the equivalent flat spread.
     #[test]
-    fn credit_curve_factory_matches_flat_hazard() {
+    fn credit_curve_factory_matches_flat_hazard() -> crate::TestResult {
         let reference = Date::new(2025, 1, 2);
         let recovery = 0.4;
         for (years, months, hazard, exposure, n_paths) in [
@@ -934,11 +942,8 @@ mod tests {
                 2,
             ),
         ] {
-            let dates = sim_dates(reference, months);
-            let pillar_dates: Vec<_> = years
-                .iter()
-                .map(|&year| reference.advance(year, TimeUnit::Years).unwrap())
-                .collect();
+            let dates = sim_dates(reference, months)?;
+            let pillar_dates = pillar_dates(reference, years)?;
             let pillar_survivals = pillar_dates
                 .iter()
                 .map(|&date| (-hazard * DC.year_fraction(reference, date)).exp())
@@ -984,17 +989,18 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     /// Time-dependent spreads: each accrual bucket must use the linearly
     /// interpolated spread at the bucket's right endpoint.
     #[test]
-    fn funding_curve_time_dependent_spreads_analytic() {
+    fn funding_curve_time_dependent_spreads_analytic() -> QSResult<()> {
         let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[12, 24, 36]);
+        let dates = sim_dates(ref_date, &[12, 24, 36])?;
         let exposure = 1_000.0_f64;
 
-        let factory = funding_curve(ref_date, [0.002, 0.006]);
+        let factory = funding_curve(ref_date, [0.002, 0.006])?;
         let _scope = RecordingScope::new();
         Recording::start();
         let bundle = factory.create_aggregator(ref_date, &dates);
@@ -1007,5 +1013,6 @@ mod tests {
             (fva - expected).abs() < 1e-12 * expected,
             "time-dependent FVA {fva} vs analytic {expected}"
         );
+        Ok(())
     }
 }

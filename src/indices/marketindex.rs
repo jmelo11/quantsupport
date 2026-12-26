@@ -528,7 +528,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_names_parse_in_any_case() {
+    fn builtin_names_parse_in_any_case() -> crate::TestResult {
         for index in [
             MarketIndex::EURIBOR1w,
             MarketIndex::EURIBOR1m,
@@ -551,24 +551,18 @@ mod tests {
                 name.to_ascii_lowercase(),
                 name.to_ascii_uppercase(),
             ] {
-                assert_eq!(
-                    spelling.parse::<MarketIndex>().unwrap(),
-                    index,
-                    "{spelling}"
-                );
+                assert_eq!(spelling.parse::<MarketIndex>()?, index, "{spelling}");
             }
         }
         for spelling in ["ESTR", "estr", "eStR", "€STR", "€str"] {
-            assert_eq!(spelling.parse::<MarketIndex>().unwrap(), MarketIndex::ESTR);
+            assert_eq!(spelling.parse::<MarketIndex>()?, MarketIndex::ESTR);
         }
-        assert_eq!(
-            "EuRiBoR3m".parse::<MarketIndex>().unwrap(),
-            MarketIndex::EURIBOR3m
-        );
+        assert_eq!("EuRiBoR3m".parse::<MarketIndex>()?, MarketIndex::EURIBOR3m);
+        Ok(())
     }
 
     #[test]
-    fn named_indices_require_colon_tags_and_preserve_payload_case() {
+    fn named_indices_require_colon_tags_and_preserve_payload_case() -> crate::TestResult {
         for (label, expected) in [
             ("OTHER:MyCurve", MarketIndex::Other("MyCurve".into())),
             ("OTHER:SOFR", MarketIndex::Other("SOFR".into())),
@@ -579,14 +573,15 @@ mod tests {
                 MarketIndex::Collateral(Currency::EUR, Currency::USD),
             ),
         ] {
-            let parsed = label.parse::<MarketIndex>().unwrap();
+            let parsed = label.parse::<MarketIndex>()?;
             assert_eq!(parsed, expected, "{label}");
-            assert_eq!(parsed.to_string().parse::<MarketIndex>().unwrap(), expected);
+            assert_eq!(parsed.to_string().parse::<MarketIndex>()?, expected);
         }
         assert_eq!(
             MarketIndex::Other("MyCurve".into()).to_string(),
             "OTHER:MyCurve"
         );
+        Ok(())
     }
 
     #[test]
@@ -633,16 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn fx_pair_indices_use_colon_tags_and_preserve_direction() {
+    fn fx_pair_indices_use_colon_tags_and_preserve_direction() -> crate::TestResult {
         for (label, base, quote) in [
             ("FX:EURUSD", Currency::EUR, Currency::USD),
             ("FX:USDEUR", Currency::USD, Currency::EUR),
         ] {
-            let index = MarketIndex::FxPair(FxPair::new(base, quote).unwrap());
-            assert_eq!(label.parse::<MarketIndex>().unwrap(), index);
+            let index = MarketIndex::FxPair(FxPair::new(base, quote)?);
+            assert_eq!(label.parse::<MarketIndex>()?, index);
             assert_eq!(index.to_string(), label);
-            assert_eq!(index.to_string().parse::<MarketIndex>().unwrap(), index);
+            assert_eq!(index.to_string().parse::<MarketIndex>()?, index);
         }
+        Ok(())
     }
 
     #[test]

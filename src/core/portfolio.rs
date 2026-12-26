@@ -454,7 +454,7 @@ mod tests {
             &portfolio,
             &[Request::FairRate(0), Request::YieldToMaturity],
             |index, _, requests| {
-                assert!(requests.is_empty());
+                assert_eq!(requests, []);
                 Ok(result(index))
             },
         )?;

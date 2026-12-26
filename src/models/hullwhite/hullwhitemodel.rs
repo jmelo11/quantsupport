@@ -681,7 +681,7 @@ mod tests {
                 } else {
                     tau_i * strike
                 };
-                coupon_bond += c * curve.discount_factor_from_time(t_i)?;
+                coupon_bond = f64::mul_add(c, curve.discount_factor_from_time(t_i)?, coupon_bond);
             }
             let intrinsic = (curve.discount_factor_from_time(t_option)? - coupon_bond).max(0.0);
             let price = hw.swaption_price(strike, t_option, &schedule, 1e-8, &curve)?;
@@ -715,7 +715,7 @@ mod tests {
             .iter()
             .map(|&date| {
                 let time = DayCounter::Actual365.year_fraction(today, date);
-                (-(RATE + 0.5 * slope * time) * time).exp()
+                (-f64::mul_add(0.5 * slope, time, RATE) * time).exp()
             })
             .collect();
         let curve = DiscountTermStructure::new(
@@ -726,8 +726,7 @@ mod tests {
             false,
         )?;
         let model = HullWhite::new(ALPHA, &curve);
-        let expected = slope
-            + ALPHA * (RATE + slope)
+        let expected = ALPHA.mul_add(RATE + slope, slope)
             + SIGMA.powi(2) * (1.0 - (-2.0 * ALPHA).exp()) / (2.0 * ALPHA);
         // The one-day forward averages over the next day, shifting the drift
         // by alpha*slope/(2*365). Allow for rounding in the log differences.
@@ -751,13 +750,13 @@ mod tests {
         let shift = zero_draw_rate(SIGMA)? - forward;
         let doubled = zero_draw_rate(2.0 * SIGMA)? - forward;
         assert!(shift > 0.0);
-        assert!((doubled - 4.0 * shift).abs() < 1e-12);
+        assert!(4.0f64.mul_add(-shift, doubled).abs() < 1e-12);
         Ok(())
     }
 
     #[test]
-    fn analytic_factor_limits() {
-        let curve = flat_curve().expect("curve");
+    fn analytic_factor_limits() -> crate::TestResult {
+        let curve = flat_curve()?;
         let hw = HullWhite::new(ALPHA, &curve);
         // B(t,t) = 0; B(t,inf) -> 1/alpha.
         assert!(hw.B(2.0, 2.0).abs() < 1e-15);
@@ -769,6 +768,7 @@ mod tests {
         // ZCB vol is zero at t=0 (no time for randomness) and for T=t.
         assert!(hw.zcb_price_volatility(SIGMA, 0.0, 5.0).abs() < 1e-15);
         assert!(hw.zcb_price_volatility(SIGMA, 2.0, 2.0).abs() < 1e-15);
+        Ok(())
     }
 
     #[test]
@@ -797,13 +797,14 @@ mod tests {
     }
 
     #[test]
-    fn generate_requires_volatility() {
-        let curve = flat_curve().expect("curve");
+    fn generate_requires_volatility() -> crate::TestResult {
+        let curve = flat_curve()?;
         let hw = HullWhite::new(ALPHA, &curve);
         let times = [1.0];
         let draws = [0.0];
         let mut scenario = [0.0];
         assert!(hw.generate(&times, &draws, &mut scenario).is_err());
+        Ok(())
     }
 
     #[test]
@@ -812,7 +813,7 @@ mod tests {
         let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
         let horizon = 5.0;
         let loading = (1.0 - (-ALPHA * horizon).exp()) / ALPHA;
-        let expected = RATE + 0.5 * (SIGMA * loading).powi(2);
+        let expected = 0.5f64.mul_add((SIGMA * loading).powi(2), RATE);
         for steps in [1, 20, 200, 2000] {
             let times: Vec<_> = (1..=steps)
                 .map(|index| horizon * f64::from(index) / f64::from(steps))
@@ -842,7 +843,7 @@ mod tests {
             let mut previous = RATE;
             let mut integral = 0.0;
             for &rate in &path {
-                integral += 0.5 * (previous + rate) * step;
+                integral = f64::midpoint(previous, rate).mul_add(step, integral);
                 previous = rate;
             }
             Ok(integral)
@@ -856,7 +857,7 @@ mod tests {
             variance += (integrated_rate(&draws)? - mean).powi(2);
             draws[index] = 0.0;
         }
-        let discount = (-mean + 0.5 * variance).exp();
+        let discount = 0.5f64.mul_add(variance, -mean).exp();
         let expected = curve.discount_factor_from_time(5.0)?;
         // Allow one tenth of a dollar per million for grid integration.
         assert!(
@@ -881,7 +882,10 @@ mod tests {
         let weight = |tenor: f64| (1.0 - (-2.0 * ALPHA * tenor).exp()) / (2.0 * ALPHA);
         let mut at_knot = [0.0];
         model.generate(&[0.5], &[1.0], &mut at_knot)?;
-        let expected = RATE + 0.5 * (0.01 * loading(0.5)).powi(2) + 0.01 * weight(0.5).sqrt();
+        let expected = 0.01f64.mul_add(
+            weight(0.5).sqrt(),
+            0.5f64.mul_add((0.01 * loading(0.5)).powi(2), RATE),
+        );
         assert!((at_knot[0] - expected).abs() < 1e-12);
 
         // The second draw covers three volatility intervals. The first draw
@@ -894,14 +898,22 @@ mod tests {
             (1.0, 1.25, 0.015),
         ] {
             let upper = 1.25 - end;
-            mean += 0.5 * sigma.powi(2) * (loading(1.25 - start).powi(2) - loading(upper).powi(2));
-            variance += sigma.powi(2) * (weight(1.25 - start.max(0.25)) - weight(upper));
+            mean = f64::mul_add(
+                0.5 * sigma.powi(2),
+                loading(1.25 - start).mul_add(loading(1.25 - start), -loading(upper).powi(2)),
+                mean,
+            );
+            variance = f64::mul_add(
+                sigma.powi(2),
+                weight(1.25 - start.max(0.25)) - weight(upper),
+                variance,
+            );
         }
         let carried = 0.01 * weight(0.25).sqrt() * (-ALPHA).exp();
         for draw in [-1.0, 1.0] {
             let mut path = [0.0; 2];
             model.generate(&[0.25, 1.25], &[1.0, draw], &mut path)?;
-            let expected = mean + carried + draw * variance.sqrt();
+            let expected = f64::mul_add(draw, variance.sqrt(), mean + carried);
             assert!((path[1] - expected).abs() < 1e-12, "{path:?} vs {expected}");
         }
         Ok(())
@@ -914,7 +926,8 @@ mod tests {
             let model = HullWhite::new(alpha, &curve).with_constant_volatility(SIGMA);
             let mut rates = [0.0; 3];
             model.generate(&[0.0, 2.0, 2.0], &[3.0, 1.0, -4.0], &mut rates)?;
-            let expected = RATE + 0.5 * (2.0 * SIGMA).powi(2) + SIGMA * 2.0_f64.sqrt();
+            let expected =
+                SIGMA.mul_add(2.0_f64.sqrt(), 0.5f64.mul_add((2.0 * SIGMA).powi(2), RATE));
             assert!((rates[0] - RATE).abs() < 1e-12);
             assert!((rates[1] - expected).abs() < 1e-12);
             assert!((rates[2] - rates[1]).abs() < 1e-15);
@@ -968,20 +981,20 @@ mod tests {
             fill_std_normal(&mut rng, &mut draws);
             hw.generate(&times, &draws, &mut scenario)?;
             // Trapezoid integral of the short rate, starting from r(0) = f(0,0).
-            let mut integral = 0.5 * (RATE + scenario[0]) * dt;
+            let mut integral = f64::midpoint(RATE, scenario[0]) * dt;
             for w in scenario.windows(2) {
-                integral += 0.5 * (w[0] + w[1]) * dt;
+                integral = f64::mul_add(f64::midpoint(w[0], w[1]), dt, integral);
             }
             sum_df += (-integral).exp();
             let r_end = scenario[scenario.len() - 1];
             sum_r += r_end;
-            sum_r2 += r_end * r_end;
+            sum_r2 = r_end.mul_add(r_end, sum_r2);
             assert!(scenario.iter().all(|r| r.is_finite()));
         }
         let n = f64::from(n_paths);
         let mc_df = sum_df / n;
         let mean_r = sum_r / n;
-        let var_r = sum_r2 / n - mean_r * mean_r;
+        let var_r = f64::mul_add(mean_r, -mean_r, sum_r2 / n);
 
         let curve_df = curve.discount_factor_from_time(horizon)?;
         assert!(
@@ -991,7 +1004,7 @@ mod tests {
 
         let theo_var = hw.short_rate_variance(0.0, horizon, SIGMA);
         let loading = (1.0 - (-ALPHA * horizon).exp()) / ALPHA;
-        let theo_mean = RATE + 0.5 * (SIGMA * loading).powi(2);
+        let theo_mean = 0.5f64.mul_add((SIGMA * loading).powi(2), RATE);
         assert!(
             (mean_r - theo_mean).abs() < 5e-4,
             "mean short rate {mean_r} should be near {theo_mean}"

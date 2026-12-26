@@ -352,7 +352,7 @@ mod tests {
     use crate::{rates::compounding::Compounding, time::enums::Frequency};
 
     #[test]
-    fn forward_rate_uses_coupon_day_count() {
+    fn forward_rate_uses_coupon_day_count() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2027, 1, 2);
         for curve_day_counter in [DayCounter::Actual360, DayCounter::Actual365] {
@@ -369,9 +369,10 @@ mod tests {
                 Compounding::Simple,
                 Frequency::Annual,
             );
-            let rate = curve.forward_rate(start, end, definition).unwrap();
+            let rate = curve.forward_rate(start, end, definition)?;
             let growth = rate * definition.day_counter().year_fraction(start, end);
             assert!((growth - (1.0 / 0.95 - 1.0)).abs() < 1e-14);
         }
+        Ok(())
     }
 }

@@ -232,21 +232,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_rate_futures_success_with_default_contract_size() {
+    fn test_build_rate_futures_success_with_default_contract_size() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected rate futures build to succeed");
 
-        let fut = result.unwrap();
+        let fut = result?;
         assert_eq!(fut.market_index(), MarketIndex::SOFR);
         assert_eq!(fut.futures_price(), 95.25);
         assert_eq!(fut.contract_size(), 2500.0);
         assert_eq!(
             fut.rate_definition(),
-            MarketIndex::SOFR
-                .rate_index_details()
-                .unwrap()
-                .rate_definition()
+            MarketIndex::SOFR.rate_index_details()?.rate_definition()
         );
+        Ok(())
     }
 
     #[test]

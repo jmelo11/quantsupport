@@ -102,7 +102,7 @@ mod tests {
     use crate::{prelude::*, pricers::rates::optionlet::test_support::*};
 
     #[test]
-    fn quarterly_cap_and_floor_match_discounted_black_payoffs() -> Result<()> {
+    fn quarterly_cap_and_floor_match_discounted_black_payoffs() -> crate::TestResult {
         let market = black_market(SIMPLE_RATE, BLACK_VOL);
         for (kind, strike) in [(CapFloorType::Cap, 0.05), (CapFloorType::Floor, 0.08)] {
             let trade = quarterly_strip(kind, Strike::Absolute(strike));
@@ -119,16 +119,16 @@ mod tests {
                 vega += coupon_vega;
             }
             assert!(
-                (results.price().unwrap() - premium).abs() < 1e-4,
+                (results.price().ok_or("missing price")? - premium).abs() < 1e-4,
                 "{kind:?}"
             );
-            assert!((parallel_vega(&results) - vega).abs() < 0.01, "{kind:?}");
+            assert!((parallel_vega(&results)? - vega).abs() < 0.01, "{kind:?}");
         }
         Ok(())
     }
 
     #[test]
-    fn atm_and_relative_caps_resolve_a_strike_at_each_reset() -> Result<()> {
+    fn atm_and_relative_caps_resolve_a_strike_at_each_reset() -> crate::TestResult {
         let market = black_market(SIMPLE_RATE, BLACK_VOL);
         // Flat simple spot rates produce different forwards at each reset.
         for (strike, multiple) in [(Strike::Atm, 1.0), (Strike::Relative(0.01), 1.01)] {
@@ -142,7 +142,7 @@ mod tests {
             let results =
                 ClosedFormBlackCapPricer::new().evaluate(&trade, &[Request::Value], &market)?;
             assert!(
-                (results.price().unwrap() - expected).abs() < 1e-4,
+                (results.price().ok_or("missing price")? - expected).abs() < 1e-4,
                 "{strike:?}"
             );
         }

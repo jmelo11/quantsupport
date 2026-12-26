@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_unresolved_errors() {
+    fn dependencies_unresolved_errors() -> crate::TestResult {
         let cfg = CurveConfiguration::new(
             MarketIndex::SOFR,
             DayCounter::Actual360,
@@ -511,13 +511,14 @@ mod tests {
             Err(crate::utils::errors::QSError::ValueNotSetErr(_))
         ));
         assert!(matches!(
-            cfg.reference_date().unwrap_err(),
+            cfg.reference_date().err().ok_or("expected an error")?,
             crate::utils::errors::QSError::ValueNotSetErr(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn ois_conventions_calendar_roundtrip_and_pillar_choices() {
+    fn ois_conventions_calendar_roundtrip_and_pillar_choices() -> crate::TestResult {
         let reference = Date::new(2026, 1, 2);
         for (pillar, expected) in [
             ("MaturityDate", Date::new(2027, 1, 4)),
@@ -531,13 +532,12 @@ mod tests {
             let identifier = format!("OIS_USD_SOFR_1Y_{}", suffix.join("_"));
             let config: CurveConfiguration = serde_json::from_value(serde_json::json!({
                 "market_index": "SOFR", "quotes": [identifier]
-            }))
-            .unwrap();
+            }))?;
             let mut roundtrip: CurveConfiguration =
-                serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+                serde_json::from_str(&serde_json::to_string(&config)?)?;
             let mut selector = MapSelector::new(reference);
             selector.add(&identifier, 0.04);
-            roundtrip.resolve(&selector, Level::Mid, None).unwrap();
+            roundtrip.resolve(&selector, Level::Mid, None)?;
             assert_eq!(roundtrip.pillar_dates(), vec![expected]);
         }
         let mut suffix = [""; 23];
@@ -561,6 +561,7 @@ mod tests {
             }))
             .is_err()
         );
+        Ok(())
     }
 
     #[test]

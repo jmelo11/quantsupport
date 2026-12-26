@@ -871,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn deposit_discounts_interest_and_principal_but_funds_at_par_today() -> Result<()> {
+    fn deposit_discounts_interest_and_principal_but_funds_at_par_today() -> crate::TestResult {
         let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.03)], None);
         let principal = 100_000.0;
         let deposit = MakeFixedRateDeposit::<Recorded>::default()
@@ -895,19 +895,19 @@ mod tests {
 
         // The advance today has no discount risk. Only the July cashflow moves.
         let years = 182.0 / 360.0;
-        let repayment = principal * (1.0 + 0.05 * years);
-        let discount = 1.0 / (1.0 + 0.03 * years);
-        let expected_price = repayment * discount - principal;
+        let repayment = principal * 0.05f64.mul_add(years, 1.0);
+        let discount = 1.0 / 0.03f64.mul_add(years, 1.0);
+        let expected_price = f64::mul_add(repayment, discount, -principal);
         let expected_risk = -repayment * years * discount * discount;
-        assert!((results.price().expect("deposit price") - expected_price).abs() < 1e-8);
-        let risk = results.sensitivities().expect("SOFR risk");
+        assert!((results.price().ok_or("deposit price")? - expected_price).abs() < 1e-8);
+        let risk = results.sensitivities().ok_or("SOFR risk")?;
         assert_eq!(risk.instrument_keys(), ["SOFR_flat"]);
         assert!((risk.exposure()[0] - expected_risk).abs() < 1e-8);
         Ok(())
     }
 
     #[test]
-    fn ois_context_prices_historical_and_future_observations() -> Result<()> {
+    fn ois_context_prices_historical_and_future_observations() -> crate::TestResult {
         use crate::prelude::{
             CurveConfiguration, FixingStore, Interpolator, MakeOvernightIndexSwap,
             OvernightIndexSwap, OvernightIndexSwapTrade, Period, PricingContext, Quote,
@@ -918,7 +918,7 @@ mod tests {
         let mut store = QuoteStore::new(reference);
         let maturity = reference + Period::new(1, TimeUnit::Years);
         let deposit_rate =
-            (0.04_f64.exp() - 1.0) / DayCounter::Actual360.year_fraction(reference, maturity);
+            0.04_f64.exp_m1() / DayCounter::Actual360.year_fraction(reference, maturity);
         store.add_quote(Quote::new(
             "FixedRateDeposit_USD_SOFR_1Y".parse()?,
             QuoteLevels::with_mid(deposit_rate),
@@ -958,8 +958,9 @@ mod tests {
         let discount = |date| (-0.04 * DayCounter::Actual365.year_fraction(reference, date)).exp();
         // The Friday fixing covers the weekend. Project only Monday to Wednesday.
         let growth = (1.0 + 0.03 * 3.0 / 360.0) / discount(end) - 1.0;
-        assert!((results.price().expect("OIS value") + growth * discount(payment)).abs() < 1e-12);
-        assert!((results.fair_rate().expect("par coupon") - growth / (5.0 / 360.0)).abs() < 1e-12);
+        let floating_pv = growth * discount(payment);
+        assert!((results.price().ok_or("OIS value")? + floating_pv).abs() < 1e-12);
+        assert!((results.fair_rate().ok_or("par coupon")? - growth / (5.0 / 360.0)).abs() < 1e-12);
         Ok(())
     }
 
@@ -992,7 +993,8 @@ mod tests {
     }
 
     #[test]
-    fn seasoned_swap_requires_only_unsettled_fixings_unless_history_is_requested() -> Result<()> {
+    fn seasoned_swap_requires_only_unsettled_fixings_unless_history_is_requested(
+    ) -> crate::TestResult {
         let mut market = flat_market(&[(MarketIndex::TermSOFR3m, "term", 0.04)], None);
         let start = Date::new(2023, 5, 15);
         let last_reset = Date::new(2023, 11, 15);
@@ -1017,7 +1019,10 @@ mod tests {
             Request::Sensitivities,
             Request::FairRate(0),
         ];
-        let missing = pricer.evaluate(&trade, &requests, &market).err().unwrap();
+        let missing = pricer
+            .evaluate(&trade, &requests, &market)
+            .err()
+            .ok_or("expected an error")?;
         assert!(missing.to_string().contains("2023-11-15"), "{missing}");
         market.data = MarketData::new(
             HashMap::from([(MarketIndex::TermSOFR3m, [(last_reset, 0.041)].into())]),
@@ -1026,8 +1031,8 @@ mod tests {
         let value = pricer.evaluate(&trade, &requests, &market)?;
         let discount = 1.0 / (1.0 + 0.04 * 45.0 / 360.0);
         let expected = 1_000_000.0 * (0.04 - 0.041) * 92.0 / 360.0 * discount;
-        assert!((value.price().unwrap() - expected).abs() < 1e-8);
-        assert!((value.fair_rate().unwrap() - 0.041).abs() < 1e-12);
+        assert!((value.price().ok_or("missing price")? - expected).abs() < 1e-8);
+        assert!((value.fair_rate().ok_or("missing fair rate")? - 0.041).abs() < 1e-12);
         assert!(pricer
             .evaluate(&trade, &[Request::Cashflows(false)], &market)
             .is_err());
@@ -1042,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_price_equals_the_discounted_signed_cashflow_report() -> Result<()> {
+    fn swap_price_equals_the_discounted_signed_cashflow_report() -> crate::TestResult {
         let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.031)], None);
         let trade = receive_fixed(Currency::USD, Date::new(2025, 1, 1), 0.03)?;
         let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
@@ -1051,14 +1056,14 @@ mod tests {
         let mut reported_price = 0.0;
         let mut fixed_coupons = 0;
         let mut floating_coupons = 0;
-        for row in results.cashflows().expect("swap cashflows").rows() {
+        for row in results.cashflows().ok_or("swap cashflows")?.rows() {
             assert_eq!(row.currency, Currency::USD);
             assert!(row.floorlet_strike.is_none() && row.caplet_strike.is_none());
             match row.kind {
                 CashflowKind::FixedRateCoupon => fixed_coupons += 1,
                 CashflowKind::FloatingRateCoupon => {
                     floating_coupons += 1;
-                    assert!(row.fixing.expect("projected SOFR").is_finite());
+                    assert!(row.fixing.ok_or("projected SOFR")?.is_finite());
                 }
                 CashflowKind::Redemption | CashflowKind::Disbursement => {}
                 unexpected => panic!("unexpected swap cashflow {unexpected:?}"),
@@ -1066,30 +1071,30 @@ mod tests {
             let is_receipt = (row.leg_index == 0) != (*row.kind == CashflowKind::Disbursement);
             assert_eq!(row.amount > 0.0, is_receipt);
             let years = DayCounter::Actual360.year_fraction(market.today, row.payment_date);
-            reported_price += row.amount / (1.0 + 0.031 * years);
+            reported_price += row.amount / 0.031f64.mul_add(years, 1.0);
         }
         assert_eq!((fixed_coupons, floating_coupons), (2, 4));
-        assert!((reported_price - results.price().expect("swap price")).abs() < 1e-8);
+        assert!((reported_price - results.price().ok_or("swap price")?).abs() < 1e-8);
         Ok(())
     }
 
     #[test]
-    fn sofr_swap_reprices_at_par_with_the_solved_fixed_coupon() -> Result<()> {
+    fn sofr_swap_reprices_at_par_with_the_solved_fixed_coupon() -> crate::TestResult {
         let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.04)], None);
         let maturity = Date::new(2026, 1, 1);
         let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
         let original = receive_fixed(Currency::USD, maturity, 0.03)?;
         let quote = pricer.evaluate(&original, &[Request::FairRate(0)], &market)?;
-        let par_coupon = quote.fair_rate().expect("par fixed rate");
+        let par_coupon = quote.fair_rate().ok_or("par fixed rate")?;
         assert!((par_coupon - 0.04).abs() < 0.005);
         let at_par = receive_fixed(Currency::USD, maturity, par_coupon)?;
         let result = pricer.evaluate(&at_par, &[Request::Value], &market)?;
-        assert!(result.price().expect("USD value").abs() < 1e-6);
+        assert!(result.price().ok_or("USD value")?.abs() < 1e-6);
         Ok(())
     }
 
     #[test]
-    fn clp_swap_reprices_at_par_under_usd_collateral() -> Result<()> {
+    fn clp_swap_reprices_at_par_under_usd_collateral() -> crate::TestResult {
         let market = flat_market(
             &[
                 (MarketIndex::ICP, "ICP_flat", 0.06),
@@ -1110,11 +1115,11 @@ mod tests {
 
         let original = receive_fixed(Currency::CLP, maturity, 0.04)?;
         let quote = pricer.evaluate(&original, &[Request::FairRate(0)], &market)?;
-        let par_coupon = quote.fair_rate().expect("par CLP coupon");
+        let par_coupon = quote.fair_rate().ok_or("par CLP coupon")?;
         assert!((0.0..0.15).contains(&par_coupon));
         let at_par = receive_fixed(Currency::CLP, maturity, par_coupon)?;
         let result = pricer.evaluate(&at_par, &[Request::Value], &market)?;
-        assert!(result.price().expect("USD value").abs() < 1e-6);
+        assert!(result.price().ok_or("USD value")?.abs() < 1e-6);
         Ok(())
     }
 
@@ -1147,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn eur_collateral_keeps_projection_discount_and_spot_risk_separate() -> Result<()> {
+    fn eur_collateral_keeps_projection_discount_and_spot_risk_separate() -> crate::TestResult {
         let mut pricer = DiscountedCashflowPricer::<
             FixFloatCrossCurrencySwap<Recorded>,
             FixFloatCrossCurrencySwapTrade<Recorded>,
@@ -1173,8 +1178,8 @@ mod tests {
         };
         let inputs = [0.03, 0.02, 0.025, 0.92];
         let result = price(inputs, &[Request::Value, Request::Sensitivities])?;
-        assert!(result.price().expect("EUR value").is_finite());
-        let risk = result.sensitivities().expect("market sensitivities");
+        assert!(result.price().ok_or("EUR value")?.is_finite());
+        let risk = result.sensitivities().ok_or("market sensitivities")?;
         for (index, label) in ["SOFR", "ESTR", "USD_under_EUR", "USD/EUR"]
             .iter()
             .enumerate()
@@ -1183,16 +1188,16 @@ mod tests {
             let shifted_value = |shift| -> Result<f64> {
                 let mut shifted = inputs;
                 shifted[index] += shift;
-                Ok(price(shifted, &[Request::Value])?
+                price(shifted, &[Request::Value])?
                     .price()
-                    .expect("bumped value"))
+                    .ok_or_else(|| QSError::ValueNotSetErr(format!("Bumped value for {label}")))
             };
             let central = (shifted_value(bump)? - shifted_value(-bump)?) / (2.0 * bump);
             let position = risk
                 .instrument_keys()
                 .iter()
                 .position(|key| key == label)
-                .expect(label);
+                .ok_or_else(|| format!("Missing sensitivity to {label}"))?;
             let derivative = risk.exposure()[position];
             assert!(central.abs() > 1e-6, "missing response to {label}");
             assert!(
@@ -1295,7 +1300,8 @@ mod reporting_tests {
     }
 
     #[test]
-    fn fee_and_unsupported_payoff_have_consistent_value_and_report_semantics() -> Result<()> {
+    fn fee_and_unsupported_payoff_have_consistent_value_and_report_semantics() -> crate::TestResult
+    {
         use crate::instruments::cashflows::{
             optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
         };
@@ -1338,8 +1344,9 @@ mod reporting_tests {
             Request::Sensitivities,
         ];
         let result = pricer().evaluate(&fee, &requests, &market)?;
-        assert!((result.price().unwrap() + 25.0 * (-0.03_f64).exp()).abs() < 1e-10);
-        let report = result.cashflows().unwrap();
+        let discounted_payment = 25.0 * (-0.03_f64).exp();
+        assert!((result.price().ok_or("missing price")? + discounted_payment).abs() < 1e-10);
+        let report = result.cashflows().ok_or("missing cashflows")?;
         assert_eq!(report.cashflow_types(), &[CashflowKind::ConstantAmount]);
         assert_eq!(report.amounts(), &[-25.0]);
 
@@ -1412,7 +1419,7 @@ mod reporting_tests {
         let maturity = Date::new(2027, 2, 24);
         let remaining = DayCounter::Actual365.year_fraction(context.evaluation_date(), maturity);
         let accrual = DayCounter::Actual365.year_fraction(start, maturity);
-        let expected = 100_000.0 * (1.0 + 0.04 * accrual) * (-0.03 * remaining).exp();
+        let expected = 100_000.0 * 0.04f64.mul_add(accrual, 1.0) * (-0.03 * remaining).exp();
         for side in [Side::LongReceive, Side::PayShort] {
             let trade = dated_trade(start, maturity, side)?;
             for future_only in [true, false] {
@@ -1428,8 +1435,13 @@ mod reporting_tests {
                 let value = result
                     .price()
                     .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?;
-                assert!((value - side.sign() * expected).abs() < 1e-8);
-                assert!((sensitivity(&result, "ESTR_ZERO")? + remaining * value).abs() < 1e-6);
+                assert!(f64::mul_add(side.sign(), -expected, value).abs() < 1e-8);
+                assert!(
+                    remaining
+                        .mul_add(value, sensitivity(&result, "ESTR_ZERO")?)
+                        .abs()
+                        < 1e-6
+                );
                 let cashflows = result
                     .cashflows()
                     .ok_or_else(|| QSError::ValueNotSetErr("Cashflows".into()))?;
@@ -1443,7 +1455,9 @@ mod reporting_tests {
             let risk_only = pricer().evaluate(&trade, &[Request::Sensitivities], &context)?;
             assert!(risk_only.price().is_none());
             assert!(
-                (sensitivity(&risk_only, "ESTR_ZERO")? + remaining * side.sign() * expected).abs()
+                (remaining * side.sign())
+                    .mul_add(expected, sensitivity(&risk_only, "ESTR_ZERO")?)
+                    .abs()
                     < 1e-6
             );
         }
@@ -1463,9 +1477,9 @@ mod reporting_tests {
             let end_time = DayCounter::Actual365.year_fraction(evaluation, maturity);
             let accrual = DayCounter::Actual365.year_fraction(start, maturity);
             let advance = 100_000.0 * (-0.03 * start_time).exp();
-            let receipt = 100_000.0 * (1.0 + 0.04 * accrual) * (-0.03 * end_time).exp();
+            let receipt = 100_000.0 * 0.04f64.mul_add(accrual, 1.0) * (-0.03 * end_time).exp();
             let expected_value = receipt - advance;
-            let expected_risk = start_time * advance - end_time * receipt;
+            let expected_risk = end_time.mul_add(-receipt, start_time * advance);
             let actual_value = result
                 .price()
                 .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?;
@@ -1486,7 +1500,8 @@ mod reporting_tests {
             let expected = if maturity < context.evaluation_date() {
                 0.0
             } else {
-                100_000.0 * (1.0 + 0.04 * DayCounter::Actual365.year_fraction(start, maturity))
+                100_000.0
+                    * 0.04f64.mul_add(DayCounter::Actual365.year_fraction(start, maturity), 1.0)
             };
             let value = result
                 .price()
@@ -1498,8 +1513,8 @@ mod reporting_tests {
     }
 
     #[test]
-    fn seasoned_deposit_accrual_and_cashflows_do_not_discount_the_historical_advance() -> Result<()>
-    {
+    fn seasoned_deposit_accrual_and_cashflows_do_not_discount_the_historical_advance(
+    ) -> crate::TestResult {
         let context = context(Currency::EUR, FxStore::new());
         let instrument = MakeFixedRateDeposit::<Recorded>::default()
             .with_identifier("SEASONED".into())
@@ -1525,7 +1540,9 @@ mod reporting_tests {
         for requests in [vec![request], vec![Request::Cashflows(true), request]] {
             let result = pricer().evaluate(&trade, &requests, &context)?;
             let expected = 1_000.0 * 0.06 * 31.0 / 365.0;
-            assert!((result.accrued_amount().unwrap() - expected).abs() < 1e-12);
+            assert!(
+                (result.accrued_amount().ok_or("missing accrued amount")? - expected).abs() < 1e-12
+            );
             assert!(result.price().is_none());
             assert_eq!(result.cashflows().is_some(), requests.len() == 2);
         }
@@ -1533,7 +1550,8 @@ mod reporting_tests {
     }
 
     #[test]
-    fn floating_accrual_uses_the_index_day_count_instead_of_the_curve_day_count() -> Result<()> {
+    fn floating_accrual_uses_the_index_day_count_instead_of_the_curve_day_count(
+    ) -> crate::TestResult {
         let start = Date::new(2026, 3, 1);
         let mut context =
             context(Currency::EUR, FxStore::new()).with_quote_store(QuoteStore::new(start));
@@ -1575,12 +1593,14 @@ mod reporting_tests {
         )?;
         let fixing = (0.03_f64 * 92.0 / 365.0).exp_m1() / (92.0 / 360.0);
         let expected = 1_000.0 * (fixing + 0.01) * 31.0 / 360.0;
-        assert!((result.accrued_amount().unwrap() - expected).abs() < 1e-10);
+        assert!(
+            (result.accrued_amount().ok_or("missing accrued amount")? - expected).abs() < 1e-10
+        );
         Ok(())
     }
 
     #[test]
-    fn context_controls_reporting_without_a_discount_policy() -> Result<()> {
+    fn context_controls_reporting_without_a_discount_policy() -> crate::TestResult {
         let mut fx = FxStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.1));
         let context = context(Currency::EUR, fx);
@@ -1597,20 +1617,29 @@ mod reporting_tests {
         let local = pricer.evaluate(&trade, &requests, &context)?;
         let context = context.with_base_currency(Currency::USD);
         let converted = pricer.evaluate(&trade, &requests, &context)?;
-        let local_pv = local.price().unwrap();
-        assert!((converted.price().unwrap() - 1.1 * local_pv).abs() < 1e-8);
+        let local_pv = local.price().ok_or("missing price")?;
+        let expected_usd = 1.1 * local_pv;
+        assert!((converted.price().ok_or("missing price")? - expected_usd).abs() < 1e-8);
         assert!((sensitivity(&converted, "EUR/USD")? - local_pv).abs() < 1e-8);
         assert!(
-            (sensitivity(&converted, "ESTR_ZERO")? - 1.1 * sensitivity(&local, "ESTR_ZERO")?).abs()
+            1.1f64
+                .mul_add(
+                    -sensitivity(&local, "ESTR_ZERO")?,
+                    sensitivity(&converted, "ESTR_ZERO")?
+                )
+                .abs()
                 < 1e-8
         );
         assert_eq!(
-            converted.cashflows().unwrap().currencies(),
-            local.cashflows().unwrap().currencies()
+            converted
+                .cashflows()
+                .ok_or("missing cashflows")?
+                .currencies(),
+            local.cashflows().ok_or("missing cashflows")?.currencies()
         );
         assert_eq!(
-            converted.cashflows().unwrap().amounts(),
-            local.cashflows().unwrap().amounts()
+            converted.cashflows().ok_or("missing cashflows")?.amounts(),
+            local.cashflows().ok_or("missing cashflows")?.amounts()
         );
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::ESTR,
@@ -1635,18 +1664,27 @@ mod reporting_tests {
             Request::Cashflows(true),
         ];
         let result = pricer.evaluate(&trade, &requests, &context)?;
-        let local = -100_000.0 + 104_000.0 * (-0.03_f64).exp();
+        let local = 104_000.0f64.mul_add((-0.03_f64).exp(), -100_000.0);
         assert!(
-            (result
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    result
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
         assert!((sensitivity(&result, "EUR/USD")? - local).abs() < 1e-8);
         assert!(
-            (sensitivity(&result, "ESTR_ZERO")? + 1.1 * 104_000.0 * (-0.03_f64).exp()).abs() < 1e-7
+            f64::mul_add(
+                1.1 * 104_000.0,
+                (-0.03_f64).exp(),
+                sensitivity(&result, "ESTR_ZERO")?
+            )
+            .abs()
+                < 1e-7
         );
         assert!(result
             .cashflows()
@@ -1675,10 +1713,13 @@ mod reporting_tests {
         let total =
             PortfolioPricer::new(self::pricer()).evaluate(&portfolio, &requests, &context)?;
         assert!(
-            (total
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 2.2 * local)
+            2.2f64
+                .mul_add(
+                    -local,
+                    total
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
@@ -1688,10 +1729,13 @@ mod reporting_tests {
         )]));
         let erased = evaluator.evaluate(&trade, &requests, &context)?;
         assert!(
-            (erased
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    erased
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
@@ -1702,7 +1746,7 @@ mod reporting_tests {
     fn native_conversion_uses_inverse_and_original_triangulated_spot_pillars() -> Result<()> {
         let trade = trade()?;
         let pricer = pricer();
-        let local = -100_000.0 + 104_000.0 * (-0.03_f64).exp();
+        let local = 104_000.0f64.mul_add((-0.03_f64).exp(), -100_000.0);
         let mut inverse = FxStore::new();
         inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(0.9));
         let result = pricer.evaluate(
@@ -1728,15 +1772,23 @@ mod reporting_tests {
             &context(Currency::USD, triangulated),
         )?;
         assert!(
-            (result
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    result
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
-        assert!((sensitivity(&result, "EUR/GBP")? - local * 1.375).abs() < 1e-8);
-        assert!((sensitivity(&result, "GBP/USD")? - local * 0.8).abs() < 1e-8);
+        assert!(
+            local
+                .mul_add(-1.375, sensitivity(&result, "EUR/GBP")?)
+                .abs()
+                < 1e-8
+        );
+        assert!(local.mul_add(-0.8, sensitivity(&result, "GBP/USD")?).abs() < 1e-8);
         Ok(())
     }
 
@@ -1844,7 +1896,7 @@ mod resolution_tests {
     }
 
     #[test]
-    fn concurrent_swap_valuations_keep_projections_and_risk_local() -> Result<()> {
+    fn concurrent_swap_valuations_keep_projections_and_risk_local() -> crate::TestResult {
         use std::sync::{Arc, Barrier};
         let trade = swap_trade()?;
         let rates = [0.02, 0.06];
@@ -1855,27 +1907,27 @@ mod resolution_tests {
                 let sync = Arc::clone(&barrier);
                 scope.spawn(move || price_swap(shared_trade, rate, sync))
             });
-            workers.map(|worker| worker.join().expect("valuation worker"))
+            workers.map(std::thread::ScopedJoinHandle::join)
         });
         let mut prices = Vec::new();
         for (rate, actual) in rates.into_iter().zip(concurrent) {
-            let actual = actual?;
+            let actual = actual.map_err(|_| "Swap valuation worker panicked")??;
             let isolated = price_swap(&swap_trade()?, rate, Arc::new(Barrier::new(1)))?;
             assert_eq!(actual.price(), isolated.price());
             assert_eq!(actual.accrued_amount(), isolated.accrued_amount());
-            let actual_risk = actual.sensitivities().expect("risk");
-            let isolated_risk = isolated.sensitivities().expect("risk");
-            assert!(!actual_risk.exposure().is_empty());
+            let actual_risk = actual.sensitivities().ok_or("risk")?;
+            let isolated_risk = isolated.sensitivities().ok_or("risk")?;
+            assert_ne!(actual_risk.exposure(), [0.0_f64; 0]);
             assert_eq!(
                 actual_risk.instrument_keys(),
                 isolated_risk.instrument_keys()
             );
             assert_eq!(actual_risk.exposure(), isolated_risk.exposure());
             assert_eq!(
-                actual.cashflows().expect("flows").fixing(),
-                isolated.cashflows().expect("flows").fixing()
+                actual.cashflows().ok_or("flows")?.fixing(),
+                isolated.cashflows().ok_or("flows")?.fixing()
             );
-            prices.push(actual.price().expect("PV"));
+            prices.push(actual.price().ok_or("PV")?);
         }
         assert!((prices[0] - prices[1]).abs() > 1.0);
         let mut floating_count = 0;

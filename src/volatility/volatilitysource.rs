@@ -604,8 +604,8 @@ mod tests {
     }
 
     fn term_surface_store_with_labels(
-        vol_6m: f64,
-        vol_1y: f64,
+        six_month_volatility: f64,
+        annual_volatility: f64,
         labels: &[String],
     ) -> ConstructedElementStore {
         let smile = |v: f64| {
@@ -615,9 +615,12 @@ mod tests {
             ])
         };
         let mut points = BTreeMap::new();
-        points.insert(Period::new(6, TimeUnit::Months), smile(vol_6m));
-        points.insert(Period::new(1, TimeUnit::Years), smile(vol_1y));
-        points.insert(Period::new(2, TimeUnit::Years), smile(vol_1y));
+        points.insert(
+            Period::new(6, TimeUnit::Months),
+            smile(six_month_volatility),
+        );
+        points.insert(Period::new(1, TimeUnit::Years), smile(annual_volatility));
+        points.insert(Period::new(2, TimeUnit::Years), smile(annual_volatility));
         let surface = InterpolatedVolatilitySurface::new(
             Date::new(2025, 1, 1),
             MarketIndex::SOFR,
@@ -634,12 +637,15 @@ mod tests {
         store
     }
 
-    fn term_surface_store(vol_6m: f64, vol_1y: f64) -> ConstructedElementStore {
+    fn term_surface_store(
+        six_month_volatility: f64,
+        annual_volatility: f64,
+    ) -> ConstructedElementStore {
         let labels = vec![
             "CapletFloorlet_USD_SOFR_3M_6M_Absolute_0.045_Straddle_Black".to_string(),
             "CapletFloorlet_USD_SOFR_3M_1Y_Absolute_0.045_Straddle_Black".to_string(),
         ];
-        term_surface_store_with_labels(vol_6m, vol_1y, &labels)
+        term_surface_store_with_labels(six_month_volatility, annual_volatility, &labels)
     }
 
     fn bootstrap_configuration() -> ModelCalibrationConfiguration {
@@ -686,11 +692,11 @@ mod tests {
         // Cumulative variance from the piecewise forward vols must match the
         // implied total variance at each pillar.
         let sigma_1 = vol.vol(t1 / 2.0)?;
-        let sigma_2 = vol.vol((t1 + t2) / 2.0)?;
+        let sigma_2 = vol.vol(f64::midpoint(t1, t2))?;
         let var_t1 = sigma_1 * sigma_1 * t1;
-        let var_t2 = var_t1 + sigma_2 * sigma_2 * (t2 - t1);
-        assert!((var_t1 - 0.20 * 0.20 * t1).abs() < 1e-12);
-        assert!((var_t2 - 0.25 * 0.25 * t2).abs() < 1e-12);
+        let var_t2 = f64::mul_add(sigma_2 * sigma_2, t2 - t1, var_t1);
+        assert!(f64::mul_add(0.20 * 0.20, -t1, var_t1).abs() < 1e-12);
+        assert!(f64::mul_add(0.25 * 0.25, -t2, var_t2).abs() < 1e-12);
         assert!(sigma_2 > 0.25, "forward vol must exceed implied: {sigma_2}");
         Ok(())
     }
