@@ -28,7 +28,13 @@ use crate::{
     currencies::currency::Currency,
     scripting::{
         data::simulationdata::{SimulationData, SimulationPath},
-        nodes::{event::EventStream, node::Node, node::SpotUnderlying, traits::NodeConstVisitor},
+        nodes::{
+            event::EventStream,
+            node::{
+                ForEachData, IfData, IndexData, Node, NodeData, PaysData, SpotUnderlying, VarData,
+            },
+            traits::NodeConstVisitor,
+        },
         NumericType,
     },
     time::{date::Date, daycounter::DayCounter},
@@ -275,141 +281,393 @@ impl Default for SingleScenarioEvaluator<'_> {
     }
 }
 
-impl<'a> NodeConstVisitor for SingleScenarioEvaluator<'a> {
+/// Arithmetic shared by ordinary and smoothed evaluation. Each visitor still
+/// dispatches its own children so nested conditionals retain their semantics.
+pub(super) trait NumericVisitor: NodeConstVisitor<Output = Result<()>> {
+    fn numbers(&self) -> &RefCell<Vec<NumericType>>;
+
+    fn market(&self) -> Result<&SimulationData>;
+
+    fn observe(
+        &self,
+        index: Option<usize>,
+        name: &str,
+        lookup: impl FnOnce(&SimulationData, usize) -> Result<NumericType>,
+    ) -> Result<()> {
+        let index = index.ok_or_else(|| QSError::ValueNotSetErr(format!("{name} not indexed")))?;
+        let value = lookup(self.market()?, index)?;
+        self.numbers().borrow_mut().push(value);
+        Ok(())
+    }
+
+    fn visit_all(&self, children: &[Node]) -> Result<()> {
+        children
+            .iter()
+            .try_for_each(|child| self.const_visit(child))
+    }
+
+    fn pop_number(&self) -> Result<NumericType> {
+        self.numbers()
+            .borrow_mut()
+            .pop()
+            .ok_or_else(|| QSError::EvaluationErr("expected a numeric script operand".into()))
+    }
+
+    fn unary(
+        &self,
+        children: &[Node],
+        operation: impl FnOnce(NumericType) -> NumericType,
+    ) -> Result<()> {
+        self.visit_all(children)?;
+        let operand = self.pop_number()?;
+        self.numbers().borrow_mut().push(operation(operand));
+        Ok(())
+    }
+
+    fn operands(&self, children: &[Node]) -> Result<(NumericType, NumericType)> {
+        self.visit_all(children)?;
+        let right = self.pop_number()?;
+        let left = self.pop_number()?;
+        Ok((left, right))
+    }
+
+    fn binary(
+        &self,
+        children: &[Node],
+        operation: impl FnOnce(NumericType, NumericType) -> NumericType,
+    ) -> Result<()> {
+        let (left, right) = self.operands(children)?;
+        self.numbers().borrow_mut().push(operation(left, right));
+        Ok(())
+    }
+
+    fn evaluate_fif(&self, children: &[Node]) -> Result<()> {
+        self.visit_all(children)?;
+        let smoothing_width = self.pop_number()?;
+        let value_if_negative = self.pop_number()?;
+        let value_if_positive = self.pop_number()?;
+        let trigger = self.pop_number()?;
+
+        // Observing a path-dependent width also forces strict native traces
+        // to fall back to per-path evaluation, preserving this validation.
+        let width = smoothing_width.value();
+        if !width.is_finite() || width <= 0.0 {
+            return Err(QSError::InvalidValueErr(format!(
+                "fif requires a finite positive smoothing width, got {width}"
+            )));
+        }
+        let half_width = smoothing_width * 0.5;
+        let distance_in_band = (trigger + half_width)
+            .min(smoothing_width)
+            .max(NumericType::zero());
+        let slope = (value_if_positive - value_if_negative) / smoothing_width;
+        self.numbers()
+            .borrow_mut()
+            .push(value_if_negative + slope * distance_in_band);
+        Ok(())
+    }
+}
+
+/// Convert the payment once, before the evaluator applies any branch weight.
+pub(super) fn payment_value(
+    data: &PaysData,
+    amount: NumericType,
+    market: &SimulationData,
+) -> Result<NumericType> {
+    let discount_index = data
+        .df_id
+        .ok_or_else(|| QSError::ValueNotSetErr("Pays not indexed".into()))?;
+    let discounted = amount * market.get_df(discount_index)?;
+    let converted = if data.currency.is_some() {
+        let fx_index = data
+            .spot_id
+            .ok_or_else(|| QSError::ValueNotSetErr("Pays FX not indexed".into()))?;
+        discounted * market.get_fx(fx_index)?
+    } else {
+        discounted
+    };
+    Ok(converted / market.numeraire())
+}
+
+impl NumericVisitor for SingleScenarioEvaluator<'_> {
+    fn numbers(&self) -> &RefCell<Vec<NumericType>> {
+        &self.digit_stack
+    }
+
+    fn market(&self) -> Result<&SimulationData> {
+        self.current_market_data()
+    }
+}
+
+impl SingleScenarioEvaluator<'_> {
+    fn evaluate_variable(&self, node: &Node, data: &VarData) -> Result<()> {
+        if *self.is_lhs_variable.borrow() {
+            *self.lhs_variable.borrow_mut() = Some(node.clone());
+            return Ok(());
+        }
+        let index = data.id.ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", data.name))
+        })?;
+        let variables = self.variables.borrow();
+        match variables.get(index) {
+            Some(Value::Number(value)) => self.digit_stack.borrow_mut().push(*value),
+            Some(Value::Bool(value)) => self.boolean_stack.borrow_mut().push(*value),
+            Some(Value::String(value)) => self.string_stack.borrow_mut().push(value.clone()),
+            Some(Value::Array(values)) => self.array_stack.borrow_mut().push(values.clone()),
+            Some(Value::Null) | None => {
+                return Err(QSError::ValueNotSetErr(format!(
+                    "Variable {} not initialized",
+                    data.name
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_payment(&self, data: &PaysData) -> Result<()> {
+        self.visit_all(&data.children)?;
+
+        let amount = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
+            QSError::EvaluationErr("payment expression produced no numeric value".to_string())
+        })?;
+
+        let payment_date = data.date.or(*self.current_event_date.borrow());
+        if self
+            .valuation_date
+            .zip(payment_date)
+            .is_some_and(|(valuation_date, payment_date)| payment_date <= valuation_date)
+        {
+            self.digit_stack.borrow_mut().push(NumericType::zero());
+            return Ok(());
+        }
+
+        if self.captured_payment_id == data.id {
+            let mut captured = self.captured_payment_value.borrow_mut();
+            *captured = Some(captured.map_or(amount, |value| value + amount));
+        }
+
+        let value = payment_value(data, amount, self.current_market_data()?)?;
+        if self.capture_cashflows {
+            if let Some(date) = payment_date {
+                self.captured_cashflows
+                    .borrow_mut()
+                    .push((date, data.currency, amount, value));
+            }
+        }
+
+        self.digit_stack.borrow_mut().push(value);
+        Ok(())
+    }
+
+    fn evaluate_year_fraction(&self, data: &NodeData) -> Result<()> {
+        self.visit_all(&data.children)?;
+
+        let basis_str = self.string_stack.borrow_mut().pop().unwrap();
+        let end_str = self.string_stack.borrow_mut().pop().unwrap();
+        let start_str = self.string_stack.borrow_mut().pop().unwrap();
+
+        let start = Date::from_str(&start_str, "%Y-%m-%d")?;
+        let end = Date::from_str(&end_str, "%Y-%m-%d")?;
+        let basis = DayCounter::try_from(basis_str)?;
+        let year_fraction = basis.year_fraction(start, end);
+        self.digit_stack.borrow_mut().push(year_fraction.into());
+        Ok(())
+    }
+
+    fn pop_value(&self) -> Result<Value> {
+        if let Some(value) = self.boolean_stack.borrow_mut().pop() {
+            Ok(Value::Bool(value))
+        } else if let Some(value) = self.string_stack.borrow_mut().pop() {
+            Ok(Value::String(value))
+        } else if let Some(values) = self.array_stack.borrow_mut().pop() {
+            Ok(Value::Array(values))
+        } else {
+            self.pop_number().map(Value::Number)
+        }
+    }
+
+    fn assignment(&self, data: &NodeData) -> Result<(usize, Value)> {
+        let [target, expression] = data.children.as_slice() else {
+            return Err(QSError::EvaluationErr(
+                "Expected assignment target and value".into(),
+            ));
+        };
+        *self.is_lhs_variable.borrow_mut() = true;
+        let target_result = self.const_visit(target);
+        *self.is_lhs_variable.borrow_mut() = false;
+        target_result?;
+        let Some(Node::Variable(variable)) = self.lhs_variable.borrow_mut().take() else {
+            return Err(QSError::EvaluationErr("Invalid assignment target".into()));
+        };
+        let index = variable.id.ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", variable.name))
+        })?;
+        self.const_visit(expression)?;
+        Ok((index, self.pop_value()?))
+    }
+
+    fn append_value(&self, data: &NodeData) -> Result<()> {
+        let (index, value) = self.assignment(data)?;
+        match &mut self.variables.borrow_mut()[index] {
+            Value::Array(values) => values.push(value),
+            slot @ Value::Null => *slot = Value::Array(vec![value]),
+            _ => return Err(QSError::EvaluationErr("Append on non-array".into())),
+        }
+        Ok(())
+    }
+
+    fn evaluate_mean(&self, data: &NodeData) -> Result<()> {
+        self.visit_all(&data.children)?;
+        let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
+        let mut sum = NumericType::new(0.0);
+        let mut count = 0.0;
+        for value in array {
+            if let Value::Number(number) = value {
+                sum += number;
+                count += 1.0;
+            }
+        }
+        if count == 0.0 {
+            return Err(QSError::EvaluationErr("mean of empty array".to_string()));
+        }
+        self.digit_stack.borrow_mut().push(sum / count);
+        Ok(())
+    }
+
+    fn evaluate_std(&self, data: &NodeData) -> Result<()> {
+        self.visit_all(&data.children)?;
+        let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
+        let mut sum = NumericType::new(0.0);
+        let mut count = 0.0;
+        let mut numbers = Vec::new();
+        for value in array {
+            if let Value::Number(number) = value {
+                sum += number;
+                numbers.push(number);
+                count += 1.0;
+            }
+        }
+        if count == 0.0 {
+            return Err(QSError::EvaluationErr("std of empty array".to_string()));
+        }
+        let mean = sum / count;
+        let mut variance = NumericType::new(0.0);
+        for number in numbers {
+            let difference = number - mean;
+            variance += difference * difference;
+        }
+        let deviation = (variance / count).sqrt();
+        self.digit_stack.borrow_mut().push(deviation);
+        Ok(())
+    }
+
+    fn evaluate_range(&self, data: &NodeData) -> Result<()> {
+        let (start, end) = self.operands(&data.children)?;
+        let range = (start.value().round() as i64)..=(end.value().round() as i64);
+        self.array_stack.borrow_mut().push(
+            range
+                .map(|value| Value::Number((value as f64).into()))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn evaluate_list(&self, data: &NodeData) -> Result<()> {
+        let mut values = Vec::with_capacity(data.children.len());
+        for child in &data.children {
+            self.const_visit(child)?;
+            values.push(self.pop_value()?);
+        }
+        self.array_stack.borrow_mut().push(values);
+        Ok(())
+    }
+
+    fn evaluate_index(&self, data: &IndexData) -> Result<()> {
+        self.visit_all(&data.children)?;
+        self.const_visit(&data.index)?;
+        let index_value = self.digit_stack.borrow_mut().pop().unwrap();
+        let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
+        let index = index_value.value().round() as usize;
+        if index >= array.len() {
+            return Err(QSError::EvaluationErr(format!(
+                "Array index {index} is out of bounds for {} elements",
+                array.len()
+            )));
+        }
+        match array[index].clone() {
+            Value::Bool(value) => self.boolean_stack.borrow_mut().push(value),
+            Value::Number(value) => self.digit_stack.borrow_mut().push(value),
+            Value::String(value) => self.string_stack.borrow_mut().push(value),
+            Value::Array(value) => self.array_stack.borrow_mut().push(value),
+            Value::Null => self.array_stack.borrow_mut().push(Vec::new()),
+        }
+        Ok(())
+    }
+
+    fn evaluate_loop(&self, data: &ForEachData) -> Result<()> {
+        self.const_visit(&data.node)?;
+        let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
+        let index = data.id.ok_or(QSError::ValueNotSetErr(
+            "Loop variable not indexed".to_string(),
+        ))?;
+        for value in array {
+            self.set_variable(index, value);
+            self.visit_all(&data.children)?;
+        }
+        Ok(())
+    }
+
+    fn combine_conditions(
+        &self,
+        children: &[Node],
+        operation: impl FnOnce(bool, bool) -> bool,
+    ) -> Result<()> {
+        self.visit_all(children)?;
+        let mut conditions = self.boolean_stack.borrow_mut();
+        let right = conditions.pop().unwrap();
+        let left = conditions.pop().unwrap();
+        conditions.push(operation(left, right));
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        children: &[Node],
+        predicate: impl FnOnce(NumericType, NumericType) -> bool,
+    ) -> Result<()> {
+        let (left, right) = self.operands(children)?;
+        self.boolean_stack.borrow_mut().push(predicate(left, right));
+        Ok(())
+    }
+
+    fn evaluate_conditional(&self, data: &IfData) -> Result<()> {
+        self.const_visit(&data.children[0])?;
+        let condition = self.boolean_stack.borrow_mut().pop().unwrap();
+        let first_else = data.first_else.unwrap_or(data.children.len());
+        if condition {
+            self.visit_all(&data.children[1..first_else])
+        } else {
+            self.visit_all(&data.children[first_else..])
+        }
+    }
+}
+
+impl NodeConstVisitor for SingleScenarioEvaluator<'_> {
     type Output = Result<()>;
+
     fn const_visit(&self, node: &Node) -> Self::Output {
-        let eval: Result<()> = match node {
-            Node::Base(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-                Ok(())
-            }
-            Node::Variable(data) => {
-                let name = &data.name;
-                if *self.is_lhs_variable.borrow_mut() {
-                    *self.lhs_variable.borrow_mut() = Some(node.clone());
-                    Ok(())
-                } else {
-                    match data.id {
-                        None => {
-                            return Err(QSError::ValueNotSetErr(format!(
-                                "Variable {} not indexed",
-                                name
-                            )))
-                        }
-                        Some(id) => {
-                            let vars = self.variables.borrow_mut();
-                            let value = vars.get(id).unwrap();
-                            match value {
-                                Value::Number(v) => self.digit_stack.borrow_mut().push(*v),
-                                Value::Bool(v) => self.boolean_stack.borrow_mut().push(*v),
-                                Value::String(v) => self.string_stack.borrow_mut().push(v.clone()),
-                                Value::Array(a) => self.array_stack.borrow_mut().push(a.clone()),
-                                Value::Null => {
-                                    return Err(QSError::ValueNotSetErr(format!(
-                                        "Variable {} not initialized",
-                                        name
-                                    )))
-                                }
-                            }
-                            Ok(())
-                        }
-                    }
-                }
-            }
+        match node {
+            Node::Base(data) | Node::UnaryPlus(data) => self.visit_all(&data.children),
+            Node::Variable(data) => self.evaluate_variable(node, data),
             Node::Spot(data) => {
-                let id = data
-                    .id
-                    .ok_or(QSError::ValueNotSetErr("Spot not indexed".to_string()))?;
-
-                let market_data = self.current_market_data()?;
-
-                let value = match &data.underlying {
-                    SpotUnderlying::Fx { .. } => market_data.get_fx(id)?,
-                    SpotUnderlying::Equity(_) => market_data.get_spot(id)?,
-                };
-                self.digit_stack.borrow_mut().push(value);
-                Ok(())
+                self.observe(data.id, "Spot", |market, index| match &data.underlying {
+                    SpotUnderlying::Fx { .. } => market.get_fx(index),
+                    SpotUnderlying::Equity(_) => market.get_spot(index),
+                })
             }
-            Node::Df(data) => {
-                let id = data
-                    .id
-                    .ok_or(QSError::ValueNotSetErr("Df not indexed".to_string()))?;
-
-                let market_data = self.current_market_data()?;
-
-                self.digit_stack.borrow_mut().push(market_data.get_df(id)?);
-                Ok(())
-            }
-            Node::RateIndex(data) => {
-                let id = data
-                    .id
-                    .ok_or(QSError::ValueNotSetErr("RateIndex not indexed".to_string()))?;
-
-                let market_data = self.current_market_data()?;
-
-                self.digit_stack.borrow_mut().push(market_data.get_fwd(id)?);
-                Ok(())
-            }
-            Node::Pays(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let current_value = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
-                    QSError::EvaluationErr(
-                        "payment expression produced no numeric value".to_string(),
-                    )
-                })?;
-
-                let payment_date = data.date.or(*self.current_event_date.borrow());
-                if self
-                    .valuation_date
-                    .zip(payment_date)
-                    .is_some_and(|(valuation_date, payment_date)| payment_date <= valuation_date)
-                {
-                    self.digit_stack.borrow_mut().push(NumericType::zero());
-                    return Ok(());
-                }
-
-                if self.captured_payment_id == data.id {
-                    let mut captured = self.captured_payment_value.borrow_mut();
-                    *captured = Some(captured.map_or(current_value, |value| value + current_value));
-                }
-
-                let market_data = self.current_market_data()?.clone();
-
-                let df_id = data
-                    .df_id
-                    .ok_or(QSError::ValueNotSetErr("Pays not indexed".to_string()))?;
-                let df = market_data.get_df(df_id)?;
-                let numeraire = market_data.numeraire();
-
-                let value: NumericType = if data.currency.is_some() {
-                    let fx_id = data
-                        .spot_id
-                        .ok_or(QSError::ValueNotSetErr("Pays FX not indexed".to_string()))?;
-                    let fx = market_data.get_fx(fx_id)?;
-                    (current_value * df * fx) / numeraire
-                } else {
-                    (current_value * df) / numeraire
-                };
-
-                if self.capture_cashflows {
-                    if let Some(date) = payment_date {
-                        self.captured_cashflows.borrow_mut().push((
-                            date,
-                            data.currency,
-                            current_value,
-                            value,
-                        ));
-                    }
-                }
-
-                self.digit_stack.borrow_mut().push(value);
-                Ok(())
-            }
+            Node::Df(data) => self.observe(data.id, "Df", SimulationData::get_df),
+            Node::RateIndex(data) => self.observe(data.id, "RateIndex", SimulationData::get_fwd),
+            Node::Pays(data) => self.evaluate_payment(data),
             Node::Constant(data) => {
                 self.digit_stack.borrow_mut().push(data.const_value.into());
                 Ok(())
@@ -418,177 +676,51 @@ impl<'a> NodeConstVisitor for SingleScenarioEvaluator<'a> {
                 self.string_stack.borrow_mut().push(value.clone());
                 Ok(())
             }
-            Node::Add(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left + right);
-                Ok(())
-            }
-            Node::Subtract(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left - right);
-                Ok(())
-            }
-            Node::Multiply(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left * right);
-                Ok(())
-            }
-            Node::Divide(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left / right);
-                Ok(())
-            }
+            Node::Add(data) => self.binary(&data.children, |left, right| left + right),
+            Node::Subtract(data) => self.binary(&data.children, |left, right| left - right),
+            Node::Multiply(data) => self.binary(&data.children, |left, right| left * right),
+            Node::Divide(data) => self.binary(&data.children, |left, right| left / right),
+            Node::Min(data) => self.binary(&data.children, NumericType::min),
+            Node::Max(data) => self.binary(&data.children, NumericType::max),
+            Node::Pow(data) => self.binary(&data.children, NumericType::pow_expr),
+            Node::UnaryMinus(data) => self.unary(&data.children, |value| -value),
+            Node::Exp(data) => self.unary(&data.children, NumericType::exp),
+            Node::Ln(data) => self.unary(&data.children, NumericType::ln),
+            Node::Fif(data) => self.evaluate_fif(&data.children),
+            Node::Cvg(data) => self.evaluate_year_fraction(data),
             Node::Assign(data) => {
-                *self.is_lhs_variable.borrow_mut() = true;
-                self.const_visit(data.children.first().unwrap())?;
-
-                *self.is_lhs_variable.borrow_mut() = false;
-                self.const_visit(data.children.get(1).unwrap())?;
-
-                let v = self.lhs_variable.borrow_mut().clone().unwrap();
-                let variable = v;
-                match variable {
-                    Node::Variable(data) => match data.id {
-                        None => {
-                            return Err(QSError::ValueNotSetErr(format!(
-                                "Variable {} not indexed",
-                                data.name
-                            )))
-                        }
-                        Some(id) => {
-                            let mut variables = self.variables.borrow_mut();
-                            if !self.boolean_stack.borrow_mut().is_empty() {
-                                let value = self.boolean_stack.borrow_mut().pop().unwrap();
-                                variables[id] = Value::Bool(value);
-                                Ok(())
-                            } else if !self.string_stack.borrow_mut().is_empty() {
-                                let value = self.string_stack.borrow_mut().pop().unwrap();
-                                variables[id] = Value::String(value);
-                                Ok(())
-                            } else if !self.array_stack.borrow_mut().is_empty() {
-                                let value = self.array_stack.borrow_mut().pop().unwrap();
-                                variables[id] = Value::Array(value);
-                                Ok(())
-                            } else {
-                                let value = self.digit_stack.borrow_mut().pop().unwrap();
-                                variables[id] = Value::Number(value);
-                                Ok(())
-                            }
-                        }
-                    },
-                    _ => {
-                        return Err(QSError::EvaluationErr(
-                            "Invalid variable assignment".to_string(),
-                        ))
-                    }
-                }
-            }
-            Node::NotEqual(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack
-                    .borrow_mut()
-                    .push((right - left).abs() >= f64::EPSILON);
-
+                let (index, value) = self.assignment(data)?;
+                self.variables.borrow_mut()[index] = value;
                 Ok(())
             }
-            Node::And(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.boolean_stack.borrow_mut().pop().unwrap();
-                let left = self.boolean_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left && right);
-
-                Ok(())
+            Node::Append(data) => self.append_value(data),
+            Node::Mean(data) => self.evaluate_mean(data),
+            Node::Std(data) => self.evaluate_std(data),
+            Node::Range(data) => self.evaluate_range(data),
+            Node::List(data) => self.evaluate_list(data),
+            Node::Index(data) => self.evaluate_index(data),
+            Node::ForEach(data) => self.evaluate_loop(data),
+            Node::NotEqual(data) => self.compare(&data.children, |left, right| {
+                (right - left).abs() >= f64::EPSILON
+            }),
+            Node::Equal(data) => self.compare(&data.children, |left, right| {
+                (right - left).abs() < f64::EPSILON
+            }),
+            Node::Superior(data) => self.compare(&data.children, |left, right| left > right),
+            Node::Inferior(data) => self.compare(&data.children, |left, right| left < right),
+            Node::SuperiorOrEqual(data) => {
+                self.compare(&data.children, |left, right| left >= right)
             }
-            Node::Or(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.boolean_stack.borrow_mut().pop().unwrap();
-                let left = self.boolean_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left || right);
-
-                Ok(())
+            Node::InferiorOrEqual(data) => {
+                self.compare(&data.children, |left, right| left <= right)
             }
+            Node::And(data) => self.combine_conditions(&data.children, |left, right| left && right),
+            Node::Or(data) => self.combine_conditions(&data.children, |left, right| left || right),
             Node::Not(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
+                self.visit_all(&data.children)?;
 
                 let value = self.boolean_stack.borrow_mut().pop().unwrap();
                 self.boolean_stack.borrow_mut().push(!value);
-
-                Ok(())
-            }
-            Node::Superior(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left > right);
-
-                Ok(())
-            }
-            Node::Inferior(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left < right);
-
-                Ok(())
-            }
-            Node::SuperiorOrEqual(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left >= right);
-
-                Ok(())
-            }
-            Node::InferiorOrEqual(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.boolean_stack.borrow_mut().push(left <= right);
 
                 Ok(())
             }
@@ -600,307 +732,8 @@ impl<'a> NodeConstVisitor for SingleScenarioEvaluator<'a> {
                 self.boolean_stack.borrow_mut().push(false);
                 Ok(())
             }
-            Node::Equal(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-
-                self.boolean_stack
-                    .borrow_mut()
-                    .push((right - left).abs() < f64::EPSILON);
-
-                Ok(())
-            }
-            Node::UnaryPlus(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                Ok(())
-            }
-            Node::UnaryMinus(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let top = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(-top);
-
-                Ok(())
-            }
-            Node::Min(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left.min(right));
-
-                Ok(())
-            }
-            Node::Max(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left.max(right));
-
-                Ok(())
-            }
-
-            Node::Pow(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let right = self.digit_stack.borrow_mut().pop().unwrap();
-                let left = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(left.pow_expr(right));
-
-                Ok(())
-            }
-            Node::Ln(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let top = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(top.ln());
-
-                Ok(())
-            }
-            Node::Fif(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let eps = self.digit_stack.borrow_mut().pop().unwrap();
-                let b = self.digit_stack.borrow_mut().pop().unwrap();
-                let a = self.digit_stack.borrow_mut().pop().unwrap();
-                let x = self.digit_stack.borrow_mut().pop().unwrap();
-
-                let half = eps * 0.5;
-                let inner = (x + half).min(eps).max(NumericType::zero());
-                let res = b + ((a - b) / eps) * inner;
-                self.digit_stack.borrow_mut().push(res);
-
-                Ok(())
-            }
-            Node::Exp(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let top = self.digit_stack.borrow_mut().pop().unwrap();
-                self.digit_stack.borrow_mut().push(top.exp());
-                Ok(())
-            }
-            Node::Cvg(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-
-                let basis_str = self.string_stack.borrow_mut().pop().unwrap();
-                let end_str = self.string_stack.borrow_mut().pop().unwrap();
-                let start_str = self.string_stack.borrow_mut().pop().unwrap();
-
-                let start = Date::from_str(&start_str, "%Y-%m-%d")?;
-                let end = Date::from_str(&end_str, "%Y-%m-%d")?;
-                let basis = DayCounter::try_from(basis_str)?;
-                let yf = basis.year_fraction(start, end);
-                self.digit_stack.borrow_mut().push(yf.into());
-                Ok(())
-            }
-            Node::Append(data) => {
-                *self.is_lhs_variable.borrow_mut() = true;
-                self.const_visit(data.children.first().unwrap())?;
-                *self.is_lhs_variable.borrow_mut() = false;
-                self.const_visit(data.children.get(1).unwrap())?;
-
-                let var_node = self.lhs_variable.borrow_mut().clone().unwrap();
-                if let Node::Variable(data) = var_node {
-                    let id = data.id.ok_or(QSError::ValueNotSetErr(format!(
-                        "Variable {} not indexed",
-                        data.name
-                    )))?;
-                    let mut vars = self.variables.borrow_mut();
-                    let val = if !self.boolean_stack.borrow().is_empty() {
-                        Value::Bool(self.boolean_stack.borrow_mut().pop().unwrap())
-                    } else if !self.string_stack.borrow().is_empty() {
-                        Value::String(self.string_stack.borrow_mut().pop().unwrap())
-                    } else if !self.array_stack.borrow().is_empty() {
-                        Value::Array(self.array_stack.borrow_mut().pop().unwrap())
-                    } else {
-                        Value::Number(self.digit_stack.borrow_mut().pop().unwrap())
-                    };
-                    match vars.get_mut(id).unwrap() {
-                        Value::Array(ref mut arr) => arr.push(val),
-                        Value::Null => {
-                            *vars.get_mut(id).unwrap() = Value::Array(vec![val]);
-                        }
-                        _ => {
-                            return Err(QSError::EvaluationErr("Append on non-array".to_string()));
-                        }
-                    }
-                    Ok(())
-                } else {
-                    Err(QSError::EvaluationErr("Invalid append target".to_string()))
-                }
-            }
-            Node::Mean(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-                let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
-                let mut sum = NumericType::new(0.0);
-                let mut count = 0.0;
-                for v in array {
-                    if let Value::Number(n) = v {
-                        sum += n;
-                        count += 1.0;
-                    }
-                }
-                if count == 0.0 {
-                    return Err(QSError::EvaluationErr("mean of empty array".to_string()));
-                }
-                self.digit_stack.borrow_mut().push(sum / count);
-                Ok(())
-            }
-            Node::Std(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-                let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
-                let mut sum = NumericType::new(0.0);
-                let mut count = 0.0;
-                let mut nums = Vec::new();
-                for v in array {
-                    if let Value::Number(n) = v {
-                        sum += n;
-                        nums.push(n);
-                        count += 1.0;
-                    }
-                }
-                if count == 0.0 {
-                    return Err(QSError::EvaluationErr("std of empty array".to_string()));
-                }
-                let mean = sum / count;
-                let mut var = NumericType::new(0.0);
-                for n in nums {
-                    let diff = n - mean;
-                    var += diff * diff;
-                }
-                let std = (var / count).sqrt();
-                self.digit_stack.borrow_mut().push(std);
-                Ok(())
-            }
-            Node::Range(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-                let end = self.digit_stack.borrow_mut().pop().unwrap();
-                let start = self.digit_stack.borrow_mut().pop().unwrap();
-                let mut vec = Vec::new();
-                let s = start.value().round() as i64;
-                let e = end.value().round() as i64;
-                for i in s..=e {
-                    vec.push(Value::Number((i as f64).into()));
-                }
-                self.array_stack.borrow_mut().push(vec);
-                Ok(())
-            }
-            Node::List(data) => {
-                let mut array = Vec::new();
-                for child in &data.children {
-                    self.const_visit(child)?;
-                    if !self.boolean_stack.borrow().is_empty() {
-                        let v = self.boolean_stack.borrow_mut().pop().unwrap();
-                        array.push(Value::Bool(v));
-                    } else if !self.string_stack.borrow().is_empty() {
-                        let v = self.string_stack.borrow_mut().pop().unwrap();
-                        array.push(Value::String(v));
-                    } else if !self.array_stack.borrow().is_empty() {
-                        let v = self.array_stack.borrow_mut().pop().unwrap();
-                        array.push(Value::Array(v));
-                    } else {
-                        let v = self.digit_stack.borrow_mut().pop().unwrap();
-                        array.push(Value::Number(v));
-                    }
-                }
-                self.array_stack.borrow_mut().push(array);
-                Ok(())
-            }
-            Node::Index(data) => {
-                data.children
-                    .iter()
-                    .try_for_each(|child| self.const_visit(child))?;
-                self.const_visit(&data.index)?;
-                let idx_val = self.digit_stack.borrow_mut().pop().unwrap();
-                let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
-                let idx = idx_val.value().round() as usize;
-                if idx >= array.len() {
-                    return Err(QSError::EvaluationErr(format!(
-                        "Array index {idx} is out of bounds for {} elements",
-                        array.len()
-                    )));
-                }
-                match array[idx].clone() {
-                    Value::Bool(v) => self.boolean_stack.borrow_mut().push(v),
-                    Value::Number(v) => self.digit_stack.borrow_mut().push(v),
-                    Value::String(v) => self.string_stack.borrow_mut().push(v),
-                    Value::Array(a) => self.array_stack.borrow_mut().push(a),
-                    Value::Null => self.array_stack.borrow_mut().push(Vec::new()),
-                }
-                Ok(())
-            }
-            Node::ForEach(data) => {
-                self.const_visit(&data.node)?;
-                let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
-                let idx = data.id.ok_or(QSError::ValueNotSetErr(
-                    "Loop variable not indexed".to_string(),
-                ))?;
-                for val in array {
-                    self.set_variable(idx, val);
-                    for child in &data.children {
-                        self.const_visit(child)?;
-                    }
-                }
-                Ok(())
-            }
-            Node::If(data) => {
-                // Evaluate the condition
-                self.const_visit(data.children.first().unwrap())?;
-                // Pop the condition result
-                let is_true = self.boolean_stack.borrow_mut().pop().unwrap();
-
-                // Find the first else node
-                if is_true {
-                    // then, the following expressions are either conditions or
-                    // the logic block
-                    let last_condition = data.first_else.unwrap_or(data.children.len());
-
-                    // Evaluate the conditions
-                    for i in 1..last_condition {
-                        self.const_visit(data.children.get(i).unwrap())?;
-                    }
-                }
-                // Evaluate the else block
-                else if let Some(first_else) = data.first_else {
-                    // the following conditions are the else block
-                    for i in first_else..data.children.len() {
-                        self.const_visit(data.children.get(i).unwrap())?;
-                    }
-                }
-                Ok(())
-            }
-        };
-        eval
+            Node::If(data) => self.evaluate_conditional(data),
+        }
     }
 }
 

@@ -57,7 +57,7 @@ struct ResponseRange {
 
 #[derive(Clone, Copy)]
 struct EventResponseMap {
-    event_start: usize,
+    date_start: usize,
     discounts: ResponseRange,
     forwards: ResponseRange,
     forward_discounts: ResponseRange,
@@ -75,17 +75,17 @@ impl Drop for ScriptRecordingCheckpoint {
 }
 
 impl EventResponseMap {
-    /// Rebases response ranges when the model supplies compact per-event responses.
+    /// Compact rows contain every request on a date, including those from earlier events that day.
     fn for_layout(self, compact: bool) -> Self {
         if !compact {
             return self;
         }
         let local = |range: ResponseRange| ResponseRange {
-            start: range.start - self.event_start,
+            start: range.start - self.date_start,
             len: range.len,
         };
         Self {
-            event_start: 0,
+            date_start: 0,
             discounts: local(self.discounts),
             forwards: local(self.forwards),
             forward_discounts: local(self.forward_discounts),
@@ -560,7 +560,7 @@ impl ScriptEngine {
         let chunk_results: Vec<ScriptChunkResult> = chunks
             .into_par_iter()
             .map(|range| -> Result<ScriptChunkResult> {
-                Recording::clear();
+                let _scope = RecordingScope::new();
                 Recording::start();
                 let result = setup.with_model(&mut |model, leaves| {
                     self.configure_model(model, n_paths)?;
@@ -809,7 +809,7 @@ impl ScriptEngine {
         result_variable: Option<&str>,
         n_paths: usize,
     ) -> Result<[f64; 2]> {
-        Recording::clear();
+        let _scope = RecordingScope::new();
         Recording::start();
         let result = setup.with_model(&mut |model, _| {
             self.configure_model(model, n_paths)?;
@@ -920,7 +920,6 @@ impl ScriptEngine {
                 }
                 Ok(())
             });
-        Recording::release_checkpoint();
         Recording::release_checkpoint();
         paths_result?;
         Ok((averages, cashflows))
@@ -1242,8 +1241,14 @@ fn flatten_requests(
     let mut request_dates = Vec::new();
     let mut maps = Vec::with_capacity(requests.len());
 
+    // Events are ordered by date. Within a date the model preserves flattened request order.
+    let mut previous_date = None;
+    let mut date_start = 0;
     for (request, event_date) in requests.iter().zip(event_dates) {
-        let event_start = flattened.len();
+        if previous_date != Some(*event_date) {
+            date_start = flattened.len();
+            previous_date = Some(*event_date);
+        }
         let discount_start = flattened.len();
         flattened.extend(
             request
@@ -1302,7 +1307,7 @@ fn flatten_requests(
         );
 
         maps.push(EventResponseMap {
-            event_start,
+            date_start,
             discounts: ResponseRange {
                 start: discount_start,
                 len: request.dfs().len(),
@@ -1554,6 +1559,7 @@ mod tests {
             reference_date,
             payment_date: Date::new(2026, 1, 1),
             discount: 0.97,
+            paths: 64,
             calls: AtomicUsize::new(0),
         };
         let error = engine.evaluate_parallel(&setup, Some("value")).unwrap_err();
@@ -1568,12 +1574,13 @@ mod tests {
         reference_date: Date,
         payment_date: Date,
         discount: f64,
+        paths: usize,
         calls: AtomicUsize,
     }
 
     impl ScriptModelSetup for ParallelFlatSetup {
         fn n_paths(&self) -> usize {
-            64
+            self.paths
         }
 
         fn with_model<R>(&self, callback: &mut ScriptModelCallback<'_, R>) -> Result<R> {
@@ -1596,6 +1603,216 @@ mod tests {
             .with_seed(11);
             model.add_curve_model(MarketIndex::SOFR, rate_model);
             callback(&mut model, &[])
+        }
+    }
+
+    #[test]
+    fn same_date_events_preserve_discount_and_forward_offsets() -> Result<()> {
+        let reference_date = Date::new(2025, 1, 1);
+        let observation = Date::new(2025, 2, 1);
+        let events = EventStream::try_from(vec![
+            CodedEvent::new(reference_date, r#"initial = Df("2025-02-01");"#.into()),
+            CodedEvent::new(observation, r#"early = Df("2025-04-01"); first = RateIndex("SOFR", "2025-02-01", "2025-04-01");"#.into()),
+            CodedEvent::new(observation, r#"late = Df("2025-07-01"); second = RateIndex("SOFR", "2025-02-01", "2025-07-01");"#.into()),
+        ])?;
+        let engine = ScriptEngine::new(events, reference_date, Currency::USD, MarketIndex::SOFR)?;
+        let discount = |value: f64| SimulationResponse {
+            discounts: Some(Recorded::scalar(value)),
+            ..SimulationResponse::default()
+        };
+        let forward = |value: f64| SimulationResponse {
+            forward_rates: Some(Recorded::scalar(value)),
+            ..SimulationResponse::default()
+        };
+        // Each forward adds a hidden discount request for the control variate.
+        let observations = || {
+            vec![
+                discount(0.99),
+                forward(0.04),
+                discount(0.99),
+                discount(0.9795),
+                forward(0.05),
+                discount(0.9795),
+            ]
+        };
+        let numeraires = [Recorded::one(); 3];
+        for compact in [false, true] {
+            let path = if compact {
+                vec![vec![discount(0.998)], observations(), observations()]
+            } else {
+                (0..3)
+                    .map(|_| {
+                        std::iter::once(discount(0.998))
+                            .chain(observations())
+                            .collect()
+                    })
+                    .collect()
+            };
+            let scenario = engine.scenario_from_path(&path, &numeraires, compact)?;
+            assert!((scenario[1].get_df(0)?.value() - 0.99).abs() < 1e-12);
+            assert!((scenario[2].get_df(0)?.value() - 0.9795).abs() < 1e-12);
+            assert!((scenario[1].get_fwd(0)?.value() - 0.04).abs() < 1e-12);
+            assert!((scenario[2].get_fwd(0)?.value() - 0.05).abs() < 1e-12);
+            let controls = engine.path_controls(&path, &numeraires, compact)?;
+            assert!((controls[1].value() - (0.04 * 0.99 + 0.05 * 0.9795)).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_replay_keeps_distinct_discounts_on_the_same_date() -> Result<()> {
+        let setup = ParallelFlatSetup::for_paths(15);
+        let events = EventStream::try_from(vec![
+            CodedEvent::new(setup.reference_date, r#"early = Df("2025-04-01");"#.into()),
+            CodedEvent::new(setup.reference_date, r#"late = Df("2025-07-01");"#.into()),
+        ])?;
+        let engine = ScriptEngine::new(
+            events,
+            setup.reference_date,
+            Currency::USD,
+            MarketIndex::SOFR,
+        )?;
+        let execution = engine
+            .prepare_native(&setup, None, false, [0.0; 2])?
+            .expect("native LGM script");
+        let result = execution.run()?;
+        assert!((result.values["early"] - setup.discount.powf(90.0 / 365.0)).abs() < 1e-10);
+        assert!((result.values["late"] - setup.discount.powf(181.0 / 365.0)).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_pilot_and_workers_preserve_the_callers_recording() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
+        // Execute the fallback worker on the same thread as the enclosing capture.
+        pool.install(|| -> Result<()> {
+            for paths in [15, 16] {
+                for (script, succeeds) in [
+                    (
+                        r#"value = fif(Df("2026-01-01") - 0.96, 1, 0, 0.001);"#,
+                        true,
+                    ),
+                    (r#"value = fif(Df("2026-01-01") - 0.96, 1, 0, 0);"#, false),
+                    (
+                        r#"value = 0; if Df("2026-01-01") > 0.50 { value = 1; }"#,
+                        true,
+                    ),
+                    (
+                        r#"value = 0; if Df("2026-01-01") > 0.50 { value = fif(0, 1, 0, 0); }"#,
+                        false,
+                    ),
+                ] {
+                    let engine = error_test_engine(script)?;
+                    let _scope = RecordingScope::new();
+                    Recording::start();
+                    let input = Recorded::new(0.5);
+                    let square = input * input;
+                    let previous = Recording::state();
+                    let result = engine
+                        .evaluate_parallel(&ParallelFlatSetup::for_paths(paths), Some("value"));
+                    assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                    assert_eq!(Recording::state(), previous);
+                    square.differentiate()?;
+                    assert!((input.derivative()?.value() - 1.0).abs() < 1e-12);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn implicit_width_is_frozen_for_each_path_derivative() -> Result<()> {
+        let engine = error_test_engine(
+            r#"
+            fixing = RateIndex("SOFR", "2025-04-01", "2025-07-01");
+            bonus = 0;
+            if fixing > 0.04 { bonus = 0.015; }
+        "#,
+        )?;
+        let accrual = 91.0 / 360.0;
+        let april_discount = 0.99;
+        for forward in [0.0398_f64, 0.0402] {
+            let _scope = RecordingScope::new();
+            Recording::start();
+            let july_discount = april_discount / (1.0 + forward * accrual);
+            let discount_input = Recorded::new(july_discount);
+            let projected_rate =
+                (Recorded::scalar(april_discount) / discount_input - 1.0) / accrual;
+            let scenario = vec![SimulationData::new(
+                Recorded::one(),
+                vec![],
+                vec![projected_rate],
+                vec![],
+                vec![],
+            )];
+            let values = engine.evaluate_path(&scenario)?;
+            let Value::Number(bonus) = values["bonus"] else {
+                panic!("expected numeric bonus")
+            };
+            let present_value = bonus * discount_input * accrual * 10_000_000.0;
+            present_value.differentiate()?;
+            let risk = discount_input.derivative()?.value() * 0.0001;
+
+            let frozen_width = 0.02 * forward.max(0.04);
+            let reprice = |discount: f64| {
+                let fixing = (april_discount / discount - 1.0) / accrual;
+                let weight = (0.5 + (fixing - 0.04) / frozen_width).clamp(0.0, 1.0);
+                10_000_000.0 * accrual * 0.015 * weight * discount
+            };
+            let step = 1e-8;
+            let bumped_risk = (reprice(july_discount + step) - reprice(july_discount - step))
+                * 0.0001
+                / (2.0 * step);
+            assert!(
+                (risk - bumped_risk).abs() < 0.001,
+                "AD {risk}, bump {bumped_risk}"
+            );
+            if forward > 0.04 {
+                assert!((risk + 18_843.46).abs() < 0.01);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_evaluators_validate_fif_width_with_event_context() -> Result<()> {
+        for conditional in [false, true] {
+            for width in ["0", "-0.001", "(1 - 1)", "(1 / 0)", "(0 / 0)"] {
+                let assignment = format!("value = fif(0.0002, 0.05, 0.035, {width});");
+                let script = if conditional {
+                    format!("value = 0; if value < 1 {{ {assignment} }}")
+                } else {
+                    assignment
+                };
+                let engine = error_test_engine(&script)?;
+                let error = engine
+                    .evaluate_path(&vec![SimulationData::default()])
+                    .unwrap_err();
+                assert!(
+                    matches!(error.root_cause(), QSError::InvalidValueErr(_)),
+                    "{error}"
+                );
+                assert!(error
+                    .to_string()
+                    .contains("evaluating script event 0 dated 2025-01-01"));
+                assert!(error.to_string().contains("fif"));
+            }
+        }
+        Ok(())
+    }
+
+    impl ParallelFlatSetup {
+        fn for_paths(paths: usize) -> Self {
+            Self {
+                reference_date: Date::new(2025, 1, 1),
+                payment_date: Date::new(2026, 1, 1),
+                discount: 0.97,
+                paths,
+                calls: AtomicUsize::new(0),
+            }
         }
     }
 
@@ -1819,6 +2036,7 @@ mod tests {
             reference_date,
             payment_date,
             discount,
+            paths: 64,
             calls: AtomicUsize::new(0),
         };
         let source = format!(
