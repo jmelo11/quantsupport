@@ -301,7 +301,7 @@ impl From<DateGenerationRule> for String {
 /// - [`Self::Preceding`]: Adjusts to the previous business day.
 /// - [`Self::ModifiedPreceding`]: Adjusts to the previous business day unless it falls in the previous month, in which case it adjusts to the next business day.
 /// - [`Self::Unadjusted`]: No adjustment is made.
-/// - [`Self::HalfMonthModifiedFollowing`]: Adjusts to the next business day unless the date falls in the second half of the month, in which case it adjusts to the previous business day.
+/// - [`Self::HalfMonthModifiedFollowing`]: Moves to the next business day unless that crosses into a new month or moves a date on or before the 15th past the 15th. In either case, moves to the previous business day.
 /// - [`Self::Nearest`]: Adjusts to the nearest business day. If both the following and preceding business days are equidistant, the following business day is used.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Deserialize, Serialize, Hash)]
 pub enum BusinessDayConvention {
