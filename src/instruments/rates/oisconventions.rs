@@ -255,7 +255,7 @@ impl OisConventions {
                 }
                 13 => self
                     .with_end_of_month(value.to_ascii_lowercase().parse().map_err(|_| invalid())?),
-                14 => self.with_forward_start(Period::from_str(&value.to_ascii_uppercase())?),
+                14 => self.with_forward_start(value.to_ascii_uppercase().parse()?),
                 15 => self.with_first_coupon_date(Date::from_str(value, "%Y-%m-%d")?),
                 16 => self.with_next_to_last_coupon_date(Date::from_str(value, "%Y-%m-%d")?),
                 17 => self.with_overnight(overnight.with_averaging(

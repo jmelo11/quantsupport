@@ -104,12 +104,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets floating day counter for coupon accrual without changing index quoting.
     #[must_use]
     pub const fn with_floating_day_counter(mut self, dc: DayCounter) -> Self {
@@ -544,7 +538,7 @@ mod resolution_tests {
         let maker = MakeSwap::<f64>::default()
             .with_identifier("swap".into())
             .with_start_tenor(p("1Y")?)
-            .with_tenor(p("5Y")?)
+            .with_maturity_tenor(p("5Y")?)
             .with_notional(100_000.0)
             .with_fixed_rate(0.03)
             .with_currency(Currency::EUR)

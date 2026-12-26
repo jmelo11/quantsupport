@@ -94,16 +94,10 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
 
     /// Sets maturity as a tenor from the effective date.
     #[must_use]
-    pub const fn with_tenor(mut self, tenor: Period) -> Self {
+    pub const fn with_maturity_tenor(mut self, tenor: Period) -> Self {
         self.tenor = tenor;
         self.termination_date = None;
         self
-    }
-
-    /// Sets maturity as a tenor from the effective date.
-    #[must_use]
-    pub const fn with_maturity_tenor(self, tenor: Period) -> Self {
-        self.with_tenor(tenor)
     }
 
     /// Sets the overnight coupon accrual day count independently of native index quotes.

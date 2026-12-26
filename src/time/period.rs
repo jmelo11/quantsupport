@@ -238,58 +238,6 @@ impl Period {
         }
     }
 
-    /// Parses a tenor string (e.g., "1Y", "6M", "1Y6M") into a Period.
-    ///
-    /// ## Arguments
-    /// * `tenor` - A string in the format like "1Y" or "1Y6M"
-    ///
-    /// ## Example
-    /// ```
-    /// use quantsupport::time::period::Period;
-    /// use quantsupport::time::enums::TimeUnit;
-    ///
-    /// let p = Period::from_str("1Y6M").unwrap();
-    /// assert_eq!(p.length(), 18);
-    /// assert_eq!(p.units(), TimeUnit::Months);
-    /// ```
-    /// Parses a tenor string into a `Period`.
-    ///
-    /// # Errors
-    /// Returns an error if the tenor string cannot be parsed into a valid `Period`.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(tenor: &str) -> Result<Self> {
-        Self::parse_impl(tenor)
-    }
-
-    /// Parses a tenor expression by combining its successive length-and-unit periods.
-    fn parse_impl(tenor: &str) -> Result<Self> {
-        let (negative, tenor) = tenor.strip_prefix('-').map_or_else(
-            || (false, tenor.strip_prefix('+').unwrap_or(tenor)),
-            |rest| (true, rest),
-        );
-        let mut result = Self::empty();
-        let mut length = String::new();
-        let mut count = 0;
-        for character in tenor.chars() {
-            if character.is_ascii_digit() {
-                length.push(character);
-            } else {
-                if length.is_empty() {
-                    return Err(QSError::PeriodOperationErr("Missing period length".into()));
-                }
-                let sign = if negative { "-" } else { "" };
-                let component = Self::parse_single_period(&format!("{sign}{length}{character}"))?;
-                result = (result + component)?;
-                length.clear();
-                count += 1;
-            }
-        }
-        if !length.is_empty() || count == 0 {
-            return Err(QSError::PeriodOperationErr("Missing period unit".into()));
-        }
-        Ok(result)
-    }
-
     /// Parses one period length and time unit from its tenor text.
     fn parse_single_period(tenor: &str) -> Result<Self> {
         let chars = tenor.chars();
@@ -346,15 +294,47 @@ impl TryFrom<String> for Period {
     type Error = QSError;
 
     fn try_from(s: String) -> Result<Self> {
-        Self::from_str(&s)
+        s.parse()
     }
 }
 
 impl std::str::FromStr for Period {
     type Err = QSError;
 
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse_impl(s)
+    /// Parses a signed tenor. A leading sign applies to the whole period.
+    ///
+    /// ```
+    /// use quantsupport::time::{enums::TimeUnit, period::Period};
+    ///
+    /// let period = "1Y6M".parse::<Period>().unwrap();
+    /// assert_eq!(period, Period::new(18, TimeUnit::Months));
+    /// ```
+    fn from_str(tenor: &str) -> Result<Self> {
+        let (negative, tenor) = tenor.strip_prefix('-').map_or_else(
+            || (false, tenor.strip_prefix('+').unwrap_or(tenor)),
+            |rest| (true, rest),
+        );
+        let mut result = Self::empty();
+        let mut length = String::new();
+        let mut count = 0;
+        for character in tenor.chars() {
+            if character.is_ascii_digit() {
+                length.push(character);
+            } else {
+                if length.is_empty() {
+                    return Err(QSError::PeriodOperationErr("Missing period length".into()));
+                }
+                let sign = if negative { "-" } else { "" };
+                let component = Self::parse_single_period(&format!("{sign}{length}{character}"))?;
+                result = (result + component)?;
+                length.clear();
+                count += 1;
+            }
+        }
+        if !length.is_empty() || count == 0 {
+            return Err(QSError::PeriodOperationErr("Missing period unit".into()));
+        }
+        Ok(result)
     }
 }
 
@@ -397,7 +377,7 @@ impl<'de> serde::Deserialize<'de> for Period {
                 E: de::Error,
             {
                 // Parse the string to create a Period
-                Period::from_str(v).map_err(de::Error::custom)
+                v.parse().map_err(de::Error::custom)
             }
         }
 
@@ -682,6 +662,7 @@ impl MulAssign<i32> for Period {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
     fn monthly_tenors_recover_the_payment_frequency_in_either_direction() {

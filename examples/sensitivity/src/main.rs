@@ -89,8 +89,8 @@ fn price_cross_currency_swap(
 /// Value three single-currency swaps and one cross-currency swap under USD collateral.
 fn price_swaps(context: &PricingContext) -> Result<Vec<ProductOutput>> {
     let reference_date = context.evaluation_date();
-    let start = reference_date + Period::from_str("2D")?;
-    let maturity = start + Period::from_str("5Y")?;
+    let start = reference_date + "2D".parse::<Period>()?;
+    let maturity = start + "5Y".parse::<Period>()?;
     let swaps = [
         SwapTerms {
             identifier: "USD_SOFR_IRS_5Y",

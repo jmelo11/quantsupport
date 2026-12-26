@@ -36,7 +36,7 @@ fn main() -> Result<()> {
     for tenor in TENORS {
         let end = calendar.advance(
             spot,
-            Period::from_str(tenor)?,
+            tenor.parse::<Period>()?,
             Some(BusinessDayConvention::ModifiedFollowing),
             false,
         )?;
@@ -180,7 +180,7 @@ mod tests {
     fn projection_factors_are_positive_across_swap_conventions() -> Result<()> {
         use DayCounter::{Actual360, Thirty360};
         use Frequency::{Annual, Semiannual};
-        use MarketIndex::{ESTR, EURIBOR3m};
+        use MarketIndex::{EURIBOR3m, ESTR};
 
         let spot = Date::new(2026, 10, 2);
         let previous_day = Date::new(2026, 10, 1);

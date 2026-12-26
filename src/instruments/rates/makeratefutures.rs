@@ -1,8 +1,5 @@
 use crate::{
-    core::{
-        makeinstrument::{resolve_date, MakeInstrument},
-        trade::Side,
-    },
+    core::makeinstrument::{resolve_date, MakeInstrument},
     indices::marketindex::MarketIndex,
     instruments::rates::ratefutures::RateFutures,
     rates::interestrate::RateDefinition,
@@ -42,7 +39,6 @@ pub struct MakeRateFutures {
     futures_price: Option<f64>,
     contract_size: Option<f64>,
     rate_definition: Option<RateDefinition>,
-    side: Option<Side>,
 }
 
 impl MakeRateFutures {
@@ -115,15 +111,6 @@ impl MakeRateFutures {
     #[must_use]
     pub const fn with_rate_definition(mut self, rd: RateDefinition) -> Self {
         self.rate_definition = Some(rd);
-        self
-    }
-
-    /// Stores a compatibility setting that is not used by `build`.
-    ///
-    /// Set the position direction on `RateFuturesTrade` instead.
-    #[must_use]
-    pub const fn with_side(mut self, side: Side) -> Self {
-        self.side = Some(side);
         self
     }
 }

@@ -94,12 +94,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets pay day counter for coupon accrual without changing index quoting.
     #[must_use]
     pub const fn with_pay_day_counter(mut self, dc: DayCounter) -> Self {
@@ -455,7 +449,7 @@ mod resolution_tests {
         let basis = MakeBasisSwap::<f64>::default()
             .with_identifier("basis".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)
             .with_pay_market_index(MarketIndex::EURIBOR3m)

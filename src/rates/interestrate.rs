@@ -313,21 +313,6 @@ impl InterestRate<f64> {
     pub fn discount_factor(&self, start: Date, end: Date) -> f64 {
         1.0 / self.compound_factor(start, end)
     }
-
-    /// Returns the stored decimal rate unchanged.
-    ///
-    /// Dates, compounding, and frequency are ignored; this compatibility
-    /// accessor does not derive a curve forward or convert rate conventions.
-    #[must_use]
-    pub const fn forward_rate(
-        &self,
-        _start_date: Date,
-        _end_date: Date,
-        _comp: Compounding,
-        _freq: Frequency,
-    ) -> f64 {
-        self.rate
-    }
 }
 
 impl InterestRate<Recorded> {
@@ -389,21 +374,6 @@ impl InterestRate<Recorded> {
     #[must_use]
     pub fn discount_factor(&self, start: Date, end: Date) -> Recorded {
         1.0_f64 / self.compound_factor(start, end)
-    }
-
-    /// Returns the stored decimal AD rate unchanged.
-    ///
-    /// Dates, compounding, and frequency are ignored; no forward-rate or
-    /// convention conversion is performed.
-    #[must_use]
-    pub const fn forward_rate(
-        &self,
-        _start_date: Date,
-        _end_date: Date,
-        _comp: Compounding,
-        _freq: Frequency,
-    ) -> Recorded {
-        self.rate
     }
 }
 

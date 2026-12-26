@@ -83,12 +83,6 @@ impl FxForward {
         self.forward_price
     }
 
-    /// Returns the agreed forward rate.
-    #[must_use]
-    pub const fn forward_rate(&self) -> Option<f64> {
-        self.forward_price
-    }
-
     /// Returns the forward points (the difference between the forward rate and the spot rate).
     #[must_use]
     pub const fn forward_points(&self) -> Option<f64> {

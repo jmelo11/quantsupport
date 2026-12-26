@@ -428,7 +428,6 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 .with_start_date(date(1))
                 .with_maturity_date(date(3))
                 .with_strike(0.04)
-                .with_notional(1e6)
                 .with_currency(Currency::USD)
                 .with_market_index(MarketIndex::SOFR)
                 .with_cap_floor_type(CapFloorType::Cap)

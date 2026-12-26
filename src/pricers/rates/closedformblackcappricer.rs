@@ -37,7 +37,6 @@ use crate::{
 ///     .with_start_date(Date::new(2024, 1, 1))
 ///     .with_maturity_date(Date::new(2027, 1, 1))
 ///     .with_strike(0.04)
-///     .with_notional(5_000_000.0)
 ///     .with_market_index(MarketIndex::SOFR)
 ///     .with_currency(Currency::USD)
 ///     .with_cap_floor_type(CapFloorType::Cap)

@@ -1,8 +1,5 @@
 use crate::{
-    core::{
-        makeinstrument::{resolve_date, MakeInstrument},
-        trade::Side,
-    },
+    core::makeinstrument::{resolve_date, MakeInstrument},
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::rates::{
@@ -22,7 +19,8 @@ use crate::{
     volatility::volatilityindexing::Strike,
 };
 
-/// A builder for creating a [`CapFloor`] strip.
+/// Builds the caplet or floorlet schedule and contractual terms of a [`CapFloor`].
+/// Set the notional and position side when constructing the `CapFloorTrade`.
 ///
 /// ## Example
 /// ```rust
@@ -33,7 +31,6 @@ use crate::{
 ///     .with_start_date(Date::new(2024, 1, 1))
 ///     .with_maturity_date(Date::new(2027, 1, 1))
 ///     .with_strike(0.04)
-///     .with_notional(5_000_000.0)
 ///     .with_market_index(MarketIndex::TermSOFR3m)
 ///     .with_currency(Currency::USD)
 ///     .with_cap_floor_type(CapFloorType::Cap)
@@ -52,12 +49,10 @@ pub struct MakeCapFloor {
     start_date: Option<Date>,
     maturity_date: Option<Date>,
     strike: Option<f64>,
-    notional: Option<f64>,
     identifier: Option<String>,
     rate_definition: Option<RateDefinition>,
     market_index: Option<MarketIndex>,
     currency: Option<Currency>,
-    side: Option<Side>,
     cap_floor_type: Option<CapFloorType>,
     frequency: Option<Frequency>,
     calendar: Option<Calendar>,
@@ -85,12 +80,6 @@ impl MakeCapFloor {
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets the start date.
     #[must_use]
     pub const fn with_start_date(mut self, start_date: Date) -> Self {
@@ -114,15 +103,6 @@ impl MakeCapFloor {
         self
     }
 
-    /// Supplies the required compatibility notional; `build` does not store its value.
-    ///
-    /// Position sizing belongs to `CapFloorTrade`.
-    #[must_use]
-    pub const fn with_notional(mut self, notional: f64) -> Self {
-        self.notional = Some(notional);
-        self
-    }
-
     /// Sets the identifier.
     #[must_use]
     pub fn with_identifier(mut self, identifier: String) -> Self {
@@ -130,7 +110,8 @@ impl MakeCapFloor {
         self
     }
 
-    /// Stores a compatibility rate definition that `build` does not use.
+    /// Uses the rate definition's day counter for the accrual of each caplet or floorlet.
+    /// The reference index supplies the forward rate convention.
     #[must_use]
     pub const fn with_rate_definition(mut self, rate_definition: RateDefinition) -> Self {
         self.rate_definition = Some(rate_definition);
@@ -148,13 +129,6 @@ impl MakeCapFloor {
     #[must_use]
     pub const fn with_currency(mut self, currency: Currency) -> Self {
         self.currency = Some(currency);
-        self
-    }
-
-    /// Stores a compatibility side that `build` does not use.
-    #[must_use]
-    pub const fn with_side(mut self, side: Side) -> Self {
-        self.side = Some(side);
         self
     }
 
@@ -224,9 +198,6 @@ impl MakeInstrument for MakeCapFloor {
                 "MakeCapFloor dates must not be empty".into(),
             ));
         }
-        let _notional = self
-            .notional
-            .ok_or_else(|| QSError::ValueNotSetErr("Notional".into()))?;
         let start_date = self
             .start_date
             .ok_or_else(|| QSError::ValueNotSetErr("Start date".into()))?;
@@ -251,7 +222,6 @@ impl MakeInstrument for MakeCapFloor {
             .cap_floor_type
             .ok_or_else(|| QSError::ValueNotSetErr("CapFloorType".into()))?;
 
-        let _side = self.side.unwrap_or(Side::LongReceive);
         let frequency = self.frequency.unwrap_or(Frequency::Quarterly);
 
         let strike_spec = Strike::Absolute(strike);
@@ -377,33 +347,49 @@ mod tests {
             .with_start_date(Date::new(2024, 1, 1))
             .with_maturity_date(Date::new(2025, 1, 1))
             .with_strike(0.03)
-            .with_notional(1_000_000.0)
             .with_market_index(MarketIndex::SOFR)
             .with_currency(Currency::USD)
             .with_cap_floor_type(CapFloorType::Cap)
     }
 
     #[test]
-    fn test_build_capfloor_success() -> crate::TestResult {
-        let result = base_builder().build();
-        assert!(result.is_ok(), "expected cap/floor build to succeed");
-
-        let capfloor = result?;
+    fn cap_strip_uses_contract_terms_without_a_position() -> crate::TestResult {
+        let capfloor = base_builder().build()?;
         assert_eq!(capfloor.identifier(), "capfloor_test");
         assert_eq!(capfloor.currency(), Currency::USD);
         assert_eq!(capfloor.market_index(), MarketIndex::SOFR);
         assert_eq!(capfloor.strike(), Strike::Absolute(0.03));
-        assert!(!capfloor.caplet_floorlets().is_empty());
+        assert_eq!(capfloor.caplet_floorlets().len(), 4);
+        assert!(capfloor
+            .caplet_floorlets()
+            .iter()
+            .all(|caplet| caplet.day_counter().is_none()));
         Ok(())
     }
 
     #[test]
-    fn test_build_capfloor_missing_strike_fails() {
+    fn contractual_day_counter_applies_to_every_caplet() -> crate::TestResult {
+        use crate::prelude::{Compounding, DayCounter};
+
+        let convention = RateDefinition::new(
+            DayCounter::Actual365,
+            Compounding::Simple,
+            Frequency::Quarterly,
+        );
+        let cap = base_builder().with_rate_definition(convention).build()?;
+        assert_eq!(cap.caplet_floorlets().len(), 4);
+        for caplet in cap.caplet_floorlets() {
+            assert_eq!(caplet.day_counter(), Some(DayCounter::Actual365));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cap_requires_a_strike() {
         let result = MakeCapFloor::default()
             .with_identifier("capfloor_missing_strike".to_string())
             .with_start_date(Date::new(2024, 1, 1))
             .with_maturity_date(Date::new(2025, 1, 1))
-            .with_notional(1_000_000.0)
             .with_market_index(MarketIndex::SOFR)
             .with_currency(Currency::USD)
             .with_cap_floor_type(CapFloorType::Cap)
@@ -427,8 +413,7 @@ mod resolution_tests {
         let cap = MakeCapFloor::default()
             .with_identifier("cap".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
-            .with_notional(100_000.0)
+            .with_maturity_tenor(p("2Y")?)
             .with_strike(0.04)
             .with_currency(Currency::EUR)
             .with_market_index(MarketIndex::EURIBOR3m)

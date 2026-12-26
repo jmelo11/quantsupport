@@ -44,7 +44,6 @@ fn quarterly_cap(reference: Date) -> Result<CapFloor> {
         .with_start_date(fixing)
         .with_maturity_date(reference.advance(3, TimeUnit::Years)?)
         .with_strike(STRIKE)
-        .with_notional(NOTIONAL)
         .with_currency(Currency::USD)
         .with_market_index(MarketIndex::SOFR)
         .with_cap_floor_type(CapFloorType::Cap)

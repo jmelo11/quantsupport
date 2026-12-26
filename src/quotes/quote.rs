@@ -50,6 +50,7 @@ use crate::{
     volatility::volatilityindexing::{Strike, VolatilityType},
 };
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 /// Splits a 6-character FX pair string (e.g. `"EURUSD"`) into two currencies.
 fn parse_fx_pair(pair: &str) -> Result<(Currency, Currency)> {
@@ -2111,7 +2112,7 @@ impl Quote {
             }
             QuoteInstrument::EquityCall => self.build_equity_call(reference_date),
             QuoteInstrument::EquityPut => self.build_equity_put(reference_date),
-            QuoteInstrument::CapFloor => self.build_cap_floor(value, reference_date, notional),
+            QuoteInstrument::CapFloor => self.build_cap_floor(value, reference_date),
             QuoteInstrument::CapletFloorlet => self.build_caplet_floorlet(reference_date),
             QuoteInstrument::EuropeanSwaption => {
                 self.build_swaption(value, reference_date, notional)
@@ -2516,7 +2517,7 @@ impl Quote {
                 builder.with_forward_points(quote_value)
             }
             FxForwardCalibrationStrategy::AnchorOutrightPrice => {
-                builder.with_forward_rate(quote_value)
+                builder.with_forward_price(quote_value)
             }
         };
         Ok(CalibrationInstrumentType::FxForward(
@@ -2783,7 +2784,6 @@ impl Quote {
         &self,
         value: f64,
         reference_date: Date,
-        notional: f64,
     ) -> Result<CalibrationInstrumentType<T>> {
         let d = &self.details;
         let tenor = d
@@ -2804,7 +2804,6 @@ impl Quote {
             .with_start_date(reference_date)
             .with_maturity_date(maturity)
             .with_strike(strike)
-            .with_notional(notional)
             .with_rate_definition(rd)
             .with_market_index(market_index)
             .with_currency(

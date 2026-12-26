@@ -1,8 +1,5 @@
 use crate::{
-    core::{
-        makeinstrument::{resolve_date, MakeInstrument},
-        trade::Side,
-    },
+    core::makeinstrument::{resolve_date, MakeInstrument},
     currencies::currency::Currency,
     indices::fxpair::FxPair,
     instruments::fx::fxforward::{FxForward, FxForwardSettlement},
@@ -48,7 +45,6 @@ pub struct MakeFxForward {
     settlement: Option<FxForwardSettlement>,
     fixing_tenor: Option<Period>,
     settlement_currency: Option<Currency>,
-    side: Option<Side>,
 }
 
 impl MakeFxForward {
@@ -73,13 +69,6 @@ impl MakeFxForward {
     pub const fn with_delivery_date(mut self, date: Date) -> Self {
         self.delivery_date = Some(date);
         self.delivery_tenor = None;
-        self
-    }
-
-    /// Sets the agreed forward exchange rate.
-    #[must_use]
-    pub const fn with_forward_rate(mut self, rate: f64) -> Self {
-        self.forward_price = Some(rate);
         self
     }
 
@@ -154,15 +143,6 @@ impl MakeFxForward {
         self.fixing_tenor = Some(tenor);
         self.settlement_currency = Some(currency);
         self.settlement = None;
-        self
-    }
-
-    /// Stores a compatibility side that `build` does not use.
-    ///
-    /// Set the direction on `FxForwardTrade` instead.
-    #[must_use]
-    pub const fn with_side(mut self, side: Side) -> Self {
-        self.side = Some(side);
         self
     }
 }

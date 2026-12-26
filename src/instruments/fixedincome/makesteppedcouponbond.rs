@@ -96,12 +96,6 @@ impl<T: Scalar> MakeSteppedCouponBond<T> {
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets the bond effective date.
     #[must_use]
     pub const fn with_start_date(mut self, date: Date) -> Self {
@@ -747,7 +741,7 @@ mod resolution_tests {
         let maker = MakeSteppedCouponBond::<f64>::default()
             .with_identifier("callable".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_first_coupon_tenor(p("3M")?)
             .with_next_to_last_coupon_tenor(Period::new(-3, TimeUnit::Months))
             .with_notional(100_000.0)

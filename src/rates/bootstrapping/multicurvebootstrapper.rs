@@ -1091,7 +1091,7 @@ mod tests {
             let swap = MakeOvernightIndexSwap::<f64>::new(
                 MarketIndex::SOFR,
                 reference,
-                Period::from_str(tenor)?,
+                tenor.parse::<Period>()?,
                 0.0,
             )
             .build()?;

@@ -100,12 +100,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets domestic day counter for coupon accrual without changing index quoting.
     #[must_use]
     pub const fn with_domestic_day_counter(mut self, dc: DayCounter) -> Self {
@@ -478,7 +472,7 @@ mod resolution_tests {
         let ff = MakeFloatFloatCrossCurrencySwap::<f64>::default()
             .with_identifier("ff".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_domestic_notional(100_000.0)
             .with_foreign_notional(110_000.0)
             .with_domestic_currency(Currency::EUR)

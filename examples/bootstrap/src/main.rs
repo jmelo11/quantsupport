@@ -47,7 +47,7 @@ fn print_curve(index: &MarketIndex, element: &DiscountCurveElement) -> Result<()
     }
     println!("\nDiscount factors by tenor from {reference_date}");
     for tenor in ["6M", "4Y", "15Y", "20Y"] {
-        let date = reference_date + Period::from_str(tenor)?;
+        let date = reference_date + tenor.parse::<Period>()?;
         let factor = curve.discount_factor(date)?.value();
         println!("  {tenor:>3}  {date}  {factor:.8}");
     }
