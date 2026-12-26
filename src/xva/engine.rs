@@ -174,6 +174,11 @@ pub struct CdsSpreadSensitivity {
 /// raw trades. Curves are rebuilt from node snapshots with `LogLinear`
 /// interpolation. Deterministic system-curve discount factors applied to XVA
 /// aggregators are frozen `f64` inputs and contribute no AD discounting risk.
+///
+/// The simulation uses the day counter shared by the configured rate curves.
+/// Their discount nodes and calibrated volatility schedules use the same
+/// year fractions. With mixed day counters the shared grid retains Actual/365
+/// for compatibility. It cannot represent every curve's time basis exactly.
 pub struct XvaEngine {
     setup: InternalModelSetup,
     frequency: Frequency,
@@ -322,6 +327,7 @@ impl XvaEngine {
 
         // Snapshot every bootstrapped discount curve for funding-curve FVA.
         let funding_curves = Self::snapshot_discount_curves(store);
+        let day_counter = simulation_day_counter(curves.values().map(|curve| curve.day_counter));
 
         Ok(Self {
             setup: InternalModelSetup {
@@ -332,7 +338,7 @@ impl XvaEngine {
                 domestic_currency: domestic,
                 domestic_index: context.base_index().clone(),
                 reference_date: context.evaluation_date(),
-                day_counter: DayCounter::Actual365,
+                day_counter,
                 n_paths: config.n_paths,
                 seed: config.seed,
                 requests: Vec::new(), // filled in run()
@@ -1257,6 +1263,17 @@ impl CurveSnapshot {
     }
 }
 
+/// Map simulation dates to the time basis of the modeled discount curves.
+/// The engine has one shared time grid, even for a mixed-curve configuration.
+fn simulation_day_counter(mut counters: impl Iterator<Item = DayCounter>) -> DayCounter {
+    let first = counters.next().unwrap_or(DayCounter::Actual365);
+    if counters.all(|counter| counter == first) {
+        first
+    } else {
+        DayCounter::Actual365
+    }
+}
+
 /// Internal model setup implementing `XvaModelSetup`.
 struct InternalModelSetup {
     curves: HashMap<MarketIndex, CurveSnapshot>,
@@ -1447,6 +1464,19 @@ mod preparation_tests {
     use crate::xva::claimevaluationstrategy::ClaimEvaluationStrategy;
     use std::collections::BTreeMap;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn simulation_uses_the_common_curve_day_counter_or_the_mixed_curve_default() {
+        let actual_360 = DayCounter::Actual360;
+        let actual_365 = DayCounter::Actual365;
+        assert_eq!(
+            simulation_day_counter([actual_360, actual_360].into_iter()),
+            actual_360
+        );
+        for counters in [[actual_360, actual_365], [actual_365, actual_360]] {
+            assert_eq!(simulation_day_counter(counters.into_iter()), actual_365);
+        }
+    }
 
     /// Builds the XVA engine, claims and market used by preparation regressions.
     fn fixture(
