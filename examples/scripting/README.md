@@ -1,44 +1,64 @@
-# Checking scripted cash flows against native instruments
+# Scripted payments and valuation
 
-Run these commands from the repository root.
+These examples show how to write payments as dated events, value them with
+a rate model and use them in a netting set. Run the commands from the
+repository root.
+
+## Price a receive-fixed swap
 
 ```sh
 cargo run -p scripting-examples --bin valuation
-cargo run -p scripting-examples --bin xva
-cargo run -p scripting-examples --bin stepped-coupon-bond
-cargo test -p scripting-examples
 ```
 
-## Receive-fixed swap
+The [event builder](src/lib.rs) creates four quarterly payments over one year.
+At each accrual start, `RateIndex` reads SOFR for the quarter and `cvg`
+calculates the Actual/360 accrual fraction. The `pays` statement schedules
+the net payment at the end of the quarter. The position receives 3.5% fixed
+and pays floating on USD 10 million. Dates are unadjusted.
 
-Both versions receive 3.5% and pay SOFR on USD 10 million for one year.
-They share quarterly unadjusted dates and Actual/360 accruals. The script
-pays the difference between the two coupons on each payment date.
+The [valuation example](src/bin/valuation.rs) passes the event stream to
+`ScriptEngine`. The LGM model has zero volatility, so one path suffices.
+The output gives the swap's USD present value and its derivative with
+respect to each SOFR discount factor. A discount factor is dimensionless.
+Multiply each derivative by the change in that factor to estimate USD P&L.
 
-- `valuation` uses zero volatility so one path suffices. It checks NPV within
-  USD 1e-8 and sensitivities within USD 1e-6 per unit change in a discount factor.
-- `xva` uses 1,000 paths with the same random seed for both versions.
-  It compares dated positive and signed negative exposure averages, separate
-  CVA and FVA amounts, and their combined sensitivities. The absolute
-  tolerance is 1e-8 in the displayed units. Common paths isolate differences
-  in contract implementation. They do not measure convergence of the estimates.
-- Each XVA path starts at the swap value computed independently from the
-  fixed coupons and the floating leg worth one minus the final discount
-  factor per unit of notional. Simulation and the curve share Actual/360.
-- The XVA test shifts the final SOFR discount factor by ±1e-7 and ±1e-8.
-  It checks that no path switches between positive and negative exposure
-  across either shift, then compares both central differences with the
-  reported derivative. Larger shifts can cross zero, where the positive
-  part of exposure changes slope. The system discount at maturity has no
-  direct effect on this check because the last payment has settled.
+## Calculate exposure and valuation adjustments
 
-## Callable stepped-coupon bond
+```sh
+cargo run -p scripting-examples --bin xva
+```
 
-The issuer can call the bond in 2027 at 70% of the USD 80 outstanding
-principal, after payment of the coupon. The script compares the USD 56
-redemption amount with the discounted remaining payments. Zero volatility
-makes those payments deterministic. The script converts the model's
-Actual/365 annualized forward to Actual/360 before applying the coupon
-spread, floor and cap. The daily Hull–White tree and the scripted LGM
-valuation must each agree with the two discounted payments within
-USD 1e-8 per USD 100 face.
+The [XVA example](src/bin/xva.rs) turns the same events into a
+`ScriptedProduct` and places its contingent claims in a USD netting set.
+The model generates 1,000 paths with quarterly observation dates and a
+fixed seed. The agreement uses a 1% credit spread, 40% recovery, a 0.5%
+funding spread and no variation margin.
+
+The first table reports mean positive exposure (EPE), signed mean negative
+exposure (ENE) and mean net value (EE) in USD at each date. The next lines
+show the credit and funding valuation adjustments (CVA and FVA) and the
+sensitivity of their sum per unit change in each input.
+
+## Script a callable stepped-coupon bond
+
+```sh
+cargo run -p scripting-examples --bin stepped-coupon-bond
+```
+
+The [bond example](src/bin/stepped-coupon-bond.rs) starts with USD 100 face,
+pays a fixed coupon and returns USD 20 of principal in 2026. Later coupons
+pay SOFR plus 50 bp with a 0% floor and 6% cap. The model annualizes forward
+rates on Actual/365. The script converts them to Actual/360 before applying
+the spread and limits.
+
+After the 2027 coupon, the issuer can redeem the outstanding USD 80 at 70%
+of par. The script pays USD 56 if the remaining payments are worth more
+than that amount on the call date. The `alive` variable controls whether
+later payments are scheduled. This example uses zero volatility, so the
+future resets are already known when the issuer decides.
+
+## Tests
+
+Run the numerical tests separately with `cargo test -p scripting-examples`.
+The test modules cover swap valuation and risk, exposure profiles, valuation
+adjustments and payment order on the bond's call date.

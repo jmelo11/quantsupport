@@ -290,8 +290,8 @@ let (values, cashflows) =
 ```
 
 For XVA, wrap the same `EventStream` in a `ScriptedProduct` and convert it to
-contingent claims. [`examples/scripting`](examples/scripting) compares a
-scripted swap with a native swap for NPV, pillar sensitivities, and exposure.
+contingent claims. [`examples/scripting`](examples/scripting) shows how to
+request a scripted swap's NPV, pillar sensitivities and exposure.
 
 ### Pricing and risk
 
@@ -366,8 +366,8 @@ cargo test -p quantsupport
 ## Runnable examples
 
 Run the commands below from the repository root. Several packages provide
-more than one binary. The examples use illustrative markets and check the
-results against the stated pricing identities or tolerances.
+more than one binary. The examples use illustrative markets and show how to
+build instruments, supply market data and read valuation reports.
 
 Run the regression tests for all example packages with
 `cargo test --workspace --exclude quantsupport --exclude benchmarks`.
@@ -380,16 +380,16 @@ The two chart examples require system fonts and fontconfig on Linux.
 | [`valuation/caps`](examples/valuation/caps) | Black caplet and cap-strip valuation with curve and volatility quote risk | `cargo run -p valuation-caps` |
 | [`valuation/loans`](examples/valuation/loans) | Fixed contractual principal, reset requests, prepayment functions, fair-rate modes, credit and quote risk | `cargo run -p valuation-loans` |
 | [`bootstrap`](examples/bootstrap) | JSON quote loading, USD/CLP multi-curve bootstrapping, and a corporate bond curve | `cargo run -p bootstrap --bin bootstrap` |
-| [EURIBOR 3M reconciliation](examples/bootstrap/src/bin/euribor3m-reconciliation.rs) | Compare bootstrapped discount factors with the analytical solution | `cargo run -p bootstrap --bin euribor3m-reconciliation` |
+| [EURIBOR 3M curve](examples/bootstrap/src/bin/euribor3m-reconciliation.rs) | Build a EURIBOR 3M curve under €STR discounting and query forward rates | `cargo run -p bootstrap --bin euribor3m-reconciliation` |
 | [`sensitivity`](examples/sensitivity) | Multi-curve pricing of SOFR, Term SOFR, ICP, and cross-currency swaps with pillar DV01 | `cargo run -p sensitivity` |
 | [`risk reprojection`](examples/sensitivity/src/bin/risk-reprojection.rs) | The same OIS priced with deposit, OIS and post-bootstrap zero-rate risk bases | `cargo run -p sensitivity --bin risk-reprojection` |
 | [`volatilitysurface`](examples/volatilitysurface) | Building and querying an interpolated SOFR caplet Black-volatility surface | `cargo run -p volatilitysurface` |
-| [`hullwhite`](examples/hullwhite) | ATM caplet repricing, calibrated Hull–White paths and analytical moment checks | `cargo run -p hullwhite` |
+| [`hullwhite`](examples/hullwhite) | Calibrate Hull–White to ATM caplets and inspect simulated short rates | `cargo run -p hullwhite` |
 | [`pfe`](examples/pfe) | 95% potential future exposure for swaps and an FX forward, plus FX option exercise frequency | `cargo run -p pfe` |
 | [`cva`](examples/cva) | High-level netting-set XVA with CSA, credit/funding inputs, CVA/FVA values, exposure profiles, and AAD sensitivities | `cargo run -p cva` |
-| [`scripting`](examples/scripting) | Scripted swap vs native swap: NPV and pillar sensitivities through `ScriptEngine` | `cargo run -p scripting-examples --bin valuation` |
-| [`scripting`](examples/scripting) | Scripted product as XVA contingent claims: EPE and CVA/FVA sensitivities vs native swap | `cargo run -p scripting-examples --bin xva` |
-| [`scripting`](examples/scripting) | Native callable stepped-coupon bond checked against an equivalent deterministic script | `cargo run -p scripting-examples --bin stepped-coupon-bond` |
+| [`scripting`](examples/scripting) | Value a scripted swap and request pillar sensitivities through `ScriptEngine` | `cargo run -p scripting-examples --bin valuation` |
+| [`scripting`](examples/scripting) | Use scripted cashflows to obtain exposure profiles and CVA/FVA risk | `cargo run -p scripting-examples --bin xva` |
+| [`scripting`](examples/scripting) | Specify coupon and call events for a stepped-coupon bond | `cargo run -p scripting-examples --bin stepped-coupon-bond` |
 
 The `plot` Cargo feature enables the library's plotting helpers:
 

@@ -1,48 +1,41 @@
 # Hull–White calibration and short-rate paths
 
-Run the example and its regression test from the repository root.
+Run the example from the repository root.
 
 ```sh
 cargo run -p hullwhite
-cargo test -p hullwhite
 ```
 
-The example bootstraps the USD SOFR discount curve on 24 February 2026.
-It uses the mid quotes in [quotes.json](data/quotes.json) and the Black
-volatility surface specified in [vol_specs.json](data/vol_specs.json).
-[simulation.json](data/simulation.json) sets the mean reversion to 0.10
-per year, the day counter to Actual/365 and the seed to 42.
+## Build the market
 
-## Caplet prices
+The example uses SOFR quotes dated 24 February 2026. The curve
+[configuration](data/curve_specs.json) selects the instruments used to
+bootstrap the discount curve. The [surface configuration](data/vol_specs.json)
+selects three-month caplet quotes by expiry and absolute strike. Both
+builders use mid quotes from [quotes.json](data/quotes.json).
 
-Each row represents a three-month caplet struck at its own forward rate.
-The nine reset dates range from three months to twelve years and leave gaps
-between accrual periods. The premiums therefore describe separate contracts.
-The accrual fraction in this calibration is the difference between the two
-model times. This convention matters when comparing with an index coupon
-that accrues on Actual/360.
+## Read the calibration report
 
-The model first fits an equivalent constant short-rate volatility to each
-expiry. It then recovers one volatility for each successive interval by
-matching the variance at that expiry. Both prices must be within USD 0.01
-of the Black target for USD 1 million of notional. Inverting the final
-premium must recover the quoted Black volatility within 1e-7 in decimal
-units. The Black volatility is relative to the forward. The model volatility
-is an absolute short-rate volatility.
+`SimulationBuilder` calibrates a one-factor Hull–White model and simulates
+short rates using the fitted volatility schedule. Call `calibration_quality()`
+on the returned simulation element to see each caplet in the calibration.
 
-## Simulation
+The nine caplets expire between three months and twelve years. Each has
+its own at-the-money strike, equal to the forward rate for that caplet.
+The table reports the strike and Black volatility as percentages.
+The equivalent sigma is the constant absolute short-rate volatility that
+fits that expiry, in decimal rate units per square-root year. The premium
+uses the full volatility schedule and a USD 1 million notional.
 
-The example uses the same fitted schedule for 100 paths on monthly dates
-over ten years. The expected terminal short rate equals the initial forward
-plus the covariance of the Gaussian factor with its time integral. The
-example integrates each volatility interval separately to calculate that
-covariance and the variance. The sample mean and unbiased variance must
-each be within five standard errors of their analytical values. This
-fixed-seed check can detect large simulation errors. It cannot establish
-the accuracy of an arbitrary derivative price.
+## Explore the paths
 
-The program writes two PNG files in the current directory. The first,
-`hw_calibration.png`, shows the implied and quoted Black volatilities
-and the curve's continuously compounded zero rates. The second,
-`hw_simulations.png`, shows short rates and their sample mean. The charts
-use percentages and the terminal statistics use decimal rates.
+[simulation.json](data/simulation.json) sets mean reversion to 0.10 per
+year and uses Actual/365 for model times. The supplied configuration
+generates 100 paths with monthly observations over ten years and seed 42.
+Change `n_paths` to plot more paths or `seed` to sample another set.
+
+The program writes two charts in the current directory.
+
+- `hw_calibration.png` shows ATM Black volatilities and the continuously
+  compounded SOFR zero curve. Dots mark calibration expiries and curve nodes.
+- `hw_simulations.png` shows short rates in blue and their sample mean in black.

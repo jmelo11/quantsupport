@@ -102,21 +102,11 @@ fn report_risk() -> Result<[f64; 3]> {
     let zero = pricer.evaluate(&trade, &requests, &zero_context)?;
     let zero_price = print_result("Post-bootstrap zero-rate risk", &zero)?;
 
-    println!(
-        "\nNPV change from the original basis: OIS = {:.6} EUR, zero rates = {:.6} EUR",
-        projected_price - native_price,
-        zero_price - native_price
-    );
     Ok([native_price, projected_price, zero_price])
 }
 
 fn main() -> Result<()> {
-    let [original, projected, zero] = report_risk()?;
-    if !original.is_finite() || projected != original || zero != original {
-        return Err(QSError::InvalidValueErr(
-            "Changing the risk basis changed the swap NPV".into(),
-        ));
-    }
+    report_risk()?;
     Ok(())
 }
 
@@ -155,6 +145,7 @@ mod tests {
     #[test]
     fn both_risk_bases_preserve_the_original_swap_price() -> Result<()> {
         let [original, projected, zero] = report_risk()?;
+        assert!(original.is_finite());
         assert_eq!(projected, original);
         assert_eq!(zero, original);
         Ok(())

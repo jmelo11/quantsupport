@@ -1,18 +1,31 @@
-# Loan valuation
+# Mortgage valuation
 
-Fixed, floating and mixed EUR loan valuation, with fixed contractual principal,
-annual reset requests, historical fixings, prepayment functions, both fair-rate
-schedule modes, credit, refinancing and AAD-versus-scenario checks. Local `data/loan_*.json` files hold
-the illustrative 2026-02-24 market.
+Value a EUR 250,000 mortgage with monthly payments over 30 years.
+The [market data](data) are an illustrative snapshot dated 24 February
+2026. The example loads historical fixings for the annual EURIBOR resets
+and discounts projected receipts on the €STR curve.
 
-The EUR 250,000 mortgage pays monthly over 30 years. Floating coupons
-reset annually at 12-month EURIBOR plus 100 bp. The example compares the
-largest quote derivative with a central difference using ±0.1 bp changes
-and reports a separate funding scenario with EURIBOR up 100 bp and
-funding spreads up 50 bp. The tests also check that the fair coupon or
-spread returns the loan to par under both amortization policies.
+## Coupon and repayment choices
 
-Run from the repository root:
+The fixed mortgage pays 6%. The floating mortgage resets annually at
+12-month EURIBOR plus 100 bp. The mixed mortgage starts with five years
+at 4% and then switches to floating. The example also shows the effect
+of borrower credit risk, refinancing and a 25% annual conditional
+prepayment rate on the lender's projected receipts.
+
+Use `Request::FairRate(0)` to obtain the par fixed coupon or par floating
+spread. The output shows both choices of principal schedule. One keeps
+the agreed amortization and the other recalculates principal repayments
+as the trial coupon changes.
+
+## Funding scenario
+
+A composite curve combines EURIBOR and treasury funding spreads.
+The example reports the floating mortgage's cost-of-funds value, its
+sensitivity to each funding spread and the change in value when EURIBOR
+rises by 100 bp and funding spreads rise by 50 bp.
+
+Run the example from the repository root.
 
 ```bash
 cargo run -p valuation-loans

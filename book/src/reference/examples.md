@@ -7,7 +7,7 @@ this Book. Run them from the repository root so their data paths resolve.
 
 1. `cargo run -p valuation-swaps` prices one regular swap on a flat curve. It
    is a reference for compounding, signs, and reading the cashflow table.
-2. `cargo run -p bootstrap` replaces the flat curve with calibrated SOFR, Term
+2. `cargo run -p bootstrap --bin bootstrap` replaces the flat curve with calibrated SOFR, Term
    SOFR, ICP, collateralized CLP, and bond curves.
 3. `cargo run -p sensitivity` shows trade risk to each quote through those
    curves.
@@ -38,14 +38,15 @@ cargo run -p scripting-examples --bin xva
 cargo run -p scripting-examples --bin stepped-coupon-bond
 ```
 
-They compare native and scripted versions of the same products under the given
-models and payoff rules. Their assertions check those setups. Stochastic
-comparisons also need a sampling tolerance and the same exercise assumptions.
+Start with the swap to see how dated events define payments and how to
+request risk by curve pillar. The XVA example uses scripted claims in a
+netting set. The bond example adds a coupon schedule and an exercise rule.
 
 ## Checking examples and prose
 
-`cargo test -p quantsupport` runs the library tests and doctests. Build and
-check the Book's code blocks with:
+`cargo test -p quantsupport` runs the library tests and doctests. Run
+`cargo test --workspace --exclude quantsupport --exclude benchmarks` for the
+example packages. Use the following commands to check the Book's code blocks.
 
 ```sh
 RUSTUP_TOOLCHAIN=stable python tools/book/check_rust.py

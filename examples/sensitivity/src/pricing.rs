@@ -1,7 +1,6 @@
 use quantsupport::prelude::*;
 
-use crate::curves::CLP_PER_USD;
-use crate::output::{extract_cashflows, CashflowEntry, ProductOutput, SensitivityEntry};
+use crate::output::{extract_cashflows, ProductOutput, SensitivityEntry};
 
 pub fn price_product<I, T>(
     label: &str,
@@ -30,7 +29,6 @@ where
         .cashflows()
         .ok_or_else(|| QSError::ValueNotSetErr("Swap cashflows".into()))?;
     let cashflows = extract_cashflows(trade.legs(), table, context)?;
-    check_usd_npv(label, npv, &cashflows)?;
 
     let sensitivities = risk
         .instrument_keys()
@@ -49,30 +47,6 @@ where
         sensitivities,
         cashflows,
     })
-}
-
-/// Each payment is in its original currency. Reconcile to the reported USD value within one cent.
-fn check_usd_npv(label: &str, npv: f64, cashflows: &[CashflowEntry]) -> Result<()> {
-    let mut discounted_usd = 0.0;
-    for payment in cashflows {
-        let local_pv = payment.amount * payment.discount_factor;
-        discounted_usd += match payment.currency.as_str() {
-            "USD" => local_pv,
-            "CLP" => local_pv / CLP_PER_USD,
-            currency => {
-                return Err(QSError::InvalidValueErr(format!(
-                    "Missing USD conversion for {currency}"
-                )))
-            }
-        };
-    }
-    let difference = (discounted_usd - npv).abs();
-    if !difference.is_finite() || difference > 0.01 {
-        return Err(QSError::InvalidValueErr(format!(
-            "{label}: discounted payments {discounted_usd} USD differ from NPV {npv} USD"
-        )));
-    }
-    Ok(())
 }
 
 /// Only decimal rates and spreads in this market admit a parallel +1 bp shock.

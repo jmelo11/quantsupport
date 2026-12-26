@@ -5,7 +5,6 @@ use std::io::BufReader;
 use std::path::Path;
 
 use plotters::prelude::*;
-use quantsupport::models::utils::black_call;
 use quantsupport::prelude::*;
 use serde::Deserialize;
 
@@ -36,13 +35,13 @@ pub(super) fn build_market(
 ) -> ExampleResult<ConstructedElementStore> {
     let specs: JsonCurveSpecs = read_json(&directory.join("curve_specs.json"))?;
     let vols: VolSpecs = read_json(&directory.join("vol_specs.json"))?;
-    if vols.volatility_surfaces.is_empty()
-        || vols
-            .volatility_surfaces
-            .iter()
-            .any(|surface| surface.volatility_type() != &VolatilityType::Black)
-    {
-        return Err("The implied volatility check requires Black caplet quotes".into());
+    let sofr_surface = vols
+        .volatility_surfaces
+        .iter()
+        .find(|surface| surface.market_index() == &MarketIndex::SOFR)
+        .ok_or("Missing SOFR caplet surface")?;
+    if sofr_surface.volatility_type() != &VolatilityType::Black {
+        return Err("The calibration report requires Black volatilities for SOFR caplets".into());
     }
     let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
     let curves =
@@ -53,38 +52,6 @@ pub(super) fn build_market(
     market.discount_curves_mut().extend(curves);
     market.volatility_surfaces_mut().extend(surfaces);
     Ok(market)
-}
-
-/// Invert the caplet premium from the final volatility schedule. Strip the
-/// accrual fraction and the payment discount factor before using Black's formula.
-pub(super) fn implied_black_vol(
-    record: &HullWhiteCalibrationRecord,
-    curve: &DiscountTermStructure<f64>,
-) -> ExampleResult<f64> {
-    let accrual = record.big_t - record.t;
-    let discount = curve.discount_factor_from_time(record.big_t)?;
-    let target = record.schedule_price / (discount * accrual);
-    let price = |volatility| {
-        black_call(
-            record.forward_rate,
-            record.effective_strike,
-            volatility,
-            record.t,
-        )
-    };
-    let (mut lower, mut upper) = (1e-7, 5.0);
-    if !(price(lower)? <= target && target <= price(upper)?) {
-        return Err(format!("Black volatility out of range at {}", record.expiry).into());
-    }
-    for _ in 0..60 {
-        let midpoint = 0.5 * (lower + upper);
-        if price(midpoint)? < target {
-            lower = midpoint;
-        } else {
-            upper = midpoint;
-        }
-    }
-    Ok(0.5 * (lower + upper))
 }
 
 fn padded_range(values: impl Iterator<Item = f64>) -> std::ops::Range<f64> {
@@ -128,11 +95,12 @@ pub(super) fn plot_simulations(
         .x_desc("Time (years)")
         .y_desc("Short rate (%)")
         .draw()?;
+    let path_count = f64::from(u32::try_from(paths.len())?);
     let mut means = vec![0.0; times.len()];
     for path in paths {
         let rates = path.iter().enumerate().map(|(index, rate)| {
             let percent = 100.0 * rate.value();
-            means[index] += percent / paths.len() as f64;
+            means[index] += percent / path_count;
             (times[index], percent)
         });
         chart.draw_series(LineSeries::new(
@@ -161,8 +129,8 @@ fn plot_series(
     area: &DrawingArea<BitMapBackend<'_>, Shift>,
     title: &str,
     axis: &str,
-    (line_label, line): (&str, &[Point]),
-    (marker_label, markers): (&str, &[Point]),
+    line: &[Point],
+    markers: &[Point],
 ) -> ExampleResult<()> {
     let horizon = line.last().ok_or("No observations to plot")?.0;
     let range = padded_range(line.iter().chain(markers).map(|point| point.1));
@@ -181,29 +149,17 @@ fn plot_series(
         .x_desc("Time (years)")
         .y_desc(axis)
         .draw()?;
-    chart
-        .draw_series(LineSeries::new(line.iter().copied(), BLUE.stroke_width(2)))?
-        .label(line_label)
-        .legend(|(x, y)| PathElement::new([(x, y), (x + 18, y)], BLUE.stroke_width(2)));
-    chart
-        .draw_series(
-            markers
-                .iter()
-                .map(|&point| Circle::new(point, 4, RED.filled())),
-        )?
-        .label(marker_label)
-        .legend(|(x, y)| Circle::new((x + 9, y), 4, RED.filled()));
-    chart
-        .configure_series_labels()
-        .label_font(("sans-serif", 15))
-        .background_style(WHITE.mix(0.9))
-        .draw()?;
+    chart.draw_series(LineSeries::new(line.iter().copied(), BLUE.stroke_width(2)))?;
+    chart.draw_series(
+        markers
+            .iter()
+            .map(|&point| Circle::new(point, 4, RED.filled())),
+    )?;
     Ok(())
 }
 
-pub(super) fn plot_calibration_quality(
+pub(super) fn plot_calibration(
     quality: &HullWhiteCalibrationQuality,
-    implied_vols: &[f64],
     curve: &DiscountTermStructure<f64>,
 ) -> ExampleResult<()> {
     let root = BitMapBackend::new("hw_calibration.png", (1250, 520)).into_drawing_area();
@@ -214,18 +170,12 @@ pub(super) fn plot_calibration_quality(
         .iter()
         .map(|record| (record.t, 100.0 * record.market_vol))
         .collect();
-    let fitted: Vec<_> = quality
-        .records
-        .iter()
-        .zip(implied_vols)
-        .map(|(record, vol)| (record.t, 100.0 * vol))
-        .collect();
     plot_series(
         &left,
-        "ATM caplets",
+        "ATM caplets at calibration expiries",
         "Black volatility (%)",
-        ("Schedule implied", &fitted),
-        ("Market", &market),
+        &market,
+        &market,
     )?;
 
     let pillars: Vec<_> = curve
@@ -243,7 +193,7 @@ pub(super) fn plot_calibration_quality(
     // Include the overnight deposit and each change of interpolation interval.
     let mut zeros = pillars.clone();
     for index in 1..=240 {
-        let time = horizon * (index as f64 / 240.0);
+        let time = horizon * (f64::from(index) / 240.0);
         let discount = curve.discount_factor_from_time(time)?;
         zeros.push((time, -100.0 * discount.ln() / time));
     }
@@ -252,8 +202,8 @@ pub(super) fn plot_calibration_quality(
         &right,
         "SOFR discount curve",
         "Continuous zero rate (%)",
-        ("Interpolated", &zeros),
-        ("Pillars", &pillars),
+        &zeros,
+        &pillars,
     )?;
     root.present()?;
     Ok(())

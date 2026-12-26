@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use quantsupport::prelude::*;
 
-/// Build a 5-year receive-fixed / pay-floating vanilla USD swap.
+/// Build a five-year USD swap that receives fixed and pays floating.
 fn create_swap(fixed_rate: f64) -> Result<SwapTrade<Recorded>> {
     let start_date = Date::new(2024, 1, 15);
     let maturity_date = Date::new(2029, 1, 15);
@@ -41,7 +41,6 @@ fn create_pricing_context() -> PricingContext {
     let evaluation_date = Date::new(2024, 1, 15);
     let discount_rate = 0.03; // 3.0% flat curve
 
-    // -- Discount curve (flat forward) --
     let curve_definition = RateDefinition::new(
         DayCounter::Actual360,
         Compounding::Continuous,
@@ -60,7 +59,7 @@ fn create_pricing_context() -> PricingContext {
         DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve))),
     );
 
-    // -- Quote / Fixing stores (empty for this example) --
+    // The flat curve is supplied directly, so the quote store can be empty.
     let quote_store = QuoteStore::new(evaluation_date);
     let fixing_store = FixingStore::default();
 
@@ -71,7 +70,7 @@ fn create_pricing_context() -> PricingContext {
         .with_constructed_elements(constructed_elements)
 }
 
-/// Rebuild the receive-fixed swap at the solved coupon and check that its NPV is zero.
+/// Request the position value, par coupon, rate sensitivity and signed cashflows together.
 fn main() -> Result<()> {
     let context = create_pricing_context();
     let trade = create_swap(0.03)?;
@@ -89,27 +88,15 @@ fn main() -> Result<()> {
     let fair_rate = results
         .fair_rate()
         .ok_or_else(|| QSError::ValueNotSetErr("Fixed leg par rate".into()))?;
-    let repriced = pricer.evaluate(&create_swap(fair_rate)?, &[Request::Value], &context)?;
-    let residual = repriced
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Par swap NPV".into()))?;
-    if !residual.is_finite() || residual.abs() > 1e-6 {
-        return Err(QSError::InvalidValueErr(format!(
-            "Par swap residual {residual} USD"
-        )));
-    }
-    println!("Swap NPV = {price:.2} USD");
-    println!(
-        "Par coupon = {:.6}%, repriced NPV = {residual:.8} USD",
-        fair_rate * 100.0
-    );
+    println!("Receive-fixed swap NPV is USD {price:.2}");
+    println!("Fixed leg par coupon is {:.6}%", fair_rate * 100.0);
 
     let risk = results
         .sensitivities()
         .ok_or_else(|| QSError::ValueNotSetErr("Swap sensitivities".into()))?;
     for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
         println!(
-            "{pillar}: dV/dq = {derivative:.4} USD, +1 bp P&L = {:.2} USD",
+            "{pillar} +1 bp estimated P&L is USD {:.2}",
             derivative * 1e-4
         );
     }

@@ -31,14 +31,15 @@ fn print_curve(index: &MarketIndex, element: &DiscountCurveElement) -> Result<()
     println!("\nNode date     Discount factor   Continuous zero rate ({day_counter:?})");
     for (date, discount) in nodes {
         let factor = discount.value();
-        let years = day_counter.year_fraction(reference_date, date);
-        if !factor.is_finite() || factor <= 0.0 {
-            return Err(QSError::InvalidValueErr(format!(
-                "{index} discount factor {factor} at {date}"
-            )));
-        }
-        let zero = if years > 0.0 {
-            format!("{:.5}%", -factor.ln() / years * 100.0)
+        // A continuous zero rate is the forward rate starting on the reference date.
+        let zero = if date > reference_date {
+            let rate = curve.forward_rate(
+                reference_date,
+                date,
+                Compounding::Continuous,
+                Frequency::NoFrequency,
+            )?;
+            format!("{:.5}%", rate.value() * 100.0)
         } else {
             "N/A".into()
         };

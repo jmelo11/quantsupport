@@ -1,41 +1,35 @@
-# Bond valuation
+# Callable bond valuation
 
-Compare tree and backward-Fourier prices and quote sensitivities for a callable,
-amortizing, mixed fixed/floating USD bond. The Rust example uses a flat SOFR
-curve and fixed Hull–White parameters dated 2025-01-01.
+Value a six-year USD note with semiannual coupons and two issuer call
+windows. The first coupon pays 4.5%. Later coupons pay SOFR plus 60 bp,
+floored at zero and capped at 6%. The outstanding principal falls from
+USD 1 million to 90% and then 75% of the original amount. The issuer can
+call the note at 101 per 100 during the first window and at par during
+the second.
 
-Both engines use a supplied 75 bp option-adjusted spread (OAS), a 3%
-continuously compounded SOFR curve and fixed Hull–White parameters
-(mean reversion 0.05, volatility 0.01). The example checks the reported
-spread and compares PVs within USD 1,500, or 15 bp of the USD 1 million
-face amount. This tolerance applies to the selected numerical grids.
+## Pricing inputs
 
-## Grid refinement
+The example uses a flat 3% continuously compounded SOFR curve dated
+1 January 2025. The Hull–White model has a mean reversion speed of 0.05
+per year and an absolute volatility of 0.01. The trade specifies an
+option-adjusted spread (OAS) of 75 bp.
 
-Run the following commands from the repository root, from the smallest
-grid to the default grid. The default may take several minutes and several
-GB of memory. All runs keep the trade, market, OAS and Fourier range fixed.
+The tree and backward Fourier pricers each report the position PV,
+OAS and estimated USD P&L for a one-basis-point move in each rate
+or spread input.
+
+## Choose a grid
+
+The quick setting uses 12 time steps per year and 128 Fourier points.
+The intermediate setting uses 24 and 256. The default uses 96 and 512
+and can require several minutes and several GB of memory.
+
+Run one of these commands from the repository root.
 
 ```bash
 cargo run --release -p valuation-bonds -- --quick
 cargo run --release -p valuation-bonds -- --intermediate
 cargo run --release -p valuation-bonds
 ```
-
-The example produced the following present values in USD. The last column
-is the absolute difference between the two engines on the same grid.
-
-| Grid | Steps per year | Fourier points | Tree PV | Fourier PV | Gap |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Quick | 12 | 128 | 980,480.16 | 980,433.08 | 47.08 |
-| Intermediate | 24 | 256 | 979,554.85 | 979,536.45 | 18.41 |
-| Default | 96 | 512 | 978,868.59 | 978,855.56 | 13.03 |
-
-The quick grid overstates the default tree value by USD 1,611.58 and
-the default Fourier value by USD 1,577.53. Even the intermediate grid
-differs from the default by USD 686.27 and USD 680.89, respectively.
-All three grids pass the agreement check. That check alone cannot establish
-numerical convergence. For a required pricing accuracy, refine the grids
-further and compare each engine's values and sensitivities across runs.
 
 Return to the [valuation catalog](../README.md).

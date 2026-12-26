@@ -1,4 +1,4 @@
-//! Black cap and caplet valuation. Run: cargo run -p valuation-caps
+//! Black valuation of a quarterly interest rate cap and its first caplet.
 
 use quantsupport::prelude::*;
 
@@ -71,34 +71,39 @@ fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResu
     Ok((caplet_result, cap_result))
 }
 
-/// Displays prices and quote sensitivities for a SOFR caplet and cap.
-///
-/// # Errors
-/// Propagates market construction and pricing errors, or a missing price result.
+/// Show quote risk in USD for the shifts used in this market.
+fn report_value_and_risk(name: &str, result: &EvaluationResults) -> Result<()> {
+    let price = result
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} value")))?;
+    let risk = result
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
+    println!("\n{name} PV is USD {price:.2}");
+    println!("{:<65} {:>12} {:>16}", "Quote", "Move", "Est. P&L (USD)");
+    for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
+        if *derivative == 0.0 {
+            continue;
+        }
+        let (shift, unit) = if pillar.starts_with("CapletFloorlet_") {
+            (0.01, "+1 vol point")
+        } else {
+            // The other inputs are deposit and OIS rates in annual decimals.
+            (1e-4, "+1 bp")
+        };
+        println!("{pillar:<65} {unit:>12} {:>16.2}", derivative * shift);
+    }
+    Ok(())
+}
+
 fn main() -> ExampleResult<()> {
-    let (caplet_result, cap_result) = evaluate_caplet_and_cap()?;
-    let caplet_pv = caplet_result
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Caplet value".into()))?;
-    let cap_pv = cap_result
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Cap value".into()))?;
+    let (caplet, cap) = evaluate_caplet_and_cap()?;
     println!(
         "Illustrative SOFR market as of {}",
-        caplet_result.evaluation_date()
+        caplet.evaluation_date()
     );
-    println!("Single caplet PV: USD {caplet_pv:.4}");
-    println!("Quarterly cap PV: USD {cap_pv:.4}");
-    for (name, result) in [("Caplet", caplet_result), ("Cap", cap_result)] {
-        let risk = result
-            .sensitivities()
-            .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
-        println!("\n{name} quote risk (derivative per unit quote):");
-        for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
-            println!("  {pillar:<70} {derivative:>12.4}");
-        }
-    }
-    println!("\nScale rate derivatives by 1e-4 for +1bp P&L; Black volatility derivatives by 0.01 for +1 vol point.");
+    report_value_and_risk("First caplet", &caplet)?;
+    report_value_and_risk("Quarterly cap", &cap)?;
     Ok(())
 }
 

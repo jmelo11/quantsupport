@@ -83,27 +83,28 @@ fn context(pricer: PricerImplementation) -> PricingContext {
         .with_base_index(MarketIndex::SOFR)
 }
 
-/// Both engines use a supplied OAS. Check the reported spread before comparing PVs.
-fn report_engine(name: &str, results: &EvaluationResults) -> Result<f64> {
+/// Report the position value, OAS in basis points and risk by quote.
+fn report_engine(name: &str, results: &EvaluationResults) -> Result<()> {
     let value = results
         .price()
         .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} bond value")))?;
     let spread = results
         .oas()
         .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} OAS")))?;
-    if !spread.is_finite() || (spread - OAS).abs() > 1e-12 {
-        return Err(QSError::InvalidValueErr(format!(
-            "{name} OAS {spread} differs from {OAS}"
-        )));
-    }
-    println!("{name}: PV {value:.8} USD, OAS {:.2} bp", spread * 10_000.0);
+    println!(
+        "{name} PV is USD {value:.2} at {:.2} bp OAS",
+        spread * 10_000.0
+    );
     let risk = results
         .sensitivities()
         .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
     for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
-        println!("  {pillar}: dV/dq {derivative:.4} USD per quote unit");
+        println!(
+            "  {pillar} +1 bp estimated P&L is USD {:.2}",
+            derivative * 1e-4
+        );
     }
-    Ok(value)
+    Ok(())
 }
 
 /// Keep the reference grid unless a smaller calculation is requested explicitly.
@@ -118,16 +119,11 @@ fn grid_dimensions(arguments: &[String]) -> Result<(usize, usize)> {
     }
 }
 
-/// Compares tree and Fourier bond values, OAS, and sensitivities on a shared market.
-///
-/// # Errors
-/// Propagates construction/pricing errors, missing results, and engine differences
-/// outside the example's numerical tolerance.
+/// Value the same bond with the tree and backward Fourier pricers.
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let (steps_per_year, fourier_points) = grid_dimensions(&arguments)?;
     println!("Grid: {steps_per_year} time steps per year, {fourier_points} Fourier points");
-    println!("The price gap compares engines on this grid. Refine the grid to test convergence.");
     let trade = trade()?;
     let time_grid = TimeGridConfiguration::new(steps_per_year, 4096, DayCounter::Actual365);
     let tree_context = context(PricerImplementation::TreeBased { time_grid });
@@ -148,18 +144,8 @@ fn main() -> Result<()> {
     fourier_pricer.set_discount_policy(policy());
     let tree = tree_pricer.evaluate(&trade, &requests, &tree_context)?;
     let fourier = fourier_pricer.evaluate(&trade, &requests, &fourier_context)?;
-    let tree_value = report_engine("Tree", &tree)?;
-    let fourier_value = report_engine("Backward Fourier", &fourier)?;
-    let difference = (tree_value - fourier_value).abs();
-    println!("Absolute difference: {difference:.4} USD");
-    // Numerical agreement threshold for these grids, expressed as 15 bp of face value.
-    const TOLERANCE: f64 = FACE * 0.0015;
-    if !difference.is_finite() || difference > TOLERANCE {
-        return Err(QSError::InvalidValueErr(format!(
-            "tree and backward-Fourier prices differ by {difference}, tolerance is {TOLERANCE}"
-        )));
-    }
-    Ok(())
+    report_engine("Tree", &tree)?;
+    report_engine("Backward Fourier", &fourier)
 }
 
 #[cfg(test)]

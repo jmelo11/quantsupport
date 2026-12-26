@@ -1,4 +1,4 @@
-//! Thirty-year EUR mortgage contracts and pricer requests. Run: cargo run -p valuation-loans
+//! Value a thirty-year EUR mortgage under different coupon, credit and funding assumptions.
 use quantsupport::prelude::*;
 use quantsupport::time::calendars::target::TARGET;
 use std::collections::HashSet;
@@ -6,9 +6,6 @@ use std::collections::HashSet;
 type ExampleResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Creates a fixed coupon with the mortgage's Actual/360 accrual convention.
-///
-/// The fair-rate example uses this template both before solving and when
-/// rebuilding the loan, so changing the rate cannot change its day count.
 fn fixed_mortgage_coupon(reference: Date, rate: f64) -> CashflowType<Recorded> {
     CashflowType::FixedRateCoupon(FixedRateCoupon::new(
         1.0,
@@ -46,7 +43,8 @@ fn build_initialized_loan_market(fixings: FixingStore) -> ExampleResult<PricingC
     context.initialize()?;
     Ok(context)
 }
-/// Supplies common 30-year EUR mortgage terms: 250,000 principal, 6% fixed coupon,
+
+/// Supplies common 30-year EUR mortgage terms with 250,000 principal, a 6% fixed coupon,
 /// monthly French payments, Actual/360, TARGET, and a two-business-day fixing lag.
 fn default_loan_terms(reference: Date, identifier: &str) -> Result<MakeLoan<Recorded>> {
     Ok(MakeLoan::default()
@@ -62,6 +60,7 @@ fn default_loan_terms(reference: Date, identifier: &str) -> Result<MakeLoan<Reco
         .with_business_day_convention(BusinessDayConvention::Following)
         .with_fixing_lag_business_days(2))
 }
+
 /// Selects ESTR discounting for EUR loan valuations.
 fn estr_loan_pricer() -> LoanPricer {
     let mut pricer = LoanPricer::new();
@@ -71,6 +70,7 @@ fn estr_loan_pricer() -> LoanPricer {
     ));
     pricer
 }
+
 /// Extracts signed receipt PV from a Value request on an initialized context.
 ///
 /// # Errors
@@ -86,38 +86,6 @@ fn evaluate_loan_receipt_present_value(
         .ok_or_else(|| QSError::ValueNotSetErr("Loan value".into()))
 }
 
-/// Reprices a solved coupon or spread while retaining the mortgage's conventions.
-///
-/// `amortization_rate` selects the principal schedule independently of the fair
-/// coupon. A fixed coupon retains Actual/360; a floating coupon retains EURIBOR12m.
-///
-/// # Errors
-/// Propagates loan construction and valuation errors, or a missing price result.
-fn reprice_fair_loan(
-    builder: MakeLoan<Recorded>,
-    pricer: &LoanPricer,
-    context: &impl MarketDataProvider,
-    fair: f64,
-    amortization_rate: f64,
-    floating: bool,
-) -> Result<f64> {
-    let reference = context.evaluation_date();
-    let coupon = if floating {
-        CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)
-    } else {
-        fixed_mortgage_coupon(reference, fair)
-    };
-    let par = LoanTrade::new(
-        builder
-            .with_coupons(vec![coupon])
-            .with_initial_amortization_rate(amortization_rate)
-            .build()?,
-        reference,
-        Side::LongReceive,
-    );
-    evaluate_loan_receipt_present_value(pricer, &par, context)
-}
-
 /// Builds the floating mortgage with the same initial all-in rate as the walkthrough.
 fn floating_mortgage_terms(reference: Date) -> Result<MakeLoan<Recorded>> {
     Ok(default_loan_terms(reference, "FLOATING")?
@@ -130,7 +98,7 @@ fn floating_mortgage_terms(reference: Date) -> Result<MakeLoan<Recorded>> {
         .with_initial_amortization_rate(0.05))
 }
 
-/// Use the same fixed, floating, mixed, credit and refinancing contracts for values and cashflow checks.
+/// Vary the coupon, borrower credit and prepayment terms on a common principal schedule.
 fn example_mortgages(reference: Date) -> Result<[Loan<Recorded>; 5]> {
     let fixed = default_loan_terms(reference, "FIXED")?;
     let mut mixed_coupons = vec![CashflowType::fixed(0.04); 60];
@@ -219,57 +187,30 @@ fn report_prepayment(context: &PricingContext) -> Result<()> {
     Ok(())
 }
 
-fn fair_rate_check(context: &PricingContext, floating: bool, rebuild: bool) -> Result<(f64, f64)> {
-    let reference = context.evaluation_date();
-    let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
-    let (builder, original_rate) = if floating {
-        (floating_mortgage_terms(reference)?, 0.05)
-    } else {
-        (default_loan_terms(reference, "FIXED")?, 0.06)
-    };
-    let trade = LoanTrade::new(builder.clone().build()?, reference, Side::LongReceive);
-    let fair = pricer
-        .evaluate(&trade, &[Request::FairRate(0)], context)?
+/// For a fixed coupon FairRate returns the rate. For a floating coupon it returns the spread.
+fn par_rate(
+    pricer: &LoanPricer,
+    trade: &LoanTrade<Recorded>,
+    context: &PricingContext,
+) -> Result<f64> {
+    pricer
+        .evaluate(trade, &[Request::FairRate(0)], context)?
         .fair_rate()
-        .ok_or_else(|| QSError::ValueNotSetErr("Fair rate".into()))?;
-    let amortization_rate = if rebuild {
-        if floating {
-            0.04 + fair
-        } else {
-            fair
-        }
-    } else {
-        original_rate
-    };
-    let pv = reprice_fair_loan(builder, &pricer, context, fair, amortization_rate, floating)?;
-    Ok((fair, pv))
+        .ok_or_else(|| QSError::ValueNotSetErr("Loan par rate".into()))
 }
 
-/// Check the largest quote derivative with two independent market revaluations.
-fn quote_risk_check(
+fn report_par_quotes(
     context: &PricingContext,
-    trade: &LoanTrade<Recorded>,
-) -> Result<(String, f64, f64)> {
-    let pricer = estr_loan_pricer();
-    let risk = pricer.evaluate(trade, &[Request::Sensitivities], context)?;
-    let risk = risk
-        .sensitivities()
-        .ok_or_else(|| QSError::ValueNotSetErr("Risk".into()))?;
-    let (pillar, derivative) = risk
-        .instrument_keys()
-        .iter()
-        .zip(risk.exposure())
-        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .ok_or_else(|| QSError::ValueNotSetErr("Risk pillar".into()))?;
-    let bump = 1e-5;
-    let up_scenario = Scenario::new(vec![Shock::new(pillar, bump, ScenarioType::Absolute)]);
-    let down_scenario = Scenario::new(vec![Shock::new(pillar, -bump, ScenarioType::Absolute)]);
-    let up = up_scenario.apply(context)?;
-    let down = down_scenario.apply(context)?;
-    let finite_difference = (evaluate_loan_receipt_present_value(&pricer, trade, &up)?
-        - evaluate_loan_receipt_present_value(&pricer, trade, &down)?)
-        / (2.0 * bump);
-    Ok((pillar.clone(), *derivative, finite_difference))
+    fixed: &LoanTrade<Recorded>,
+    floating: &LoanTrade<Recorded>,
+) -> Result<()> {
+    for (rebuild, schedule) in [(false, "Agreed principal"), (true, "Rebuilt principal")] {
+        let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
+        let coupon_pct = par_rate(&pricer, fixed, context)? * 100.0;
+        let spread_bp = par_rate(&pricer, floating, context)? * 10_000.0;
+        println!("{schedule} schedule, par coupon {coupon_pct:.4}%, par EURIBOR spread {spread_bp:.2} bp");
+    }
+    Ok(())
 }
 
 fn funding_market(context: PricingContext) -> Result<(PricingContext, LoanPricer)> {
@@ -324,17 +265,11 @@ fn funding_stress(context: PricingContext, trade: &LoanTrade<Recorded>) -> Resul
     let risk = base
         .sensitivities()
         .ok_or_else(|| QSError::ValueNotSetErr("Funding risk".into()))?;
-    let mut spread_risk = risk
+    let spread_risk = risk
         .instrument_keys()
         .iter()
         .zip(risk.exposure())
-        .filter(|(pillar, _)| pillar.starts_with("ZeroRate_EUR_OTHER:FUNDINGSPREAD_"))
-        .peekable();
-    if spread_risk.peek().is_none() {
-        return Err(QSError::ValueNotSetErr(
-            "Funding spread sensitivities".into(),
-        ));
-    }
+        .filter(|(pillar, _)| pillar.starts_with("ZeroRate_EUR_OTHER:FUNDINGSPREAD_"));
     for (pillar, exposure) in spread_risk {
         println!("  {pillar}: EUR {:.2} per +1 bp", exposure * 0.0001);
     }
@@ -356,32 +291,19 @@ fn main() -> ExampleResult<()> {
     let reference = Date::new(2026, 2, 24);
     let context = mortgage_market(reference)?;
     let pricer = estr_loan_pricer().with_refinancing_benchmark_index(MarketIndex::EURIBOR12m);
-    for loan in example_mortgages(reference)? {
-        let trade = LoanTrade::new(loan, reference, Side::LongReceive);
-        let value = evaluate_loan_receipt_present_value(&pricer, &trade, &context)?;
+    let positions = example_mortgages(reference)?
+        .map(|loan| LoanTrade::new(loan, reference, Side::LongReceive));
+    for trade in &positions {
+        let value = evaluate_loan_receipt_present_value(&pricer, trade, &context)?;
         println!(
             "{} receipt PV: EUR {value:.2}",
             trade.instrument().identifier()
         );
     }
     report_prepayment(&context)?;
-    for rebuild in [false, true] {
-        for (floating, quote) in [(false, "fixed coupon"), (true, "EURIBOR spread")] {
-            let (fair, value) = fair_rate_check(&context, floating, rebuild)?;
-            println!(
-                "Fair {quote} {:.6}%, rebuild amortization = {rebuild}, repriced PV EUR {value:.2}",
-                fair * 100.0
-            );
-        }
-    }
-    let trade = LoanTrade::new(
-        floating_mortgage_terms(reference)?.build()?,
-        reference,
-        Side::LongReceive,
-    );
-    let (pillar, derivative, finite_difference) = quote_risk_check(&context, &trade)?;
-    println!("{pillar}: AAD {derivative:.4}, central difference {finite_difference:.4}");
-    funding_stress(context, &trade)?;
+    let [fixed, floating, ..] = &positions;
+    report_par_quotes(&context, fixed, floating)?;
+    funding_stress(context, floating)?;
     Ok(())
 }
 
@@ -407,7 +329,7 @@ mod tests {
         let curve = element.curve();
         let mut pv = 0.0;
         for (date, amount) in table.payment_dates().iter().zip(table.amounts()) {
-            pv += amount * curve.discount_factor(*date)?.value();
+            pv = amount.mul_add(curve.discount_factor(*date)?.value(), pv);
         }
         assert!((pv - price).abs() < 1e-6, "receipts PV {pv}, price {price}");
         Ok(())
@@ -486,6 +408,65 @@ mod tests {
         Ok(())
     }
 
+    /// Reprices a solved coupon or spread while retaining the mortgage's conventions.
+    ///
+    /// `amortization_rate` selects the principal schedule independently of the fair
+    /// coupon. A fixed coupon retains Actual/360; a floating coupon retains EURIBOR12m.
+    ///
+    /// # Errors
+    /// Propagates loan construction and valuation errors, or a missing price result.
+    fn reprice_fair_loan(
+        builder: MakeLoan<Recorded>,
+        pricer: &LoanPricer,
+        context: &impl MarketDataProvider,
+        fair: f64,
+        amortization_rate: f64,
+        floating: bool,
+    ) -> Result<f64> {
+        let reference = context.evaluation_date();
+        let coupon = if floating {
+            CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)
+        } else {
+            fixed_mortgage_coupon(reference, fair)
+        };
+        let par = LoanTrade::new(
+            builder
+                .with_coupons(vec![coupon])
+                .with_initial_amortization_rate(amortization_rate)
+                .build()?,
+            reference,
+            Side::LongReceive,
+        );
+        evaluate_loan_receipt_present_value(pricer, &par, context)
+    }
+
+    fn fair_rate_check(
+        context: &PricingContext,
+        floating: bool,
+        rebuild: bool,
+    ) -> Result<(f64, f64)> {
+        let reference = context.evaluation_date();
+        let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
+        let (builder, original_rate) = if floating {
+            (floating_mortgage_terms(reference)?, 0.05)
+        } else {
+            (default_loan_terms(reference, "FIXED")?, 0.06)
+        };
+        let trade = LoanTrade::new(builder.clone().build()?, reference, Side::LongReceive);
+        let fair = par_rate(&pricer, &trade, context)?;
+        let amortization_rate = if rebuild {
+            if floating {
+                0.04 + fair
+            } else {
+                fair
+            }
+        } else {
+            original_rate
+        };
+        let pv = reprice_fair_loan(builder, &pricer, context, fair, amortization_rate, floating)?;
+        Ok((fair, pv))
+    }
+
     /// Reprices fixed Actual/360 coupons and floating spreads to par under both schedule policies.
     #[test]
     fn fair_rate_repricing_preserves_conventions_and_returns_par() -> ExampleResult<()> {
@@ -503,6 +484,33 @@ mod tests {
         Ok(())
     }
 
+    /// Check the largest quote derivative with two independent market revaluations.
+    fn quote_risk_check(
+        context: &PricingContext,
+        trade: &LoanTrade<Recorded>,
+    ) -> Result<(String, f64, f64)> {
+        let pricer = estr_loan_pricer();
+        let risk = pricer.evaluate(trade, &[Request::Sensitivities], context)?;
+        let risk = risk
+            .sensitivities()
+            .ok_or_else(|| QSError::ValueNotSetErr("Risk".into()))?;
+        let (pillar, derivative) = risk
+            .instrument_keys()
+            .iter()
+            .zip(risk.exposure())
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .ok_or_else(|| QSError::ValueNotSetErr("Risk pillar".into()))?;
+        let bump = 1e-5;
+        let up_scenario = Scenario::new(vec![Shock::new(pillar, bump, ScenarioType::Absolute)]);
+        let down_scenario = Scenario::new(vec![Shock::new(pillar, -bump, ScenarioType::Absolute)]);
+        let up = up_scenario.apply(context)?;
+        let down = down_scenario.apply(context)?;
+        let finite_difference = (evaluate_loan_receipt_present_value(&pricer, trade, &up)?
+            - evaluate_loan_receipt_present_value(&pricer, trade, &down)?)
+            / (2.0 * bump);
+        Ok((pillar.clone(), *derivative, finite_difference))
+    }
+
     /// Compares the largest reported mortgage sensitivity with a complete market revaluation.
     #[test]
     fn mortgage_quote_sensitivity_matches_central_revaluation() -> ExampleResult<()> {
@@ -515,7 +523,7 @@ mod tests {
         );
         let (pillar, derivative, finite_difference) = quote_risk_check(&context, &trade)?;
         assert!(
-            (finite_difference - derivative).abs() < 0.1 + derivative.abs() * 1e-3,
+            (finite_difference - derivative).abs() < derivative.abs().mul_add(1e-3, 0.1),
             "{pillar}: AD {derivative}, central difference {finite_difference}"
         );
         Ok(())

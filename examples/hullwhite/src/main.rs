@@ -1,4 +1,4 @@
-//! Calibrate a one-factor short-rate model to SOFR caplets and check its paths.
+//! Calibrate a one-factor Hull–White model to SOFR caplets and plot short-rate paths.
 
 mod utils;
 
@@ -13,14 +13,25 @@ fn main() -> ExampleResult<()> {
         .simulation
         .calibration_quality()
         .ok_or("Missing calibration report")?;
-    let implied_vols = check_calibration(quality, &study.curve)?;
+    println!(
+        "SOFR on {} | {:?} | mean reversion {:.2} per year",
+        study.curve.reference_date(),
+        study.curve.day_counter(),
+        study.mean_reversion
+    );
+    print_caplets(quality);
+
+    // Each path contains one short rate for every observation date.
     let paths = study.simulation.simulation().borrow();
     let times = study.observation_times(paths.dates());
-    check_terminal_rates(&study, quality, &times, paths.path())?;
-
-    let initial_rate = initial_forward(&study.curve, 0.0)?;
+    println!(
+        "\n{} paths, {} observations per path",
+        paths.path().len(),
+        times.len()
+    );
+    let initial_rate = study.curve.instantaneous_forward_from_time(0.0)?;
     utils::plot_simulations(&times, paths.path(), initial_rate)?;
-    utils::plot_calibration_quality(quality, &implied_vols, &study.curve)?;
+    utils::plot_calibration(quality, &study.curve)?;
     println!("Saved hw_simulations.png and hw_calibration.png");
     Ok(())
 }
@@ -55,21 +66,10 @@ fn run_study() -> ExampleResult<Study> {
         return Err("Select a calibrated Hull-White model in simulation.json".into());
     };
     let mean_reversion = *alpha;
-    if config.market_index() != &MarketIndex::SOFR || mean_reversion <= 0.0 || config.n_paths() < 2
-    {
-        return Err("Use SOFR, positive mean reversion and at least two paths".into());
-    }
     let curve = market
         .discount_curve(&MarketIndex::SOFR)
         .ok_or("Missing SOFR curve")?
         .to_f64_term_structure(config.day_counter())?;
-    println!(
-        "SOFR on {} | mean reversion {mean_reversion} per year | {:?} | seed {}",
-        quotes.reference_date(),
-        config.day_counter(),
-        config.seed()
-    );
-
     // The builder calibrates once. Use that same fit for the report and the paths.
     let simulation = SimulationBuilder::new(vec![config])
         .build(&market, &quotes, &FixingStore::default(), Level::Mid)?
@@ -82,138 +82,142 @@ fn run_study() -> ExampleResult<Study> {
     })
 }
 
-/// Each calibration instrument has its own ATM strike. These are individual
-/// three-month caplets, with gaps between expiries and no common cap strike.
-fn check_calibration(
-    quality: &HullWhiteCalibrationQuality,
-    curve: &DiscountTermStructure<f64>,
-) -> ExampleResult<Vec<f64>> {
-    if quality.records.is_empty() {
-        return Err("The calibration basket contains no caplets".into());
+/// Each ATM caplet has its own forward strike and three-month accrual period.
+/// The report gives prices per unit of notional and rates in decimal units.
+fn print_caplets(quality: &HullWhiteCalibrationQuality) {
+    const NOTIONAL: f64 = 1_000_000.0;
+    println!("\nATM caplets | premium in USD per million");
+    println!("Expiry   Strike   Black vol   Equivalent sigma     Premium");
+    for record in &quality.records {
+        println!(
+            "{:>6} {:>7.3}% {:>10.3}% {:>17.6} {:>12.2}",
+            record.expiry.to_string(),
+            100.0 * record.effective_strike,
+            100.0 * record.market_vol,
+            record.calibrated_sigma,
+            NOTIONAL * record.schedule_price
+        );
     }
-    println!("\nATM caplets | rates and volatilities in decimals | premiums in USD per million");
-    println!(
-        "Expiry   Strike  Black quote  Implied Black  Flat sigma     Target   Schedule    Fit error    Schedule error"
-    );
-    quality
-        .records
-        .iter()
-        .map(|record| {
-            let implied = utils::implied_black_vol(record, curve)?;
-            let fit_error = record.model_price - record.market_price;
-            let schedule_error = record.schedule_price - record.market_price;
-            const NOTIONAL: f64 = 1_000_000.0;
-            println!(
-                "{:>6} {:>8.5} {:>12.6} {:>14.6} {:>11.7} {:>10.4} {:>10.4} {:>12.2e} {:>17.2e}",
-                record.expiry.to_string(),
-                record.effective_strike,
-                record.market_vol,
-                implied,
-                record.calibrated_sigma,
-                NOTIONAL * record.market_price,
-                NOTIONAL * record.schedule_price,
-                NOTIONAL * fit_error,
-                NOTIONAL * schedule_error
-            );
-            // Both fits must recover the market price to one cent per million.
-            if !(fit_error.abs() <= 1e-8
-                && schedule_error.abs() <= 1e-8
-                && (implied - record.market_vol).abs() <= 1e-7)
-            {
-                return Err(format!("Caplet repricing failed at {}", record.expiry).into());
-            }
-            Ok(implied)
-        })
-        .collect()
-}
-
-fn initial_forward(curve: &DiscountTermStructure<f64>, time: f64) -> Result<f64> {
-    let discount = curve.discount_factor_from_time(time)?;
-    let next = curve.discount_factor_from_time(time + 1.0 / 365.0)?;
-    Ok(-365.0 * (next / discount).ln())
-}
-
-/// Recover each interval's variance from successive constant-volatility fits.
-/// A segment [start, end] contributes sigma² times the integral of each
-/// Gaussian kernel up to the observation date, capped at the horizon.
-fn terminal_moments(
-    quality: &HullWhiteCalibrationQuality,
-    alpha: f64,
-    horizon: f64,
-) -> ExampleResult<(f64, f64)> {
-    let loading = |years: f64| -(-alpha * years).exp_m1() / alpha;
-    let weight = |years: f64| -(-2.0 * alpha * years).exp_m1() / (2.0 * alpha);
-    let mut previous_variance = 0.0;
-    let mut start = 0.0;
-    let mut shift = 0.0;
-    let mut variance = 0.0;
-    for (index, record) in quality.records.iter().enumerate() {
-        let duration = record.t - start;
-        let target = record.calibrated_sigma.powi(2) * weight(record.t);
-        let carried = previous_variance * (-2.0 * alpha * duration).exp();
-        let sigma_squared = (target - carried) / weight(duration);
-        if duration <= 0.0 || !sigma_squared.is_finite() || sigma_squared < 0.0 {
-            return Err(format!("Invalid incremental variance at {}", record.expiry).into());
-        }
-        // Extrapolate the last interval's volatility beyond the final expiry.
-        let end = if index + 1 == quality.records.len() {
-            horizon
-        } else {
-            horizon.min(record.t)
-        };
-        let remaining = horizon - end;
-        variance += sigma_squared * (weight(horizon - start) - weight(remaining));
-        shift +=
-            0.5 * sigma_squared * (loading(horizon - start).powi(2) - loading(remaining).powi(2));
-        if end >= horizon {
-            break;
-        }
-        start = record.t;
-        previous_variance = target;
-    }
-    Ok((shift, variance))
-}
-
-fn check_terminal_rates(
-    study: &Study,
-    quality: &HullWhiteCalibrationQuality,
-    times: &[f64],
-    paths: &[Vec<Recorded>],
-) -> ExampleResult<()> {
-    let &horizon = times.last().ok_or("Empty date grid")?;
-    if paths.len() < 2 || paths.iter().any(|path| path.len() != times.len()) {
-        return Err("The path matrix does not match the date grid".into());
-    }
-    let (shift, variance) = terminal_moments(quality, study.mean_reversion, horizon)?;
-    let expected = initial_forward(&study.curve, horizon)? + shift;
-    let terminal_rates = paths.iter().map(|path| path[times.len() - 1].value());
-    let count = paths.len() as f64;
-    let mean = terminal_rates.clone().sum::<f64>() / count;
-    let sample_variance = terminal_rates
-        .map(|rate| (rate - mean).powi(2))
-        .sum::<f64>()
-        / (count - 1.0);
-    println!(
-        "\n{} paths, {} observations per path, {horizon:.4} years",
-        paths.len(),
-        times.len()
-    );
-    println!("Terminal mean     sample {mean:.8}   analytical {expected:.8}");
-    println!("Terminal variance sample {sample_variance:.8}   analytical {variance:.8}");
-    // Gaussian standard errors provide a sampling check for the supplied seed.
-    let mean_error = (variance / count).sqrt();
-    let variance_error = variance * (2.0 / (count - 1.0)).sqrt();
-    if !((mean - expected).abs() <= 5.0 * mean_error
-        && (sample_variance - variance).abs() <= 5.0 * variance_error)
-    {
-        return Err("Terminal moments differ by more than five standard errors".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quantsupport::models::utils::black_call;
+
+    /// Invert the caplet premium from the final volatility schedule. Strip the
+    /// accrual fraction and the payment discount factor before using Black's formula.
+    fn implied_black_vol(
+        record: &HullWhiteCalibrationRecord,
+        curve: &DiscountTermStructure<f64>,
+    ) -> ExampleResult<f64> {
+        let accrual = record.big_t - record.t;
+        let discount = curve.discount_factor_from_time(record.big_t)?;
+        let target = record.schedule_price / (discount * accrual);
+        let price = |volatility| {
+            black_call(
+                record.forward_rate,
+                record.effective_strike,
+                volatility,
+                record.t,
+            )
+        };
+        let (mut lower, mut upper) = (1e-7, 5.0);
+        if !(price(lower)? <= target && target <= price(upper)?) {
+            return Err(format!("Black volatility out of range at {}", record.expiry).into());
+        }
+        for _ in 0..60 {
+            let midpoint = 0.5 * (lower + upper);
+            if price(midpoint)? < target {
+                lower = midpoint;
+            } else {
+                upper = midpoint;
+            }
+        }
+        Ok(0.5 * (lower + upper))
+    }
+
+    // Estimate the right derivative of log discount over one Actual/365 day.
+    fn initial_forward(curve: &DiscountTermStructure<f64>, time: f64) -> Result<f64> {
+        let discount = curve.discount_factor_from_time(time)?;
+        let next = curve.discount_factor_from_time(time + 1.0 / 365.0)?;
+        Ok(-365.0 * (next / discount).ln())
+    }
+
+    /// Recover each interval's variance from successive constant-volatility fits.
+    /// A segment [start, end] contributes sigma² times the integral of each
+    /// Gaussian kernel up to the observation date, capped at the horizon.
+    fn terminal_moments(
+        quality: &HullWhiteCalibrationQuality,
+        alpha: f64,
+        horizon: f64,
+    ) -> ExampleResult<(f64, f64)> {
+        let loading = |years: f64| -(-alpha * years).exp_m1() / alpha;
+        let weight = |years: f64| -(-2.0 * alpha * years).exp_m1() / (2.0 * alpha);
+        let mut previous_variance = 0.0;
+        let mut start = 0.0;
+        let mut shift = 0.0;
+        let mut variance = 0.0;
+        for (index, record) in quality.records.iter().enumerate() {
+            let duration = record.t - start;
+            let target = record.calibrated_sigma.powi(2) * weight(record.t);
+            let carried = previous_variance * (-2.0 * alpha * duration).exp();
+            let sigma_squared = (target - carried) / weight(duration);
+            if duration <= 0.0 || !sigma_squared.is_finite() || sigma_squared < 0.0 {
+                return Err(format!("Invalid incremental variance at {}", record.expiry).into());
+            }
+            // Extrapolate the last interval's volatility beyond the final expiry.
+            let end = if index + 1 == quality.records.len() {
+                horizon
+            } else {
+                horizon.min(record.t)
+            };
+            let remaining = horizon - end;
+            variance += sigma_squared * (weight(horizon - start) - weight(remaining));
+            shift += 0.5
+                * sigma_squared
+                * (loading(horizon - start).powi(2) - loading(remaining).powi(2));
+            if end >= horizon {
+                break;
+            }
+            start = record.t;
+            previous_variance = target;
+        }
+        Ok((shift, variance))
+    }
+
+    fn check_terminal_rates(
+        study: &Study,
+        quality: &HullWhiteCalibrationQuality,
+        times: &[f64],
+        paths: &[Vec<Recorded>],
+    ) -> ExampleResult<()> {
+        let &horizon = times.last().ok_or("Empty date grid")?;
+        if paths.len() < 2 || paths.iter().any(|path| path.len() != times.len()) {
+            return Err("The path matrix does not match the date grid".into());
+        }
+        let (shift, variance) = terminal_moments(quality, study.mean_reversion, horizon)?;
+        let expected = initial_forward(&study.curve, horizon)? + shift;
+        let terminal_rates = paths.iter().map(|path| path[times.len() - 1].value());
+        let count = f64::from(u32::try_from(paths.len())?);
+        let mean = terminal_rates.clone().sum::<f64>() / count;
+        let sample_variance = terminal_rates
+            .map(|rate| (rate - mean).powi(2))
+            .sum::<f64>()
+            / (count - 1.0);
+        // Gaussian standard errors provide a sampling check for the supplied seed.
+        let mean_error = (variance / count).sqrt();
+        let variance_error = variance * (2.0 / (count - 1.0)).sqrt();
+        assert!(
+            (mean - expected).abs() <= 5.0 * mean_error,
+            "Terminal mean {mean} vs analytical {expected}"
+        );
+        assert!(
+            (sample_variance - variance).abs() <= 5.0 * variance_error,
+            "Terminal variance {sample_variance} vs analytical {variance}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn supplied_caplets_reprice_and_paths_recover_the_terminal_moments() -> ExampleResult<()> {
@@ -222,7 +226,26 @@ mod tests {
             .simulation
             .calibration_quality()
             .ok_or("Missing fit")?;
-        assert_eq!(check_calibration(quality, &study.curve)?.len(), 9);
+        assert_eq!(quality.records.len(), 9);
+        for record in &quality.records {
+            // One cent per million of notional for each caplet under both fits.
+            assert!(
+                (record.model_price - record.market_price).abs() <= 1e-8,
+                "Constant volatility price at {}",
+                record.expiry
+            );
+            assert!(
+                (record.schedule_price - record.market_price).abs() <= 1e-8,
+                "Volatility schedule price at {}",
+                record.expiry
+            );
+            let implied = implied_black_vol(record, &study.curve)?;
+            assert!(
+                (implied - record.market_vol).abs() <= 1e-7,
+                "Implied Black volatility at {}",
+                record.expiry
+            );
+        }
         let paths = study.simulation.simulation().borrow();
         let times = study.observation_times(paths.dates());
         check_terminal_rates(&study, quality, &times, paths.path())

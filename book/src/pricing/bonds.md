@@ -411,7 +411,7 @@ Runnable examples:
 - `cargo run -p valuation-bonds`
   prices the same mixed-coupon bond with both engines.
 - `cargo run --manifest-path examples/scripting/Cargo.toml --bin stepped-coupon-bond`
-  compares the tree engine with an equivalent deterministic script.
+  models coupon payments and exercise dates in a deterministic script.
 
 ### Calibrated parameters
 

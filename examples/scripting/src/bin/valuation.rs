@@ -1,48 +1,12 @@
-//! Verify swap NPV and derivatives with respect to the SOFR discount factors.
+//! Price four scripted SOFR swap payments and report discount-factor risk.
 use std::collections::BTreeMap;
 
 use quantsupport::prelude::*;
-use scripting_examples::{
-    checked_difference, compare_sensitivities, discount_curve, native_swap, pricing_context,
-    reference_date,
-};
+use scripting_examples::{discount_curve, reference_date, scripted_swap_events};
 
 struct SwapValuation {
     npv: f64,
     sensitivities: BTreeMap<String, f64>,
-}
-
-fn native_valuation(curve: &DiscountTermStructure<Recorded>) -> Result<SwapValuation> {
-    let native_trade: SwapTrade<Recorded> = native_swap()?.into();
-    let native_results = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new()
-        .evaluate(
-            &native_trade,
-            &[Request::Value, Request::Sensitivities],
-            &pricing_context(curve),
-        )?;
-    let native_npv = native_results
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("native swap NPV".to_string()))?;
-    let native_sensitivities = native_results
-        .sensitivities()
-        .ok_or_else(|| QSError::ValueNotSetErr("native swap sensitivities".to_string()))?;
-
-    let labels = native_sensitivities.instrument_keys();
-    let amounts = native_sensitivities.exposure();
-    let sensitivities: BTreeMap<_, _> = labels
-        .iter()
-        .cloned()
-        .zip(amounts.iter().copied())
-        .collect();
-    if labels.len() != amounts.len() || sensitivities.len() != labels.len() {
-        return Err(QSError::InvalidValueErr(
-            "Missing or duplicate native curve pillars".into(),
-        ));
-    }
-    Ok(SwapValuation {
-        npv: native_npv,
-        sensitivities,
-    })
 }
 
 /// At zero volatility a single path reproduces deterministic forward rates.
@@ -62,7 +26,7 @@ fn scripted_valuation(curve: &mut DiscountTermStructure<Recorded>) -> Result<Swa
     model.add_curve_model(MarketIndex::SOFR, rate_model);
 
     let script = ScriptEngine::new(
-        scripting_examples::scripted_swap_events()?,
+        scripted_swap_events()?,
         reference_date(),
         Currency::USD,
         MarketIndex::SOFR,
@@ -90,12 +54,62 @@ fn scripted_valuation(curve: &mut DiscountTermStructure<Recorded>) -> Result<Swa
 
 fn main() -> Result<()> {
     let mut curve = discount_curve()?;
-    let native = native_valuation(&curve)?;
-    let scripted = scripted_valuation(&mut curve)?;
-    let difference = checked_difference("Swap NPV (USD)", native.npv, scripted.npv, 1.0e-8)?;
-    println!("Native swap NPV (USD)   {:.8}", native.npv);
-    println!("Scripted swap NPV (USD) {:.8}", scripted.npv);
-    println!("Absolute difference     {difference:.3e}");
-    println!("\nDiscount-factor sensitivities (USD per unit)");
-    compare_sensitivities(&native.sensitivities, &scripted.sensitivities, 1.0e-6)
+    let result = scripted_valuation(&mut curve)?;
+    println!("Receive-fixed SOFR swap NPV: USD {:.2}", result.npv);
+    println!("Discount-factor sensitivities (USD per unit)");
+    for (pillar, derivative) in result.sensitivities {
+        println!("  {pillar:<12} {derivative:>16.4}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scripting_examples::{
+        pricing_context,
+        test_support::{checked_difference, compare_sensitivities, native_swap},
+    };
+
+    fn native_valuation(curve: &DiscountTermStructure<Recorded>) -> Result<SwapValuation> {
+        let native_trade: SwapTrade<Recorded> = native_swap()?.into();
+        let native_results = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new()
+            .evaluate(
+                &native_trade,
+                &[Request::Value, Request::Sensitivities],
+                &pricing_context(curve),
+            )?;
+        let native_npv = native_results
+            .price()
+            .ok_or_else(|| QSError::ValueNotSetErr("native swap NPV".to_string()))?;
+        let native_sensitivities = native_results
+            .sensitivities()
+            .ok_or_else(|| QSError::ValueNotSetErr("native swap sensitivities".to_string()))?;
+
+        let labels = native_sensitivities.instrument_keys();
+        let amounts = native_sensitivities.exposure();
+        let sensitivities: BTreeMap<_, _> = labels
+            .iter()
+            .cloned()
+            .zip(amounts.iter().copied())
+            .collect();
+        if labels.len() != amounts.len() || sensitivities.len() != labels.len() {
+            return Err(QSError::InvalidValueErr(
+                "Missing or duplicate native curve pillars".into(),
+            ));
+        }
+        Ok(SwapValuation {
+            npv: native_npv,
+            sensitivities,
+        })
+    }
+
+    #[test]
+    fn zero_volatility_script_matches_swap_price_and_discount_factor_risk() -> Result<()> {
+        let mut curve = discount_curve()?;
+        let native = native_valuation(&curve)?;
+        let scripted = scripted_valuation(&mut curve)?;
+        checked_difference("Swap NPV (USD)", native.npv, scripted.npv, 1.0e-8)?;
+        compare_sensitivities(&native.sensitivities, &scripted.sensitivities, 1.0e-6)
+    }
 }

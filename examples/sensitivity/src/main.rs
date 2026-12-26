@@ -86,12 +86,10 @@ fn price_cross_currency_swap(
     )
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-    let context = load_market(&data_dir)?;
+/// Value three single-currency swaps and one cross-currency swap under USD collateral.
+fn price_swaps(context: &PricingContext) -> Result<Vec<ProductOutput>> {
     let reference_date = context.evaluation_date();
-    println!("Reference date: {reference_date}");
-    let start = reference_date + Period::from_str("2D")?; // Two calendar days for this fixture.
+    let start = reference_date + Period::from_str("2D")?;
     let maturity = start + Period::from_str("5Y")?;
     let swaps = [
         SwapTerms {
@@ -121,9 +119,19 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     ];
     let mut products = Vec::new();
     for terms in swaps {
-        products.push(price_swap(&context, start, maturity, terms)?);
+        products.push(price_swap(context, start, maturity, terms)?);
     }
-    products.push(price_cross_currency_swap(&context, start, maturity)?);
+    products.push(price_cross_currency_swap(context, start, maturity)?);
+
+    Ok(products)
+}
+
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let context = load_market(&data_dir)?;
+    let reference_date = context.evaluation_date();
+    println!("Reference date: {reference_date}");
+    let products = price_swaps(&context)?;
 
     let mut curves = Vec::new();
     for (index, element) in context.constructed_elements().discount_curves() {
@@ -142,15 +150,29 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    /// The two floating legs pay quarterly with a 50 bp spread on the CLP receipts.
-    #[test]
-    fn cross_currency_cashflows_include_resolved_fixings_and_signed_coupon_amounts(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let context = load_market(&data_dir)?;
-        let start = context.evaluation_date() + Period::from_str("2D")?;
-        let maturity = start + Period::from_str("5Y")?;
-        let swap = price_cross_currency_swap(&context, start, maturity)?;
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn check_discounted_payments(product: &ProductOutput) -> TestResult {
+        let mut discounted_usd = 0.0;
+        for payment in &product.cashflows {
+            let local_pv = payment.amount * payment.discount_factor;
+            discounted_usd += match payment.currency.as_str() {
+                "USD" => local_pv,
+                "CLP" => local_pv / CLP_PER_USD,
+                currency => return Err(format!("Missing USD conversion for {currency}").into()),
+            };
+        }
+        assert!(
+            (discounted_usd - product.npv).abs() <= 0.01,
+            "{}: discounted payments {discounted_usd} USD differ from NPV {} USD",
+            product.label,
+            product.npv
+        );
+
+        Ok(())
+    }
+
+    fn check_cross_currency_coupons(swap: &ProductOutput) -> TestResult {
         for (currency, direction, spread) in [("CLP", 1.0, 0.005), ("USD", -1.0, 0.0)] {
             let coupons = swap.cashflows.iter().filter(|row| {
                 row.currency == currency && row.cashflow_type == "FloatingRateCoupon"
@@ -171,5 +193,27 @@ mod tests {
             assert_eq!(count, 20, "{currency} quarterly payments");
         }
         Ok(())
+    }
+
+    #[test]
+    fn swap_values_match_discounted_payments_and_signed_cross_currency_coupons() -> TestResult {
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let context = load_market(&data_dir)?;
+        let products = price_swaps(&context)?;
+        for product in &products {
+            check_discounted_payments(product)?;
+        }
+        let swap = products
+            .iter()
+            .find(|product| {
+                ["CLP", "USD"].iter().all(|currency| {
+                    product
+                        .cashflows
+                        .iter()
+                        .any(|payment| payment.currency == *currency)
+                })
+            })
+            .ok_or("missing USD/CLP swap")?;
+        check_cross_currency_coupons(swap)
     }
 }
