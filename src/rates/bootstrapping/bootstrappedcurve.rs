@@ -6,7 +6,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     math::interpolation::interpolator::{Interpolate, Interpolator},
     rates::{
-        interestrate::{InterestRate, RateDefinition},
+        interestrate::RateDefinition,
         yieldtermstructure::{
             interestratestermstructure::InterestRatesTermStructure,
             zeroratetermstructure::ZeroRateTermStructure,
@@ -337,18 +337,12 @@ impl BootstrappedCurve {
     ) -> Result<f64> {
         let discount_factor_to_start = self.discount_factor(start_date)?;
         let discount_factor_to_end = self.discount_factor(end_date)?;
-        let comp_factor = discount_factor_to_start / discount_factor_to_end;
-        let day_counter = rate_definition.day_counter();
-        let tenor = day_counter.year_fraction(start_date, end_date);
-
-        Ok(InterestRate::<f64>::implied_rate(
-            comp_factor,
-            day_counter,
-            rate_definition.compounding(),
-            rate_definition.frequency(),
-            tenor,
-        )?
-        .rate())
+        rate_definition.forward_from_discounts(
+            start_date,
+            end_date,
+            discount_factor_to_start,
+            discount_factor_to_end,
+        )
     }
 }
 

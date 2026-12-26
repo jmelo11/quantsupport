@@ -36,11 +36,48 @@ use crate::{
     },
 };
 
+/// The numerical factorizer clamps negative pivots, so verify reconstruction
+/// against both triangles, including singular positive semidefinite inputs.
+fn checked_cholesky(
+    matrix: &[Vec<f64>],
+    factors: usize,
+) -> std::result::Result<Matrix<f64>, &'static str> {
+    if matrix.len() != factors || matrix.iter().any(|row| row.len() != factors) {
+        return Err("correlation matrix dimension must equal the LGM factor count");
+    }
+    let lower = cholesky(matrix);
+    for (row_index, row) in matrix.iter().enumerate() {
+        for (column, &entry) in row.iter().enumerate() {
+            let reconstructed = lower[row_index]
+                .iter()
+                .zip(&lower[column])
+                .map(|(left, right)| left * right)
+                .sum::<f64>();
+            if !(-1.0..=1.0).contains(&entry)
+                || (row_index == column && (entry - 1.0).abs() > 1e-12)
+                || !reconstructed.is_finite()
+                || (reconstructed - entry).abs() > 1e-12
+            {
+                return Err("expected a symmetric positive semidefinite correlation matrix with unit diagonal");
+            }
+        }
+    }
+    Ok(lower)
+}
+
 /// Cached simulation state: Gaussian factors and FX spots keyed by date.
 #[derive(Default)]
 struct LgmMarketModelState {
     rates: HashMap<MarketIndex, HashMap<Date, f64>>,
     fx: HashMap<Currency, HashMap<Date, f64>>,
+}
+
+/// Operation indices for one step in the prepared path program.
+struct PlannedState {
+    rates: Vec<usize>,
+    fx: HashMap<Currency, usize>,
+    equities: HashMap<String, usize>,
+    one: usize,
 }
 
 /// Path generator for an LGM market expressed in one domestic currency.
@@ -135,9 +172,11 @@ struct LgmMarketModelState {
 ///
 /// With USD domestic, EUR foreign, and AAPL equity, the order is
 /// `[USD rate, EUR rate, EUR/USD spot, AAPL spot]`. For `F` foreign currencies
-/// and `E` equities, the matrix dimension is `1 + 2 * F + E`. An omitted
-/// matrix produces an identity correlation matrix. Derived curves reuse their
-/// driver's factor.
+/// and `E` equities, the matrix dimension is `1 + 2 * F + E`. Without a
+/// matrix each FX shock loads on the domestic rate shock with its configured
+/// correlation and has an independent residual. Two FX shocks then have
+/// correlation equal to the product of their loadings. Other factors are
+/// independent. Derived curves reuse their driver's factor.
 ///
 /// # Construction
 ///
@@ -200,7 +239,7 @@ pub struct LgmMarketModel<'a, T: Scalar> {
     path_rate_indices: Vec<MarketIndex>,
     path_fx_currencies: Vec<Currency>,
     path_equity_names: Vec<String>,
-    path_cholesky_l: Vec<Vec<f64>>,
+    path_cholesky_l: std::result::Result<Matrix<f64>, &'static str>,
     path_n_factors: usize,
     request_indices_by_step: Vec<Vec<usize>>,
     reference_date: Date,
@@ -252,7 +291,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
             path_rate_indices: Vec::new(),
             path_fx_currencies: Vec::new(),
             path_equity_names: Vec::new(),
-            path_cholesky_l: Vec::new(),
+            path_cholesky_l: Err("LGM path layout has not been configured"),
             path_n_factors: 0,
             request_indices_by_step: Vec::new(),
             reference_date,
@@ -290,16 +329,13 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// Rows and columns follow the ordering documented under
     /// [`LgmMarketModel`]'s **Correlation matrix** section. The matrix is square
     /// and symmetric positive semidefinite, with unit diagonal and entries in
-    /// `[-1, 1]`. [`LgmFxModel`] and [`LgmEquityModel`] use the corresponding
-    /// rate/spot entries when calculating measure-change drifts.
-    ///
-    /// The matrix is decomposed when the path layout is rebuilt after models
-    /// or evaluation dates are registered.
-    /// These matrix requirements are not validated; dimension mismatches can
-    /// panic and invalid covariance inputs need not produce valid correlations.
+    /// `[-1, 1]`. An explicit matrix overrides the FX components' domestic
+    /// correlations for both drift and shocks. Invalid matrices are reported
+    /// by path preparation and generation, after all factors are registered.
     #[must_use]
     pub fn with_correlation_matrix(mut self, corr: Matrix<f64>) -> Self {
         self.correlation_matrix = Some(corr);
+        self.rebuild_path_layout();
         self
     }
 
@@ -422,9 +458,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// The method derives `path_times` from `dates`, starting with time zero,
     /// and refreshes the ordered rate, FX, and equity factor lists returned by
     /// [`Self::build_factor_ordering`]. It then sets `path_n_factors` and
-    /// computes the Cholesky factor used to correlate path increments. An
-    /// identity matrix supplies independent factors when no correlation matrix
-    /// is configured.
+    /// computes the Cholesky factor used to correlate path increments.
     ///
     /// The resulting caches satisfy these invariants:
     ///
@@ -432,7 +466,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// - `path_times[0] == 0.0`;
     /// - `path_n_factors` equals the combined number of cached rate, FX, and
     ///   equity factors;
-    /// - `path_cholesky_l` has one row and column per factor.
+    /// - valid `path_cholesky_l` has one row and column per factor.
     ///
     /// Rebuilding the path layout also rebuilds the request-to-date mapping
     /// because changes to the simulation dates affect both caches.
@@ -452,17 +486,44 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
         self.path_n_factors = self.path_rate_indices.len()
             + self.path_fx_currencies.len()
             + self.path_equity_names.len();
-        self.path_cholesky_l = self.correlation_matrix.as_ref().map_or_else(
-            || {
-                let mut identity = vec![vec![0.0; self.path_n_factors]; self.path_n_factors];
-                for (index, row) in identity.iter_mut().enumerate() {
-                    row[index] = 1.0;
-                }
-                identity
-            },
-            |correlation| cholesky(correlation),
-        );
+        self.path_cholesky_l = self.factor_loadings();
         self.rebuild_request_layout();
+    }
+
+    /// Cache configuration failures until the final factor set is known.
+    fn factor_loadings(&mut self) -> std::result::Result<Matrix<f64>, &'static str> {
+        let factor_count = self.path_n_factors;
+        let fx_offset = self.path_rate_indices.len();
+        if let Some(matrix) = &self.correlation_matrix {
+            let loadings = checked_cholesky(matrix, factor_count)?;
+            for (position, currency) in self.path_fx_currencies.iter().enumerate() {
+                if let Some(model) = self.fx_models.get_mut(currency) {
+                    model.rho_zx_dom_fx = T::scalar(matrix[fx_offset + position][0]);
+                }
+            }
+            return Ok(loadings);
+        }
+
+        let mut loadings = vec![vec![0.0; factor_count]; factor_count];
+        for (index, row) in loadings.iter_mut().enumerate() {
+            row[index] = 1.0;
+        }
+        for (position, currency) in self.path_fx_currencies.iter().enumerate() {
+            let correlation = self.fx_models[currency].rho_zx_dom_fx.value();
+            if !(-1.0..=1.0).contains(&correlation) {
+                return Err("domestic rate/FX correlation must be in [-1, 1]");
+            }
+            let factor = fx_offset + position;
+            loadings[factor][0] = correlation;
+            loadings[factor][factor] = (-correlation).mul_add(correlation, 1.0).sqrt();
+        }
+        Ok(loadings)
+    }
+
+    fn path_loadings(&self) -> Result<&Matrix<f64>> {
+        self.path_cholesky_l
+            .as_ref()
+            .map_err(|detail| QSError::InvalidValueErr((*detail).into()))
     }
 
     /// Rebuilds the request indices evaluated at each simulation date.
@@ -577,17 +638,17 @@ unsafe impl<T: Scalar> Send for LgmPathContext<'_, T> {}
 
 impl<'a, T: Scalar> LgmPathContext<'a, T> {
     /// Prepares a path generator with the model factor layout and precomputed correlation data.
-    fn new(model: &'a LgmMarketModel<'a, T>) -> Self {
-        Self {
+    fn new(model: &'a LgmMarketModel<'a, T>) -> Result<Self> {
+        Ok(Self {
             model,
             times: &model.path_times,
             rate_indices: &model.path_rate_indices,
             fx_currencies: &model.path_fx_currencies,
             equity_names: &model.path_equity_names,
-            cholesky_l: &model.path_cholesky_l,
+            cholesky_l: model.path_loadings()?,
             n_factors: model.path_n_factors,
             request_indices_by_step: &model.request_indices_by_step,
-        }
+        })
     }
 
     /// Transforms Sobol normal samples into correlated Brownian increments for one time step.
@@ -778,12 +839,13 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
             }
 
             if let Some(fx_request) = &request.fx_request {
-                let base = fx_request.base();
-                response.fx_rates = if base == self.model.domestic_currency {
-                    Some(T::one())
-                } else {
-                    Some(fx_spots.get(&base).copied().unwrap_or_else(T::one))
-                };
+                response.fx_rates = Some(self.model.fx_conversion(
+                    fx_request,
+                    evaluation_date,
+                    T::one(),
+                    |currency| fx_spots.get(&currency).copied(),
+                    T::div_val,
+                )?);
             }
 
             if let Some(discount_request) = &request.discount_request {
@@ -928,7 +990,6 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
     ///
     /// # Errors
     /// Rejects empty layouts and propagates model/curve resolution errors.
-    #[allow(clippy::too_many_lines)] // Keep state evolution and response ordering aligned with the model.
     pub fn prepare_path_plan(&self) -> Result<MarketPathPlan<T>> {
         if self.dates.is_empty() || self.path_rate_indices.is_empty() {
             return Err(QSError::InvalidValueErr(
@@ -940,14 +1001,25 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
             .windows(2)
             .map(|times| (times[1] - times[0]).sqrt())
             .collect();
-        let mut plan = MarketPathPlan::new(roots, self.path_cholesky_l.clone(), self.seed);
+        let mut plan = MarketPathPlan::new(roots, self.path_loadings()?.clone(), self.seed);
+        let mut state = self.initial_plan_state(&mut plan);
+        let mut fx_history = Vec::with_capacity(self.dates.len());
+        let mut equity_history = Vec::with_capacity(self.dates.len());
+        for step in 0..self.dates.len() {
+            self.plan_market_step(&mut plan, &mut state, step)?;
+            fx_history.push(state.fx.clone());
+            equity_history.push(state.equities.clone());
+            self.plan_responses(&mut plan, &state, step)?;
+        }
+        self.plan_spot_observations(&mut plan, &fx_history, &equity_history);
+        Ok(plan)
+    }
+
+    fn initial_plan_state(&self, plan: &mut MarketPathPlan<T>) -> PlannedState {
         let zero = plan.operation(Op::Constant(0.0));
         let one = plan.operation(Op::Constant(1.0));
-        let rate_indices = &self.path_rate_indices;
-        let rate_count = rate_indices.len();
-        let domestic = &self.curve_models[&rate_indices[0]];
-        let mut rates = vec![zero; rate_count];
-        let mut fx: HashMap<_, _> = self
+        let rates = vec![zero; self.path_rate_indices.len()];
+        let fx: HashMap<_, _> = self
             .path_fx_currencies
             .iter()
             .map(|currency| {
@@ -957,7 +1029,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                 )
             })
             .collect();
-        let mut equities: HashMap<_, _> = self
+        let equities: HashMap<_, _> = self
             .path_equity_names
             .iter()
             .map(|name| {
@@ -967,196 +1039,278 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                 )
             })
             .collect();
-        let mut fx_history = Vec::new();
-        let mut equity_history = Vec::new();
-        for step in 0..self.dates.len() {
-            let time = self.path_times[step];
-            let next_time = self.path_times[step + 1];
-            let dt = next_time - time;
-            let length = plan.operation(Op::Constant(dt));
-            if dt > 1e-14 {
-                let alpha = plan.parameter(domestic.alpha(time));
-                let draw = plan.draw(step * self.path_n_factors);
-                let increment = plan.operation(Op::Mul(alpha, draw));
-                rates[0] = plan.operation(Op::Add(rates[0], increment));
-                for (foreign_position, currency) in self.path_fx_currencies.iter().enumerate() {
-                    let index = self.rate_index_for_currency(*currency).ok_or_else(|| {
-                        QSError::NotFoundErr(format!("Rate index for {currency}"))
-                    })?;
-                    let position = rate_indices
-                        .iter()
-                        .position(|i| *i == index)
-                        .ok_or_else(|| QSError::NotFoundErr(format!("Rate factor for {index}")))?;
-                    let fx_position = rate_count + foreign_position;
-                    let rate_model = &self.curve_models[&index];
-                    let fx_model = &self.fx_models[currency];
-                    let (rate_correlation, fx_correlation) = self
-                        .correlation_matrix
-                        .as_ref()
-                        .map_or((0.0, 0.0), |matrix| {
-                            (matrix[position][0], matrix[position][fx_position])
-                        });
-                    // Preserve the existing engine's frozen FX-volatility input to foreign drift.
-                    let gamma = plan.parameter(rate_model.gamma_under_domestic_measure(
-                        time,
-                        domestic,
-                        fx_model.fx_vol().value(),
-                        fx_correlation,
-                        rate_correlation,
-                    ));
-                    let drift = plan.operation(Op::Mul(gamma, length));
-                    let drifted = plan.operation(Op::Add(rates[position], drift));
-                    let alpha = plan.parameter(rate_model.alpha(time));
-                    let draw = plan.draw(step * self.path_n_factors + position);
-                    let increment = plan.operation(Op::Mul(alpha, draw));
-                    rates[position] = plan.operation(Op::Add(drifted, increment));
-                    let base = plan.parameter(fx_model.log_fx_drift(time, T::zero(), T::zero())?);
-                    let (domestic_loading, foreign_loading) = fx_model.rate_state_loadings(time);
-                    let domestic_loading = plan.parameter(domestic_loading);
-                    let foreign_loading = plan.parameter(foreign_loading);
-                    let domestic_part = plan.operation(Op::Mul(domestic_loading, rates[0]));
-                    let foreign_part = plan.operation(Op::Mul(foreign_loading, rates[position]));
-                    let drift = plan.operation(Op::Add(base, domestic_part));
-                    let drift = plan.operation(Op::Sub(drift, foreign_part));
-                    let drift = plan.operation(Op::Mul(drift, length));
-                    let volatility = plan.parameter(fx_model.fx_vol());
-                    let draw = plan.draw(step * self.path_n_factors + fx_position);
-                    let diffusion = plan.operation(Op::Mul(volatility, draw));
-                    let exponent = plan.operation(Op::Add(drift, diffusion));
-                    let growth = plan.operation(Op::Exp(exponent));
-                    let spot = plan.operation(Op::Mul(fx[currency], growth));
-                    fx.insert(*currency, spot);
-                }
-                for (equity_position, name) in self.path_equity_names.iter().enumerate() {
-                    let model = &self.equity_models[name];
-                    let base = model
-                        .drift(time, T::zero())?
-                        .sub_val(T::scalar(0.5).mul_val(model.vol()).mul_val(model.vol()));
-                    let base = plan.parameter(base);
-                    let loading = plan.parameter(model.rate_state_loading(time));
-                    let rate = plan.operation(Op::Mul(loading, rates[0]));
-                    let drift = plan.operation(Op::Add(base, rate));
-                    let drift = plan.operation(Op::Mul(drift, length));
-                    let volatility = plan.parameter(model.vol());
-                    let draw = plan.draw(
-                        step * self.path_n_factors
-                            + rate_count
-                            + self.path_fx_currencies.len()
-                            + equity_position,
-                    );
-                    let diffusion = plan.operation(Op::Mul(volatility, draw));
-                    let exponent = plan.operation(Op::Add(drift, diffusion));
-                    let growth = plan.operation(Op::Exp(exponent));
-                    let spot = plan.operation(Op::Mul(equities[name], growth));
-                    equities.insert(name.clone(), spot);
-                }
+
+        PlannedState {
+            rates,
+            fx,
+            equities,
+            one,
+        }
+    }
+
+    fn plan_market_step(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        state: &mut PlannedState,
+        step: usize,
+    ) -> Result<()> {
+        let time = self.path_times[step];
+        let duration = self.path_times[step + 1] - time;
+        let time_step = plan.operation(Op::Constant(duration));
+        if duration <= 1e-14 {
+            return Ok(());
+        }
+        let domestic = &self.curve_models[&self.path_rate_indices[0]];
+        let alpha = plan.parameter(domestic.alpha(time));
+        let draw = plan.draw(step * self.path_n_factors);
+        let increment = plan.operation(Op::Mul(alpha, draw));
+        state.rates[0] = plan.operation(Op::Add(state.rates[0], increment));
+
+        self.plan_foreign_rates_and_fx(plan, state, step, time, time_step)?;
+        self.plan_equities(plan, state, step, time, time_step)
+    }
+
+    fn plan_foreign_rates_and_fx(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        state: &mut PlannedState,
+        step: usize,
+        time: f64,
+        time_step: usize,
+    ) -> Result<()> {
+        let domestic = &self.curve_models[&self.path_rate_indices[0]];
+        for (foreign_position, currency) in self.path_fx_currencies.iter().enumerate() {
+            let index = self
+                .rate_index_for_currency(*currency)
+                .ok_or_else(|| QSError::NotFoundErr(format!("Rate index for {currency}")))?;
+            let rate_position = self
+                .path_rate_indices
+                .iter()
+                .position(|candidate| *candidate == index)
+                .ok_or_else(|| QSError::NotFoundErr(format!("Rate factor for {index}")))?;
+            let fx_position = self.path_rate_indices.len() + foreign_position;
+            let rate_model = &self.curve_models[&index];
+            let fx_model = &self.fx_models[currency];
+            let (rate_correlation, fx_correlation) = self
+                .correlation_matrix
+                .as_ref()
+                .map_or((0.0, 0.0), |matrix| {
+                    (matrix[rate_position][0], matrix[rate_position][fx_position])
+                });
+            // Preserve the existing engine's frozen FX-volatility input to foreign drift.
+            let gamma = plan.parameter(rate_model.gamma_under_domestic_measure(
+                time,
+                domestic,
+                fx_model.fx_vol().value(),
+                fx_correlation,
+                rate_correlation,
+            ));
+            let drift = plan.operation(Op::Mul(gamma, time_step));
+            let drifted = plan.operation(Op::Add(state.rates[rate_position], drift));
+            let rate_volatility = plan.parameter(rate_model.alpha(time));
+            let draw = plan.draw(step * self.path_n_factors + rate_position);
+            let increment = plan.operation(Op::Mul(rate_volatility, draw));
+            state.rates[rate_position] = plan.operation(Op::Add(drifted, increment));
+            let base_fx_drift =
+                plan.parameter(fx_model.log_fx_drift(time, T::zero(), T::zero())?);
+            let (domestic_loading, foreign_loading) = fx_model.rate_state_loadings(time);
+            let domestic_loading = plan.parameter(domestic_loading);
+            let foreign_loading = plan.parameter(foreign_loading);
+            let domestic_part = plan.operation(Op::Mul(domestic_loading, state.rates[0]));
+            let foreign_part = plan.operation(Op::Mul(foreign_loading, state.rates[rate_position]));
+            let drift = plan.operation(Op::Add(base_fx_drift, domestic_part));
+            let drift = plan.operation(Op::Sub(drift, foreign_part));
+            let drift = plan.operation(Op::Mul(drift, time_step));
+            let volatility = plan.parameter(fx_model.fx_vol());
+            let draw = plan.draw(step * self.path_n_factors + fx_position);
+            let diffusion = plan.operation(Op::Mul(volatility, draw));
+            let exponent = plan.operation(Op::Add(drift, diffusion));
+            let growth = plan.operation(Op::Exp(exponent));
+            let spot = plan.operation(Op::Mul(state.fx[currency], growth));
+            state.fx.insert(*currency, spot);
+        }
+
+        Ok(())
+    }
+
+    fn plan_equities(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        state: &mut PlannedState,
+        step: usize,
+        time: f64,
+        time_step: usize,
+    ) -> Result<()> {
+        for (equity_position, name) in self.path_equity_names.iter().enumerate() {
+            let model = &self.equity_models[name];
+            let base_equity_drift = model
+                .drift(time, T::zero())?
+                .sub_val(T::scalar(0.5).mul_val(model.vol()).mul_val(model.vol()));
+            let base_equity_drift = plan.parameter(base_equity_drift);
+            let loading = plan.parameter(model.rate_state_loading(time));
+            let rate = plan.operation(Op::Mul(loading, state.rates[0]));
+            let drift = plan.operation(Op::Add(base_equity_drift, rate));
+            let drift = plan.operation(Op::Mul(drift, time_step));
+            let volatility = plan.parameter(model.vol());
+            let draw = plan.draw(
+                step * self.path_n_factors
+                    + self.path_rate_indices.len()
+                    + self.path_fx_currencies.len()
+                    + equity_position,
+            );
+            let diffusion = plan.operation(Op::Mul(volatility, draw));
+            let exponent = plan.operation(Op::Add(drift, diffusion));
+            let growth = plan.operation(Op::Exp(exponent));
+            let spot = plan.operation(Op::Mul(state.equities[name], growth));
+            state.equities.insert(name.clone(), spot);
+        }
+
+        Ok(())
+    }
+
+    fn plan_responses(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        state: &PlannedState,
+        step: usize,
+    ) -> Result<()> {
+        let domestic = &self.curve_models[&self.path_rate_indices[0]];
+        let next_time = self.path_times[step + 1];
+        let evaluation_date = self.dates[step];
+        let evaluation_time = self.time_from_date(evaluation_date);
+        let numeraire_base = plan.parameter(domestic.numeraire(next_time, T::zero())?);
+        let loading = plan.parameter(domestic.H(next_time));
+        let exponent = plan.operation(Op::Mul(loading, state.rates[0]));
+        let exponential = plan.operation(Op::Exp(exponent));
+        let numeraire = plan.operation(Op::Mul(numeraire_base, exponential));
+        let mut discounts = HashMap::new();
+        let mut responses = Vec::new();
+        for &request_index in &self.request_indices_by_step[step] {
+            let request = &self.requests[request_index];
+            let mut response = PathResponseLayout::default();
+            if !request.is_active_on(evaluation_date) {
+                responses.push(response);
+                continue;
             }
-            fx_history.push(fx.clone());
-            equity_history.push(equities.clone());
-            let evaluation_date = self.dates[step];
-            let evaluation_time = self.time_from_date(evaluation_date);
-            let numeraire_base = plan.parameter(domestic.numeraire(next_time, T::zero())?);
-            let loading = plan.parameter(domestic.H(next_time));
-            let exponent = plan.operation(Op::Mul(loading, rates[0]));
-            let exponential = plan.operation(Op::Exp(exponent));
-            let numeraire = plan.operation(Op::Mul(numeraire_base, exponential));
-            let mut discounts = HashMap::new();
-            let mut responses = Vec::new();
-            for &request_index in &self.request_indices_by_step[step] {
-                let request = &self.requests[request_index];
-                let mut response = PathResponseLayout::default();
-                if !request.is_active_on(evaluation_date) {
-                    responses.push(response);
-                    continue;
-                }
-                if let Some(forward) = &request.forward_rate_request {
-                    let index = forward.market_index();
-                    if let Some(model) = self.curve_models.get(&index) {
-                        let position = rate_indices
-                            .iter()
-                            .position(|i| i == self.factor_index(&index))
-                            .unwrap_or(0);
-                        let start = self.time_from_date(
-                            forward
-                                .start_date()
-                                .unwrap_or_else(|| forward.fixing_date()),
-                        );
-                        let end = self.time_from_date(
-                            forward.end_date().unwrap_or_else(|| forward.fixing_date()),
-                        );
-                        let value = if (end - start).abs() < 1e-14 {
-                            let base = plan.parameter(model.instantaneous_forward_rate(
-                                evaluation_time,
-                                start,
-                                T::zero(),
-                            )?);
-                            let loading = plan.parameter(model.H_dot(start));
-                            let state = plan.operation(Op::Mul(loading, rates[position]));
-                            plan.operation(Op::Add(base, state))
-                        } else {
-                            let first = Self::planned_discount(
-                                &mut plan,
-                                model,
-                                evaluation_time,
-                                start,
-                                rates[position],
-                                &index,
-                                &mut discounts,
-                            )?;
-                            let last = Self::planned_discount(
-                                &mut plan,
-                                model,
-                                evaluation_time,
-                                end,
-                                rates[position],
-                                &index,
-                                &mut discounts,
-                            )?;
-                            let ratio = plan.operation(Op::Div(first, last));
-                            let excess = plan.operation(Op::Sub(ratio, one));
-                            let length = plan.operation(Op::Constant(end - start));
-                            plan.operation(Op::Div(excess, length))
-                        };
-                        response.set_forward_rates(Some(value));
-                    }
-                }
-                if let Some(request) = &request.fx_request {
-                    response.set_fx_rates(Some(if request.base() == self.domestic_currency {
-                        one
+            if let Some(forward) = &request.forward_rate_request {
+                response.set_forward_rates(self.planned_forward(
+                    plan,
+                    state,
+                    evaluation_time,
+                    forward,
+                    &mut discounts,
+                )?);
+            }
+            if let Some(fx) = &request.fx_request {
+                response.set_fx_rates(Some(self.fx_conversion(
+                    fx,
+                    evaluation_date,
+                    state.one,
+                    |currency| state.fx.get(&currency).copied(),
+                    |base, quote| plan.operation(Op::Div(base, quote)),
+                )?));
+            }
+            if let Some(request) = &request.discount_request {
+                let index = request.market_index();
+                if let Some(model) = self.curve_models.get(&index) {
+                    let position = self
+                        .path_rate_indices
+                        .iter()
+                        .position(|candidate| candidate == self.factor_index(&index))
+                        .unwrap_or(0);
+                    let maturity = self.time_from_date(request.date());
+                    response.set_discounts(Some(if maturity > evaluation_time {
+                        Self::planned_discount(
+                            plan,
+                            model,
+                            evaluation_time,
+                            maturity,
+                            state.rates[position],
+                            &index,
+                            &mut discounts,
+                        )?
                     } else {
-                        fx.get(&request.base()).copied().unwrap_or(one)
+                        state.one
                     }));
                 }
-                if let Some(request) = &request.discount_request {
-                    let index = request.market_index();
-                    if let Some(model) = self.curve_models.get(&index) {
-                        let position = rate_indices
-                            .iter()
-                            .position(|i| i == self.factor_index(&index))
-                            .unwrap_or(0);
-                        let maturity = self.time_from_date(request.date());
-                        response.set_discounts(Some(if maturity > evaluation_time {
-                            Self::planned_discount(
-                                &mut plan,
-                                model,
-                                evaluation_time,
-                                maturity,
-                                rates[position],
-                                &index,
-                                &mut discounts,
-                            )?
-                        } else {
-                            one
-                        }));
-                    }
-                }
-                response.set_numeraire(Some(numeraire));
-                responses.push(response);
             }
-            plan.push_responses(responses);
+            response.set_numeraire(Some(numeraire));
+            responses.push(response);
         }
+
+        plan.push_responses(responses);
+        Ok(())
+    }
+
+    fn planned_forward(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        state: &PlannedState,
+        evaluation_time: f64,
+        forward: &ForwardRateRequest,
+        discounts: &mut HashMap<(MarketIndex, u64), usize>,
+    ) -> Result<Option<usize>> {
+        let index = forward.market_index();
+        let Some(model) = self.curve_models.get(&index) else {
+            return Ok(None);
+        };
+        let position = self
+            .path_rate_indices
+            .iter()
+            .position(|candidate| candidate == self.factor_index(&index))
+            .unwrap_or(0);
+        let start = self.time_from_date(
+            forward
+                .start_date()
+                .unwrap_or_else(|| forward.fixing_date()),
+        );
+        let end = self.time_from_date(forward.end_date().unwrap_or_else(|| forward.fixing_date()));
+        let value = if (end - start).abs() < 1e-14 {
+            let initial_forward = plan.parameter(model.instantaneous_forward_rate(
+                evaluation_time,
+                start,
+                T::zero(),
+            )?);
+            let loading = plan.parameter(model.H_dot(start));
+            let adjustment = plan.operation(Op::Mul(loading, state.rates[position]));
+            plan.operation(Op::Add(initial_forward, adjustment))
+        } else {
+            let start_discount = Self::planned_discount(
+                plan,
+                model,
+                evaluation_time,
+                start,
+                state.rates[position],
+                &index,
+                discounts,
+            )?;
+            let end_discount = Self::planned_discount(
+                plan,
+                model,
+                evaluation_time,
+                end,
+                state.rates[position],
+                &index,
+                discounts,
+            )?;
+            let ratio = plan.operation(Op::Div(start_discount, end_discount));
+            let excess = plan.operation(Op::Sub(ratio, state.one));
+            let accrual = plan.operation(Op::Constant(end - start));
+            plan.operation(Op::Div(excess, accrual))
+        };
+        Ok(Some(value))
+    }
+
+    fn plan_spot_observations(
+        &self,
+        plan: &mut MarketPathPlan<T>,
+        fx_history: &[HashMap<Currency, usize>],
+        equity_history: &[HashMap<String, usize>],
+    ) {
         for step in 0..self.dates.len() {
-            for (local, &request_index) in self.request_indices_by_step[step].iter().enumerate() {
+            for (response_index, &request_index) in
+                self.request_indices_by_step[step].iter().enumerate()
+            {
                 let request = &self.requests[request_index];
                 if !request.is_active_on(self.dates[step]) {
                     continue;
@@ -1179,11 +1333,43 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                         },
                         |currency| fx_history[observation].get(currency).copied(),
                     );
-                    plan.responses_mut()[step][local].set_spots(operation);
+                    plan.responses_mut()[step][response_index].set_spots(operation);
                 }
             }
         }
-        Ok(plan)
+    }
+
+    /// Each spot is domestic currency per unit of foreign currency. The
+    /// requested pair is therefore the base spot divided by the quote spot.
+    /// Use the same lookup rules for scalar values and planned operations.
+    fn fx_conversion<Value: Copy>(
+        &self,
+        request: &FxRequest,
+        date: Date,
+        one: Value,
+        lookup: impl Fn(Currency) -> Option<Value>,
+        divide: impl FnOnce(Value, Value) -> Value,
+    ) -> Result<Value> {
+        let base = request.base();
+        let quote = request.quote().unwrap_or(self.domestic_currency);
+        if base == quote {
+            return Ok(one);
+        }
+        let domestic_spot = |currency| {
+            if currency == self.domestic_currency {
+                Ok(one)
+            } else {
+                lookup(currency).ok_or_else(|| {
+                    QSError::NotFoundErr(format!("FX state for {currency} at {date}"))
+                })
+            }
+        };
+        let base_spot = domestic_spot(base)?;
+        if quote == self.domestic_currency {
+            Ok(base_spot)
+        } else {
+            Ok(divide(base_spot, domestic_spot(quote)?))
+        }
     }
 
     /// Reuses a recorded discount factor for the same curve, dates and model state.
@@ -1222,7 +1408,7 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
     }
 
     fn generate_path(&self, index: usize) -> Result<PathScenario<T>> {
-        let ctx = LgmPathContext::new(self);
+        let ctx = LgmPathContext::new(self)?;
         let pair_index = index / 2;
         let sample_index = u32::try_from(pair_index % SOBOL_SEQUENCE_LENGTH)
             .map_err(|_| QSError::UnexpectedErr("Failed to convert sample index to u32".into()))?;
@@ -1298,13 +1484,13 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
     }
 
     fn resolve_fx_request(&self, eval_date: Date, request: &FxRequest) -> Result<T> {
-        let base = request.base();
-        if base == self.domestic_currency {
-            return Ok(T::one());
-        }
-        self.state_fx(base, eval_date)
-            .map(|v| T::scalar(v))
-            .ok_or_else(|| QSError::NotFoundErr(format!("FX state for {base} at {eval_date}")))
+        self.fx_conversion(
+            request,
+            eval_date,
+            T::one(),
+            |currency| self.state_fx(currency, eval_date).map(T::scalar),
+            T::div_val,
+        )
     }
 
     fn resolve_spot_request(&self, eval_date: Date, request: &SpotRequest) -> Result<T> {
@@ -1411,6 +1597,62 @@ mod sampling_tests {
     }
 
     #[test]
+    fn fx_correlation_is_independent_of_matrix_and_date_installation_order() -> Result<()> {
+        let reference = Date::new(2026, 1, 1);
+        let date = Date::new(2026, 7, 1);
+        let curve = FlatForwardTermStructure::new(reference, 0.03, RateDefinition::default());
+        let domestic = LgmRateModel::new(0.03, 0.01, &curve);
+        let foreign = LgmRateModel::new(0.03, 0.01, &curve);
+        let mut model = LgmMarketModel::new(
+            Currency::USD,
+            MarketIndex::SOFR,
+            reference,
+            DayCounter::Actual365,
+        );
+        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::ESTR, LgmRateModel::new(0.03, 0.01, &curve));
+        model.add_fx_model(
+            Currency::EUR,
+            LgmFxModel::new(&domestic, &foreign, 0.10, 1.15, 0.6),
+        );
+        model.set_evaluation_dates(vec![date]);
+        assert!((model.path_loadings()?[2][0] - 0.6).abs() < 1e-12);
+
+        model = model.with_correlation_matrix(vec![
+            vec![1.0, 0.0, -0.5],
+            vec![0.0, 1.0, 0.0],
+            vec![-0.5, 0.0, 1.0],
+        ]);
+        assert!((model.fx_models[&Currency::EUR].rho_zx_dom_fx + 0.5).abs() < 1e-12);
+        let before = model.path_loadings()?.clone();
+        assert!((before[2][0] + 0.5).abs() < 1e-12);
+        model.set_evaluation_dates(vec![date]);
+        assert_eq!(model.path_loadings()?, &before);
+
+        model = model.with_correlation_matrix(vec![vec![1.0]]);
+        assert!(model.generate_path(0).is_err());
+        assert!(model.prepare_path_plan().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn correlation_validation_accepts_singular_matrices_but_rejects_bad_inputs() {
+        for off_diagonal in [f64::NAN, 1.1, 0.5] {
+            assert!(checked_cholesky(&[vec![1.0, off_diagonal], vec![0.0, 1.0]], 2).is_err());
+        }
+        assert!(checked_cholesky(&[vec![1.0, 1.0], vec![1.0, 1.0]], 2).is_ok());
+        assert!(checked_cholesky(
+            &[
+                vec![1.0, 0.9, 0.9],
+                vec![0.9, 1.0, -0.9],
+                vec![0.9, -0.9, 1.0]
+            ],
+            3
+        )
+        .is_err());
+    }
+
+    #[test]
     fn factor_order_is_stable_and_sorted_by_currency() {
         let reference_date = Date::new(2026, 9, 9);
         let curve = FlatForwardTermStructure::new(reference_date, 0.03, RateDefinition::default());
@@ -1438,5 +1680,88 @@ mod sampling_tests {
             rate_indices,
             vec![MarketIndex::SOFR, MarketIndex::ESTR, MarketIndex::TONAR]
         );
+    }
+
+    #[test]
+    fn fx_pairs_agree_on_simulated_replayed_and_stored_states() -> Result<()> {
+        let reference = Date::new(2026, 1, 1);
+        let date = Date::new(2026, 7, 1);
+        let curve = FlatForwardTermStructure::new(reference, 0.03, RateDefinition::default());
+        let domestic = LgmRateModel::new(0.03, 0.01, &curve);
+        let foreign = LgmRateModel::new(0.03, 0.01, &curve);
+        let mut model = LgmMarketModel::new(
+            Currency::USD,
+            MarketIndex::SOFR,
+            reference,
+            DayCounter::Actual365,
+        );
+        for index in [MarketIndex::SOFR, MarketIndex::ESTR, MarketIndex::TONAR] {
+            model.add_curve_model(index, LgmRateModel::new(0.03, 0.01, &curve));
+        }
+        model.add_fx_model(
+            Currency::EUR,
+            LgmFxModel::new(&domestic, &foreign, 0.10, 1.15, 0.0),
+        );
+        model.add_fx_model(
+            Currency::JPY,
+            LgmFxModel::new(&domestic, &foreign, 0.10, 0.007, 0.0),
+        );
+        model.set_evaluation_dates(vec![date]);
+        let requests = [
+            FxRequest::single(Currency::USD),
+            FxRequest::pair(Currency::EUR, Currency::USD),
+            FxRequest::single(Currency::JPY),
+            FxRequest::pair(Currency::USD, Currency::EUR),
+            FxRequest::pair(Currency::EUR, Currency::JPY),
+        ];
+        let observation = |request| SimulationRequest {
+            fx_request: Some(request),
+            ..SimulationRequest::default()
+        };
+        model.set_requests(requests.iter().cloned().map(observation).collect());
+        let path = model.generate_path(0)?;
+        let plan = model.prepare_path_plan()?;
+        let mut draws = vec![0.0; plan.draw_count()];
+        plan.fill_draws(0, &mut draws, &mut vec![0.0; plan.factor_count()])?;
+        let replay = plan.replay(plan.parameters(), &draws)?;
+        let euro = path[0][1].fx_rates.unwrap();
+        let yen = path[0][2].fx_rates.unwrap();
+        assert!((euro - 1.0).abs() > 0.01 && yen < 0.1);
+        model
+            .state
+            .fx
+            .insert(Currency::EUR, HashMap::from([(date, euro)]));
+        model
+            .state
+            .fx
+            .insert(Currency::JPY, HashMap::from([(date, yen)]));
+        for (index, expected) in [1.0, euro, yen, 1.0 / euro, euro / yen]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((path[0][index].fx_rates.unwrap() - expected).abs() < 1e-10);
+            assert!((replay[0][index].fx_rates.unwrap() - expected).abs() < 1e-10);
+            assert!((model.resolve_fx_request(date, &requests[index])? - expected).abs() < 1e-10);
+        }
+
+        for missing in [
+            FxRequest::single(Currency::CLP),
+            FxRequest::pair(Currency::EUR, Currency::CLP),
+        ] {
+            model.set_requests(vec![observation(missing.clone())]);
+            assert!(matches!(
+                model.generate_path(0),
+                Err(QSError::NotFoundErr(_))
+            ));
+            assert!(matches!(
+                model.prepare_path_plan(),
+                Err(QSError::NotFoundErr(_))
+            ));
+            assert!(matches!(
+                model.resolve_fx_request(date, &missing),
+                Err(QSError::NotFoundErr(_))
+            ));
+        }
+        Ok(())
     }
 }

@@ -168,6 +168,10 @@ impl Projection {
                 mapping.push(row);
             }
         }
+        // Unchanged pillars discovered later add zero columns to all earlier rows.
+        for row in &mut mapping {
+            row.resize(values.len(), 0.0);
+        }
         Ok(Box::new(MappedCurve {
             inner: curve.clone_curve()?,
             labels,
@@ -513,7 +517,7 @@ impl Pillars<Recorded> for MappedCurve {
             .iter()
             .zip(&self.mapping)
         {
-            native.set_linearization(&self.values, row);
+            native.install_linearization(&self.values, row);
         }
     }
 }

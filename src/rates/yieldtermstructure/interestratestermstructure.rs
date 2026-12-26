@@ -4,7 +4,7 @@ use crate::{
     ad::scalar::Scalar,
     rates::compounding::Compounding,
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
-    utils::errors::Result,
+    utils::errors::{QSError, Result},
 };
 
 /// Base trait for rate term structures.
@@ -50,6 +50,19 @@ where
     /// Returns an error if the discount factor cannot be computed for the given time.
     fn discount_factor_from_time(&self, t: f64) -> Result<T>;
 
+    /// Returns the instantaneous forward, the negative maturity derivative
+    /// of the log discount factor. At knots use the right derivative and at
+    /// the last supported maturity use the left derivative.
+    ///
+    /// The default uses a one-sided second-order difference. Interpolated
+    /// curves can provide an exact derivative for their own interpolation.
+    ///
+    /// # Errors
+    /// Returns an error when the maturity or local discounts are invalid.
+    fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<T> {
+        numerical_local_forward(self, maturity)
+    }
+
     /// Calculates the forward rate between two year fractions.
     ///
     /// Times use the curve's reference date and day count. The supplied curve
@@ -60,6 +73,40 @@ where
     /// # Errors
     /// Returns an error if the forward rate cannot be computed for the given time interval.
     fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<T>;
+}
+
+/// Use a local log-discount slope for curves without an analytic derivative.
+pub(super) fn numerical_local_forward<T: Scalar>(
+    curve: &(impl InterestRatesTermStructure<T> + ?Sized),
+    maturity: f64,
+) -> Result<T> {
+    if !maturity.is_finite() || maturity < 0.0 {
+        return Err(QSError::InvalidValueErr("Invalid forward maturity".into()));
+    }
+    let log_discount = |time| {
+        let factor = curve.discount_factor_from_time(time)?;
+        if factor <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Nonpositive discount factor".into(),
+            ));
+        }
+        Ok(factor.ln())
+    };
+    let initial = log_discount(maturity)?;
+    // Cancel first-order truncation error with two slopes in the same direction.
+    let slope = |step: f64| -> Result<T> {
+        let near = initial.sub_val(log_discount(maturity + step)?);
+        let far = initial.sub_val(log_discount((2.0_f64).mul_add(step, maturity))?);
+        Ok(near
+            .mul_val(T::scalar(4.0))
+            .sub_val(far)
+            .div_val(T::scalar(2.0 * step)))
+    };
+    let step = f64::EPSILON.cbrt() * maturity.max(1.0);
+    match slope(step) {
+        Err(QSError::InterpolationErr(_)) if maturity >= 2.0 * step => slope(-step),
+        result => result,
+    }
 }
 
 impl<T: Scalar, C: InterestRatesTermStructure<T> + ?Sized> InterestRatesTermStructure<T>
@@ -88,6 +135,9 @@ impl<T: Scalar, C: InterestRatesTermStructure<T> + ?Sized> InterestRatesTermStru
     }
     fn discount_factor_from_time(&self, time: f64) -> Result<T> {
         self.borrow().discount_factor_from_time(time)
+    }
+    fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<T> {
+        self.borrow().instantaneous_forward_from_time(maturity)
     }
     fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<T> {
         self.borrow().forward_rate_from_time(start, end)

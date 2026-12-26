@@ -5,8 +5,11 @@ use crate::{
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::{Interpolate, Interpolator},
     rates::{
-        compounding::Compounding, interestrate::InterestRate,
-        yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
+        compounding::Compounding,
+        interestrate::InterestRate,
+        yieldtermstructure::interestratestermstructure::{
+            numerical_local_forward, InterestRatesTermStructure,
+        },
     },
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
     utils::errors::{QSError, Result},
@@ -120,12 +123,29 @@ where
     ///
     /// Rows correspond to discount-factor nodes excluding the reference node;
     /// columns correspond to exposed source pillars. The matrix may be
-    /// rectangular. Dimensions are unchecked; malformed rows can panic when
-    /// the AD curve is reconstructed.
-    #[must_use]
-    pub fn with_ift_sensitivities(mut self, sensitivities: Vec<Vec<f64>>) -> Self {
+    /// rectangular. Install the input pillar values before the matrix.
+    ///
+    /// # Errors
+    /// Rejects missing source pillars, nonfinite derivatives or misaligned coordinates.
+    pub fn with_ift_sensitivities(mut self, sensitivities: Vec<Vec<f64>>) -> Result<Self> {
+        let inputs = self.pillar_values.as_ref().ok_or_else(|| {
+            QSError::InvalidValueErr(
+                "Set source pillar values before the sensitivity matrix".into(),
+            )
+        })?;
+        if sensitivities.len() != self.discount_factors.len() - 1
+            || sensitivities
+                .iter()
+                .any(|row| row.len() != inputs.len() || row.iter().any(|value| !value.is_finite()))
+        {
+            return Err(QSError::InvalidValueErr(format!(
+                "Expected {} rows of {} finite discount sensitivities",
+                self.discount_factors.len() - 1,
+                inputs.len()
+            )));
+        }
         self.ift_sensitivities = Some(Arc::new(sensitivities));
-        self
+        Ok(self)
     }
 
     /// Overrides the values exposed through the [`Pillars`] interface.
@@ -141,6 +161,15 @@ where
                 ));
             }
         }
+        if self
+            .ift_sensitivities
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| row.len() != pillar_values.len()))
+        {
+            return Err(QSError::InvalidValueErr(
+                "Pillar count conflicts with sensitivity matrix".into(),
+            ));
+        }
         if pillar_values.is_empty() {
             return Err(QSError::InvalidValueErr(
                 "Pillar values cannot be empty".into(),
@@ -151,7 +180,47 @@ where
     }
 }
 
-impl DiscountTermStructure<f64> {
+impl<T: Scalar> DiscountTermStructure<T> {
+    /// Differentiate the active interpolation segment, selecting the right
+    /// segment at interior knots and the final segment at the last knot.
+    fn local_forward(&self, maturity: f64) -> Result<T>
+    where
+        Self: InterestRatesTermStructure<T>,
+    {
+        let times = &self.year_fractions;
+        if !maturity.is_finite() || maturity < 0.0 || times.len() < 2 {
+            return Err(QSError::InvalidValueErr(
+                "Local forward requires a nonnegative finite maturity and two curve nodes".into(),
+            ));
+        }
+        let last = times.len() - 1;
+        if maturity > times[last] && !self.enable_extrapolation {
+            return Err(QSError::InterpolationErr(
+                "Forward maturity exceeds the curve".into(),
+            ));
+        }
+        let right = times.partition_point(|&time| time <= maturity).min(last);
+        let left = right - 1;
+        let width = T::scalar(times[right] - times[left]);
+        let start = self.discount_factors[left];
+        let end = self.discount_factors[right];
+        match self.interpolator {
+            Interpolator::LogLinear => Ok(start.ln().sub_val(end.ln()).div_val(width)),
+            Interpolator::Linear => {
+                let negative_slope = start.sub_val(end).div_val(width);
+                let discount =
+                    start.sub_val(negative_slope.mul_val(T::scalar(maturity - times[left])));
+                if discount <= 0.0 {
+                    return Err(QSError::InvalidValueErr(
+                        "Nonpositive interpolated discount".into(),
+                    ));
+                }
+                Ok(negative_slope.div_val(discount))
+            }
+            Interpolator::CubicSpline => numerical_local_forward(self, maturity),
+        }
+    }
+
     /// Creates a new `DiscountTermStructure` with the given dates, discount factors, day counter, interpolator, and extrapolation setting.
     ///
     /// ## Arguments
@@ -164,109 +233,46 @@ impl DiscountTermStructure<f64> {
     ///
     /// ## Errors
     ///
-    /// Dates and discount factors are sorted together; the earliest date is
-    /// the reference date. Returns an error for different lengths or if the
-    /// earliest discount factor differs from one by more than `1e-12`.
-    ///
-    /// # Panics
-    /// Panics for equally empty inputs. Interpolation also requires a valid
-    /// knot grid; linear/loglinear queries generally require at least two nodes.
+    /// Dates and factors are sorted together. Rejects empty or misaligned
+    /// inputs, invalid factors, repeated times and a non-unit initial discount.
     pub fn new(
         dates: Vec<Date>,
-        discount_factors: Vec<f64>,
+        discount_factors: Vec<T>,
         day_counter: DayCounter,
         interpolator: Interpolator,
         enable_extrapolation: bool,
     ) -> Result<Self> {
-        // check if year_fractions and discount_factors have the same size
-        if dates.len() != discount_factors.len() {
+        if dates.is_empty() || dates.len() != discount_factors.len() {
             return Err(QSError::InvalidValueErr(
-                "Dates and discount_factors need to have the same size".to_string(),
+                "Discount dates and factors must be nonempty and aligned".into(),
             ));
         }
-
-        // order dates y discount_factors
-        let mut zipped = dates.into_iter().zip(discount_factors).collect::<Vec<_>>();
-        zipped.sort_by_key(|a| a.0);
-        let (dates, discount_factors): (Vec<Date>, Vec<f64>) = zipped.into_iter().unzip();
-
-        // discount_factors[0] needs to be 1.0
-        if (discount_factors[0] - 1.0).abs() > 1e-12 {
+        let mut nodes: Vec<_> = dates.into_iter().zip(discount_factors).collect();
+        nodes.sort_by_key(|node| node.0);
+        let (dates, discount_factors): (Vec<_>, Vec<_>) = nodes.into_iter().unzip();
+        if discount_factors
+            .iter()
+            .any(|factor| !factor.value().is_finite() || factor.value() <= 0.0)
+        {
             return Err(QSError::InvalidValueErr(
-                "First discount factor needs to be 1.0".to_string(),
+                "Discount factors must be positive and finite".into(),
+            ));
+        }
+        if (discount_factors[0].value() - 1.0).abs() > 1e-12 {
+            return Err(QSError::InvalidValueErr(
+                "First discount factor needs to be 1.0".into(),
             ));
         }
         let reference_date = dates[0];
         let year_fractions: Vec<f64> = dates
             .iter()
-            .map(|x| day_counter.year_fraction(reference_date, *x))
+            .map(|date| day_counter.year_fraction(reference_date, *date))
             .collect();
-
-        Ok(Self {
-            reference_date,
-            dates,
-            year_fractions,
-            discount_factors,
-            interpolator,
-            day_counter,
-            enable_extrapolation,
-            pillar_labels: None,
-            pillar_values: None,
-            ift_sensitivities: None,
-        })
-    }
-}
-
-impl DiscountTermStructure<Recorded> {
-    /// Creates a new `DiscountTermStructure` with the given dates, discount factors, day counter, interpolator, and extrapolation setting.
-    ///
-    /// # Arguments
-    ///
-    /// * `dates` - Vector of dates for the discount factors
-    /// * `discount_factors` - Vector of discount factors corresponding to the dates
-    /// * `day_counter` - Day counter convention to use for year fraction calculations
-    /// * `interpolator` - Interpolation method to use
-    /// * `enable_extrapolation` - Whether to allow extrapolation beyond the given dates
-    ///
-    /// # Errors
-    ///
-    /// Dates and discount factors are sorted together; the earliest date is
-    /// the reference date. Returns an error for different lengths or if the
-    /// earliest discount factor differs from one by more than `1e-12`.
-    ///
-    /// # Panics
-    /// Panics for equally empty inputs. Interpolation also requires a valid
-    /// knot grid; linear/loglinear queries generally require at least two nodes.
-    pub fn new(
-        dates: Vec<Date>,
-        discount_factors: Vec<Recorded>,
-        day_counter: DayCounter,
-        interpolator: Interpolator,
-        enable_extrapolation: bool,
-    ) -> Result<Self> {
-        // check if year_fractions and discount_factors have the same size
-        if dates.len() != discount_factors.len() {
+        if year_fractions.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(QSError::InvalidValueErr(
-                "Dates and discount_factors need to have the same size".to_string(),
+                "Discount curve times must be strictly increasing".into(),
             ));
         }
-
-        // order dates y discount_factors
-        let mut zipped = dates.into_iter().zip(discount_factors).collect::<Vec<_>>();
-        zipped.sort_by_key(|a| a.0);
-        let (dates, discount_factors): (Vec<Date>, Vec<Recorded>) = zipped.into_iter().unzip();
-
-        // discount_factors[0] needs to be 1.0
-        if (discount_factors[0] - 1.0_f64).abs() > 1e-12 {
-            return Err(QSError::InvalidValueErr(
-                "First discount factor needs to be 1.0".to_string(),
-            ));
-        }
-        let reference_date = dates[0];
-        let year_fractions: Vec<f64> = dates
-            .iter()
-            .map(|x| day_counter.year_fraction(reference_date, *x))
-            .collect();
 
         Ok(Self {
             reference_date,
@@ -418,6 +424,10 @@ impl InterestRatesTermStructure<f64> for DiscountTermStructure<f64> {
         )
     }
 
+    fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<f64> {
+        self.local_forward(maturity)
+    }
+
     /// Returns the forward rate between two day-count year fractions.
     fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<f64> {
         let dt = end - start;
@@ -529,6 +539,10 @@ impl InterestRatesTermStructure<Recorded> for DiscountTermStructure<Recorded> {
         )
     }
 
+    fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<Recorded> {
+        self.local_forward(maturity)
+    }
+
     /// Returns the forward rate between two day-count year fractions.
     fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<Recorded> {
         let dt = end - start;
@@ -567,6 +581,60 @@ impl ADCurveElement for DiscountTermStructure<Recorded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_discount_map_checks_both_axes() -> Result<()> {
+        let date = Date::new(2026, 1, 15);
+        let curve = || {
+            DiscountTermStructure::<f64>::new(
+                vec![date, date + 1],
+                vec![1.0, 0.99],
+                DayCounter::Actual365,
+                Interpolator::LogLinear,
+                false,
+            )?
+            .with_pillar_values(vec![0.03, 0.01])
+        };
+        for invalid in [
+            vec![],
+            vec![vec![1.0]],
+            vec![vec![1.0, 2.0, 3.0]],
+            vec![vec![1.0, f64::NAN]],
+        ] {
+            assert!(curve()?.with_ift_sensitivities(invalid).is_err());
+        }
+        let mapped = curve()?.with_ift_sensitivities(vec![vec![1.0, 2.0]])?;
+        assert!(mapped.with_pillar_values(vec![0.01]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_discount_grids_return_errors() {
+        let date = Date::new(2026, 1, 15);
+        for (dates, discounts) in [
+            (vec![], vec![]),
+            (vec![date, date], vec![1.0, 0.99]),
+            (vec![date, date + 1], vec![1.0, f64::NAN]),
+            (vec![date, date + 1], vec![1.0, 0.0]),
+        ] {
+            assert!(DiscountTermStructure::<f64>::new(
+                dates.clone(),
+                discounts.clone(),
+                DayCounter::Actual365,
+                Interpolator::LogLinear,
+                false
+            )
+            .is_err());
+            assert!(DiscountTermStructure::<Recorded>::new(
+                dates,
+                discounts.into_iter().map(Recorded::new).collect(),
+                DayCounter::Actual365,
+                Interpolator::LogLinear,
+                false
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn test_year_fractions() {

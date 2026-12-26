@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     indices::marketindex::MarketIndex,
+    math::solvers::solvertraits::{OptimizerSolution, SolutionStatus},
     quotes::calibrationinstrument::CalibrationInstrument,
     rates::bootstrapping::{
         bootstrapdiscountpolicy::BootstrapDiscountPolicy, curveconfiguration::CurveConfiguration,
@@ -9,6 +10,22 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
+
+/// Absolute residual tolerance used to solve and accept curve calibrations.
+pub(super) const CALIBRATION_TOLERANCE: f64 = 1e-12;
+
+/// An exhausted solver may still supply a candidate and a Jacobian.
+pub(super) fn require_convergence<T>(solution: &OptimizerSolution<T>) -> Result<()> {
+    if matches!(solution.status, SolutionStatus::Converged)
+        && solution.f.abs() < CALIBRATION_TOLERANCE
+    {
+        return Ok(());
+    }
+    Err(QSError::SolverErr(format!(
+        "calibration status {:?}, residual {:e}, tolerance {CALIBRATION_TOLERANCE:e}",
+        solution.status, solution.f
+    )))
+}
 
 /// Computes the pillar time grid from instruments.
 #[must_use]

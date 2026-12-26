@@ -175,7 +175,7 @@ impl QuotedCurve {
         )?
         .with_pillar_values(values.clone())?
         .with_pillar_labels(self.labels.clone())?
-        .with_ift_sensitivities(sensitivities.clone());
+        .with_ift_sensitivities(sensitivities.clone())?;
         let snapshot = BootstrappedCurve::new(
             spec.market_index().clone(),
             reference_date,

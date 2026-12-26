@@ -1086,7 +1086,7 @@ impl CurveSnapshot {
         .with_pillar_labels(self.pillar_labels.clone())?;
 
         if let Some(ift) = &self.ift_sensitivities {
-            curve = curve.with_ift_sensitivities(ift.clone());
+            curve = curve.with_ift_sensitivities(ift.clone())?;
         }
 
         curve.register_pillars();
@@ -1306,7 +1306,7 @@ mod preparation_tests {
         )?
         .with_pillar_values(vec![Recorded::scalar(0.97), Recorded::scalar(discount)])?
         .with_pillar_labels(vec!["SOFR.1Y".into(), "SOFR.2Y".into()])?
-        .with_ift_sensitivities(vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        .with_ift_sensitivities(vec![vec![1.0, 0.0], vec![0.0, 1.0]])?;
         let mut elements = ConstructedElementStore::default();
         elements.discount_curves_mut().insert(
             MarketIndex::SOFR,

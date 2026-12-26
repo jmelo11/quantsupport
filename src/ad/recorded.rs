@@ -765,7 +765,21 @@ impl Recorded {
             .collect()
     }
     /// Installs a calibrated first-order map using ordinary compiler arithmetic.
-    pub fn set_linearization(&self, inputs: &[Self], derivatives: &[f64]) {
+    ///
+    /// # Errors
+    /// Rejects a missing input or slope before changing the capture.
+    pub fn set_linearization(&self, inputs: &[Self], derivatives: &[f64]) -> QSResult<()> {
+        if inputs.len() != derivatives.len() {
+            return Err(QSError::InvalidValueErr(
+                "Linearization needs one slope per input".into(),
+            ));
+        }
+        self.install_linearization(inputs, derivatives);
+        Ok(())
+    }
+
+    pub(crate) fn install_linearization(&self, inputs: &[Self], derivatives: &[f64]) {
+        debug_assert_eq!(inputs.len(), derivatives.len());
         let mut expression = Self::constant(self.primal);
         for (&input, &derivative) in inputs.iter().zip(derivatives) {
             if derivative != 0.0 {

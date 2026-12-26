@@ -16,8 +16,7 @@
 //! The Gaussian state follows `dz(t) = alpha(t) dW(t)` under the LGM numeraire
 //! measure and starts at `z(0) = 0`. The short rate is obtained from
 //! `r(t) = g(0,t) + H'(t) * (H(t) * zeta(t) + z(t))`, where `g(0,t)` is
-//! the curve's `forward_rate_from_time(0,t)` result (generally a simple
-//! period forward, not the initial instantaneous forward). Bond prices combine this
+//! the instantaneous forward `-d log P(0,t) / dt`. Bond prices combine this
 //! state with the initial curve, giving an exact time-zero fit for every
 //! `lambda` and `sigma`.
 //!
@@ -388,7 +387,7 @@ impl<T: Scalar> LgmRateModel<'_, T> {
         Ok(exponent.exp().div_val(p0_t))
     }
 
-    /// Computes the implemented LGM forward-rate expression.
+    /// Computes the negative maturity derivative of the model log bond price.
     ///
     /// # Arguments
     ///
@@ -396,16 +395,14 @@ impl<T: Scalar> LgmRateModel<'_, T> {
     /// - `T` — forward maturity time in the same convention.
     /// - `z_t` — Gaussian LGM state at `t`.
     ///
-    /// The initial term is `curve.forward_rate_from_time(0, T)`, generally a
-    /// simple forward over `[0, T]`, plus `H_dot(T) * (H(T)*zeta(t) + z_t)`.
-    /// Thus this is not generally the maturity derivative of the model's
-    /// log discount factor, despite the method's instantaneous-rate name.
+    /// The initial curve supplies the local instantaneous forward. The model
+    /// adds `H_dot(T) * (H(T)*zeta(t) + z_t)` for the state at observation.
     ///
     /// # Errors
     /// Returns an error if forward rate lookup fails.
     #[allow(non_snake_case)]
     pub fn instantaneous_forward_rate(&self, t: f64, T: f64, z_t: T) -> Result<T> {
-        let f0_T = self.discount_curve.forward_rate_from_time(0.0, T)?;
+        let f0_T = self.discount_curve.instantaneous_forward_from_time(T)?;
         let h_T = self.H(T);
         let h_T_dot = self.H_dot(T);
         let zeta_t = self.zeta(t);
@@ -566,7 +563,8 @@ pub struct LgmFxModel<'a, T: Scalar> {
     foreign: &'a LgmRateModel<'a, T>,
     fx_vol: T,
     spot_0: T,
-    rho_zx_dom_fx: T, // rho_{0i}^{zx}
+    /// The market model synchronizes this drift input with the shock loading.
+    pub(super) rho_zx_dom_fx: T,
 }
 
 impl<'a, T: Scalar> LgmFxModel<'a, T> {
@@ -1001,6 +999,78 @@ mod tests {
         )?;
         assert_eq!(model.sigma_schedule().len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn local_forward_matches_bond_derivative_and_drives_short_rate_paths() -> Result<()> {
+        let reference = Date::new(2025, 1, 1);
+        let curve = DiscountTermStructure::<f64>::new(
+            vec![reference, reference + 365, reference + 730],
+            vec![1.0, 0.95, 0.86],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            false,
+        )?;
+        let model = LgmRateModel::new(0.05, 0.01, &curve);
+        let maturity = 1.5;
+        let step = 1e-5;
+        for (observation, state) in [(0.0, 0.0), (0.25, 0.02)] {
+            let before = model.P_discount(observation, maturity - step, state)?;
+            let after = model.P_discount(observation, maturity + step, state)?;
+            let derivative = (before.ln() - after.ln()) / (2.0 * step);
+            let forward = model.instantaneous_forward_rate(observation, maturity, state)?;
+            assert!((forward - derivative).abs() < 1e-10);
+        }
+        let interval = curve.forward_rate_from_time(0.0, maturity)?;
+        assert!((interval - 0.07089394).abs() < 1e-8);
+        let initial = (0.95_f64 / 0.86).ln();
+        let deterministic = LgmRateModel::new(0.05, 0.0, &curve);
+        let mut path = [0.0; 4];
+        deterministic.generate(&[0.5, 1.0, 1.5, 2.0], &[0.0; 4], &mut path)?;
+        assert!((path[0] + 0.95_f64.ln()).abs() < 1e-12);
+        for rate in &path[1..] {
+            assert!((rate - initial).abs() < 1e-12);
+        }
+        assert!(deterministic.short_rate(2.1, 0.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_forward_preserves_node_risk_and_last_supported_maturity() -> Result<()> {
+        use crate::ad::{Recording, RecordingScope};
+
+        let reference = Date::new(2025, 1, 1);
+        let dates = vec![reference, reference + 365, reference + 730];
+        for method in [Interpolator::Linear, Interpolator::CubicSpline] {
+            let curve = DiscountTermStructure::<f64>::new(
+                dates.clone(),
+                vec![1.0, 0.95, 0.9],
+                DayCounter::Actual365,
+                method,
+                false,
+            )?;
+            let model = LgmRateModel::new(0.05, 0.0, &curve);
+            assert!((model.short_rate(2.0, 0.0)? - 0.05 / 0.9).abs() < 1e-9);
+        }
+
+        let _capture = RecordingScope::new();
+        Recording::start();
+        let first = Recorded::new(0.95);
+        let last = Recorded::new(0.86);
+        let curve = DiscountTermStructure::<Recorded>::new(
+            dates,
+            vec![Recorded::one(), first, last],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            false,
+        )?;
+        let model = LgmRateModel::new(Recorded::from(0.05), Recorded::zero(), &curve);
+        let forward = model.short_rate(1.0, Recorded::zero())?;
+        Recording::stop();
+        forward.differentiate()?;
+        assert!((first.derivative()?.value() - 1.0 / 0.95).abs() < 1e-10);
+        assert!((last.derivative()?.value() + 1.0 / 0.86).abs() < 1e-10);
         Ok(())
     }
 

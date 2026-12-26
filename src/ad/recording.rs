@@ -128,7 +128,9 @@ mod tests {
         Recording::start();
         let quote = Recorded::new(0.03);
         let node = Recorded::new(0.9);
-        node.set_linearization(&[quote], &[-0.8]);
+        assert!(node.set_linearization(&[], &[-0.8]).is_err());
+        assert!(node.set_linearization(&[quote], &[]).is_err());
+        node.set_linearization(&[quote], &[-0.8])?;
         let price = Recorded::one() / node;
         price.differentiate()?;
         assert!((quote.derivative()?.value() - 0.8 / 0.81).abs() < 1e-12);

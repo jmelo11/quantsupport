@@ -17,7 +17,10 @@ use crate::{
     math::solvers::{bisection::Bisection, solvertraits::ContFunc},
     quotes::{quote::Level, quoteselector::QuoteSelector},
     rates::{
-        bootstrapping::creditcurveconfiguration::CreditCurveConfiguration,
+        bootstrapping::{
+            bootstraputils::{require_convergence, CALIBRATION_TOLERANCE},
+            creditcurveconfiguration::CreditCurveConfiguration,
+        },
         yieldtermstructure::{
             discounttermstructure::DiscountTermStructure,
             interestratestermstructure::InterestRatesTermStructure, primalcurve::PrimalCurve,
@@ -132,7 +135,9 @@ impl CreditCurveBootstrapper {
         };
 
         // Base strip and survival probabilities at pillar dates.
-        let base_hazards = strip_ctx.strip(&spreads)?;
+        let base_hazards = strip_ctx
+            .strip(&spreads)
+            .map_err(|error| error.context(format!("credit curve {}", spec.market_index())))?;
         let base_survivals = strip_ctx.survivals_at_pillars(&base_hazards);
 
         // Residual and survival derivatives come from the same scalar-generic
@@ -160,7 +165,7 @@ impl CreditCurveBootstrapper {
         )?
         .with_pillar_values(spreads.iter().map(|s| Recorded::scalar(*s)).collect())?
         .with_pillar_labels(labels)?
-        .with_ift_sensitivities(jacobian);
+        .with_ift_sensitivities(jacobian)?;
 
         Ok(CreditCurveElement::new(
             spec.market_index().clone(),
@@ -184,8 +189,12 @@ struct StripContext<'a> {
 impl StripContext<'_> {
     /// Sequentially strips one piecewise-constant hazard per pillar.
     fn strip(&self, spreads: &[f64]) -> Result<Vec<f64>> {
+        self.strip_with_budget(spreads, MAX_ITERATIONS)
+    }
+
+    fn strip_with_budget(&self, spreads: &[f64], max_iterations: i64) -> Result<Vec<f64>> {
         let mut hazards: Vec<f64> = Vec::with_capacity(spreads.len());
-        for (k, spread) in spreads.iter().enumerate() {
+        for (pillar, spread) in spreads.iter().enumerate() {
             // Boundary case: a non-positive spread implies a (near) riskless
             // entity for this bucket; the bisection bracket has no sign change
             // there, so assign the minimal hazard directly.
@@ -193,7 +202,7 @@ impl StripContext<'_> {
                 hazards.push(HAZARD_LOWER);
                 continue;
             }
-            let schedule = MakeSchedule::new(self.ref_date, self.pillar_dates[k])
+            let schedule = MakeSchedule::new(self.ref_date, self.pillar_dates[pillar])
                 .with_frequency(self.frequency)
                 .build()?;
             let objective = HazardObjective {
@@ -201,17 +210,18 @@ impl StripContext<'_> {
                 known_hazards: &hazards,
                 schedule_dates: schedule.dates(),
                 spread: *spread,
-                premium_day_counter: self.premium_day_counters[k],
+                premium_day_counter: self.premium_day_counters[pillar],
             };
-            let solution =
-                Bisection::<HazardObjective<'_>>::new(HAZARD_LOWER, HAZARD_UPPER, MAX_ITERATIONS)
-                    .solve(&objective)
-                    .map_err(|e| {
-                        QSError::SolverErr(format!(
-                            "Credit strip failed at pillar {} ({}): {e}",
-                            k, self.pillar_dates[k]
-                        ))
-                    })?;
+            let solver = Bisection::new(HAZARD_LOWER, HAZARD_UPPER, max_iterations)
+                .with_ftol(CALIBRATION_TOLERANCE);
+            let failure = |error: QSError| {
+                error.context(format!(
+                    "Credit strip failed at pillar {pillar} ({})",
+                    self.pillar_dates[pillar]
+                ))
+            };
+            let solution = solver.solve(&objective).map_err(failure)?;
+            require_convergence(&solution).map_err(failure)?;
             hazards.push(solution.x);
         }
         Ok(hazards)
@@ -954,6 +964,32 @@ mod tests {
                     jacobian[row][column]
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_credit_strip_rejects_the_candidate_hazard() -> Result<()> {
+        let reference = Date::new(2025, 1, 2);
+        let element = flat_discount_element(reference, 0.03)?;
+        let curve = element.curve();
+        let discount = PrimalCurve::new(&*curve);
+        let strip = StripContext {
+            discount: &discount,
+            ref_date: reference,
+            day_counter: DayCounter::Actual365,
+            frequency: Frequency::Quarterly,
+            recovery: 0.4,
+            pillar_dates: &[Date::new(2026, 1, 2)],
+            premium_day_counters: &[DayCounter::Actual360],
+        };
+        let Err(error) = strip.strip_with_budget(&[0.01], 1) else {
+            panic!("a single iteration should not calibrate this CDS");
+        };
+        assert!(matches!(error.root_cause(), QSError::SolverErr(_)));
+        let message = error.to_string();
+        for detail in ["pillar 0", "NotConverged", "residual", "tolerance"] {
+            assert!(message.contains(detail), "{message}");
         }
         Ok(())
     }

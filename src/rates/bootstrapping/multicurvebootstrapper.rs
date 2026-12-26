@@ -25,7 +25,9 @@ use crate::{
             bootstrapdiscountpolicy::BootstrapDiscountPolicy,
             bootstrappedcurve::BootstrappedCurve,
             bootstrapstep::BootstrapStep,
-            bootstraputils::{dependency_order, CrossCurveDep},
+            bootstraputils::{
+                dependency_order, require_convergence, CrossCurveDep, CALIBRATION_TOLERANCE,
+            },
             curveconfiguration::CurveConfiguration,
         },
         yieldtermstructure::{
@@ -214,7 +216,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
         } else if let Some((base_index, spread_index)) = spec.composite_components() {
             Self::composite_term_structure(spec, base_index, spread_index, curves, solved)?
         } else {
-            let calibrated = self.bootstrap_next_curve(index, spec, solved)?;
+            let calibrated = self.bootstrap_next_curve(index, spec, solved, 200)?;
             let curve = Self::calibrated_term_structure(spec, &calibrated)?;
             (Box::new(curve) as Box<dyn ADCurveElement>, calibrated)
         };
@@ -253,7 +255,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
                 .map_or_else(|| spec.pillar_labels(), <[String]>::to_vec),
         )?;
         if let Some(sensitivities) = calibrated.ift_sensitivities() {
-            curve = curve.with_ift_sensitivities(sensitivities.clone());
+            curve = curve.with_ift_sensitivities(sensitivities.clone())?;
         }
         Ok(curve)
     }
@@ -306,6 +308,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
         target_index: &MarketIndex,
         curve_config: &CurveConfiguration,
         other_curves: &HashMap<MarketIndex, BootstrappedCurve>,
+        max_iterations: usize,
     ) -> Result<BootstrappedCurve> {
         let reference_date = curve_config.reference_date()?;
         let dc = curve_config.day_counter();
@@ -331,7 +334,8 @@ impl<'a> MultiCurveBootstrapper<'a> {
             fixing_store: self.fixing_store.as_deref(),
         };
 
-        let solution = Self::solve_discount_factors(&problem)?;
+        let solution = Self::solve_discount_factors(&problem, max_iterations)
+            .map_err(|error| error.context(format!("discount curve {target_index}")))?;
         let converged_x = &solution.x;
         let solved_dfs = std::iter::once(1.0)
             .chain(converged_x.iter().copied())
@@ -367,9 +371,13 @@ impl<'a> MultiCurveBootstrapper<'a> {
     /// Solves instrument residuals from a slightly discounted initial guess.
     fn solve_discount_factors(
         problem: &BootstrapObjectiveFunc,
+        max_iterations: usize,
     ) -> Result<OptimizerSolution<Vec<f64>>> {
         let initial_guess = vec![0.99; problem.instruments.len()];
-        VectorNewton::new(1e-12, 200).solve(problem, &initial_guess)
+        let solution = VectorNewton::new(CALIBRATION_TOLERANCE, max_iterations)
+            .solve(problem, &initial_guess)?;
+        require_convergence(&solution)?;
+        Ok(solution)
     }
 
     /// Applies the implicit function theorem: dx/dq = -J⁻¹ G.
@@ -714,7 +722,15 @@ impl ContFunc<[f64], Vec<f64>> for BootstrapObjectiveFunc<'_> {
         )
         .with_fixing_store(self.fixing_store);
         let evaluator = BootstrapStepEvaluation::new(&step);
-        evaluator.residual(self.instruments)
+        let residuals = evaluator.residual(self.instruments)?;
+        // The vector norm uses f64::max, which can discard an isolated NaN.
+        if let Some(pillar) = residuals.iter().position(|residual| !residual.is_finite()) {
+            return Err(QSError::SolverErr(format!(
+                "non-finite calibration residual at pillar {pillar} of {}",
+                self.target_index
+            )));
+        }
+        Ok(residuals)
     }
 }
 
@@ -815,6 +831,36 @@ mod tests {
 
     fn default_policy() -> BootstrapDiscountPolicy {
         BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD)
+    }
+
+    #[test]
+    fn exhausted_newton_rejects_curve_even_with_a_jacobian() -> Result<()> {
+        let mut selector = MapSelector::new(rd());
+        let deposit = "FixedRateDeposit_USD_SOFR_1Y";
+        selector.add(deposit, 0.04);
+        let mut spec = CurveConfiguration::new(
+            MarketIndex::SOFR,
+            DayCounter::Actual360,
+            Interpolator::LogLinear,
+            true,
+            vec![deposit.into()],
+        );
+        spec.resolve(&selector, Level::Mid, None)?;
+        let bootstrapper = MultiCurveBootstrapper::new(Vec::new(), default_policy());
+        let Err(error) =
+            bootstrapper.bootstrap_next_curve(spec.market_index(), &spec, &HashMap::new(), 1)
+        else {
+            panic!("a one-iteration budget must not publish the candidate or its quote risk");
+        };
+        assert!(matches!(
+            error.root_cause(),
+            crate::utils::errors::QSError::SolverErr(_)
+        ));
+        let message = error.to_string();
+        for detail in ["SOFR", "NotConverged", "residual", "tolerance"] {
+            assert!(message.contains(detail), "{message}");
+        }
+        Ok(())
     }
 
     #[test]
