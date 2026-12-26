@@ -1,25 +1,29 @@
-//! Combined market shocks applied through an independent, request-driven view.
+//! Revaluing a portfolio after one or more market quotes change.
 //!
-//! [`Shock::exact`](crate::quotes::scenario::Shock::exact) selects one complete identifier, ignoring ASCII case.
-//! [`Shock::new`](crate::quotes::scenario::Shock::new) checks identifier equality and then falls back to
-//! case-insensitive, underscore-separated token membership. Every target token
-//! must occur in the identifier, but token order and multiplicity are ignored.
-//! This default family mode can match more than one full identifier.
-//! A repeated `3M` tenor/expiry token can also match a `3M`/`6M` identifier.
-//! For example, `EURIBOR12m` selects its deposit and swap quotes.
-//! `OTHER:FUNDINGSPREAD` selects every quote of that spread curve. Absolute changes use native input
-//! units: `0.01` means 100 bp for decimal rates, but is a price-point change
-//! for futures or a raw FX-point change for FX points. Relative changes
-//! multiply by `1 + value`. Overlapping
-//! shocks compose in their supplied order without deduplication. One shock per
-//! family can therefore bump a quote repeatedly when token sets overlap.
+//! An [exact shock](crate::quotes::scenario::Shock::exact) matches one complete
+//! identifier. A [family shock](crate::quotes::scenario::Shock::new) matches
+//! every identifier containing all the requested underscore-separated terms.
+//! Both ignore ASCII case. Family matching ignores order and repetition, so
+//! a repeated `3M` can also match an identifier with `3M` and `6M`.
+//! For example, `EURIBOR12m` selects its deposit and swap quotes, while
+//! `OTHER:FUNDINGSPREAD` selects all quotes on that spread curve.
+//!
+//! An absolute shock uses the quote's units. For a decimal rate, `0.01`
+//! adds 100 basis points. For a future it adds 0.01 price points. A relative
+//! shock of `0.01` increases the current value by 1%. If several shocks
+//! match a quote, the scenario applies all of them in the specified order.
 //!
 //! ```
-//! use quantsupport::prelude::*;
-//! let context = PricingContext::new();
-//! let scenario = Scenario::new(vec![]);
-//! let market = scenario.apply(&context)?;
-//! # Ok::<(), QSError>(())
+//! use quantsupport::quotes::scenario::{ScenarioType, Shock};
+//!
+//! let one_year = "OIS_USD_SOFR_1Y";
+//! let add_ten_bp = Shock::exact(one_year, 0.001, ScenarioType::Absolute);
+//! let raise_ten_percent = Shock::new("SOFR", 0.10, ScenarioType::Relative);
+//! assert!(!add_ten_bp.matches("OIS_USD_SOFR_2Y"));
+//! assert!(raise_ten_percent.matches("OIS_USD_SOFR_2Y"));
+//! let rate = add_ten_bp.shocked_value(0.04);
+//! assert!((rate - 0.041).abs() < 1e-12);
+//! assert!((raise_ten_percent.shocked_value(rate) - 0.0451).abs() < 1e-12);
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -58,8 +62,8 @@ impl FromStr for ScenarioType {
 
 /// A shock targeting market quote inputs.
 ///
-/// [`Shock::new`](crate::quotes::scenario::Shock::new) and existing serialized shocks use family matching.
-/// [`Shock::exact`](crate::quotes::scenario::Shock::exact) or `"exact": true` restricts the target to one identifier.
+/// `Shock::new` and existing serialized shocks use family matching.
+/// `Shock::exact` or `"exact": true` restricts the target to one identifier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shock {

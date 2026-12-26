@@ -761,110 +761,73 @@ mod tests {
         ad::Recording,
         scripting::{
             nodes::traits::NodeVisitor,
-            parsing::{lexer::Lexer, parser::Parser},
             visitors::{
                 domainprocessor::DomainProcessor, ifprocessor::IfProcessor, varindexer::VarIndexer,
             },
         },
     };
 
-    #[test]
-    fn test_basic_assignment() {
-        let script = "x = 1; y = x + 2;".to_string();
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
+    fn evaluate(script: &str) -> Vec<Value> {
+        let mut nodes = Node::try_from(script).unwrap();
         let indexer = VarIndexer::new();
         indexer.visit(&mut nodes).unwrap();
-
         let processor = IfProcessor::new();
         processor.visit(&mut nodes).unwrap();
-
         let evaluator =
             FuzzyEvaluator::new(indexer.get_variables_size(), processor.max_nested_ifs());
         evaluator.const_visit(&nodes).unwrap();
+        evaluator.variables()
+    }
 
+    #[test]
+    fn arithmetic_reads_prior_assignments() {
         assert_eq!(
-            evaluator.variables(),
-            vec![
+            evaluate("x = 1; y = x + 2;"),
+            [
                 Value::Number(NumericType::new(1.0)),
-                Value::Number(NumericType::new(3.0)),
+                Value::Number(NumericType::new(3.0))
             ]
         );
     }
 
     #[test]
-    fn test_simple_if_condition() {
-        let script = "x = 1; if x > 0 { x = 2; }".to_string();
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let processor = IfProcessor::new();
-        processor.visit(&mut nodes).unwrap();
-
-        let evaluator =
-            FuzzyEvaluator::new(indexer.get_variables_size(), processor.max_nested_ifs());
-
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            evaluator.variables(),
-            vec![Value::Number(NumericType::new(2.0))]
-        );
+    fn conditions_outside_the_smoothing_band_select_one_branch() {
+        for (script, expected) in [
+            ("x = 1; if x > 0 { x = 2; }", 2.0),
+            ("x = 0; if x-1 > 0 { x = 2; }", 0.0),
+        ] {
+            assert_eq!(
+                evaluate(script),
+                [Value::Number(NumericType::new(expected))],
+                "{script}"
+            );
+        }
     }
 
     #[test]
-    fn test_simple_if_condition2() {
-        let script = "x = 0; if x-1 > 0 { x = 2; }".to_string();
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let processor = IfProcessor::new();
-        processor.visit(&mut nodes).unwrap();
-
-        let evaluator =
-            FuzzyEvaluator::new(indexer.get_variables_size(), processor.max_nested_ifs());
-
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            evaluator.variables(),
-            vec![Value::Number(NumericType::new(0.0))]
-        );
-    }
-
-    #[test]
-    fn test_fuzzy_case() {
+    fn smoothed_digital_at_the_strike_has_half_value_and_unit_slope() {
         Recording::start();
 
-        let script1 = "x = 0; y = 0; if x > 0 { y = 1; }".to_string();
-        let tokens = Lexer::new(script1).tokenize().unwrap();
-        let mut script1_nodes = Parser::new(tokens).parse().unwrap();
+        let mut nodes = Node::try_from("x = 0; y = 0; if x > 0 { y = 1; }").unwrap();
 
         let indexer = VarIndexer::new();
-        indexer.visit(&mut script1_nodes).unwrap();
+        indexer.visit(&mut nodes).unwrap();
 
         let if_processor = IfProcessor::new();
-        if_processor.visit(&mut script1_nodes).unwrap();
+        if_processor.visit(&mut nodes).unwrap();
         let domain_processor = DomainProcessor::new(indexer.get_variables_size());
-        domain_processor.visit(&mut script1_nodes).unwrap();
+        domain_processor.visit(&mut nodes).unwrap();
 
         let fuzzy_evaluator =
             FuzzyEvaluator::new(indexer.get_variables_size(), if_processor.max_nested_ifs())
                 .with_eps(1.0);
 
         // x is an independent market input; the literal assignment is setup only.
-        if let Node::Base(data) = &mut script1_nodes {
+        if let Node::Base(data) = &mut nodes {
             data.children.remove(0);
         }
         fuzzy_evaluator.set_variable(0, Value::Number(NumericType::new(0.0)));
-        fuzzy_evaluator.const_visit(&script1_nodes).unwrap();
+        fuzzy_evaluator.const_visit(&nodes).unwrap();
 
         let eval_vars = fuzzy_evaluator.variables();
         let y = match eval_vars.get(1).unwrap() {

@@ -210,7 +210,6 @@ pub struct MakeSchedule {
     dates: Vec<Date>,
 }
 
-/// Constructor, setters and getters.
 impl MakeSchedule {
     /// Creates a new [`MakeSchedule`] with the given effective and termination [`Date`]s.
     #[allow(clippy::missing_const_for_fn)]
@@ -318,7 +317,6 @@ impl MakeSchedule {
     }
 }
 
-/// [`MakeSchedule`] build method.
 impl MakeSchedule {
     /// Builds and returns a [`Schedule`] from the current configuration.
     ///
@@ -717,50 +715,16 @@ mod tests {
 
     use super::*;
 
-    fn allows_end_of_month(period: Period) -> bool {
-        period.units() == TimeUnit::Months
-            || period.units() == TimeUnit::Years && period >= Period::new(1, TimeUnit::Months)
-    }
-
     #[test]
-    fn test_next_twentieth() {
+    fn twentieth_imm_rolls_only_in_quarterly_months() {
         let date = Date::new(2022, 1, 1);
-        let rule = DateGenerationRule::Twentieth;
-        let result = next_twentieth(date, rule);
-        assert_eq!(result, Date::new(2022, 1, 20));
-
-        let date = Date::new(2022, 1, 1);
-        let rule = DateGenerationRule::TwentiethIMM;
-        let result = next_twentieth(date, rule);
-        assert_eq!(result, Date::new(2022, 3, 20));
-    }
-
-    #[test]
-    fn test_allows_end_of_month() {
-        let period = Period::new(1, TimeUnit::Months);
-        let result = allows_end_of_month(period);
-        assert!(result);
-
-        let period = Period::new(1, TimeUnit::Years);
-        let result = allows_end_of_month(period);
-        assert!(result);
-
-        let period = Period::new(1, TimeUnit::Days);
-        let result = allows_end_of_month(period);
-        assert!(!result);
-    }
-
-    #[test]
-    fn test_previous_twentieth() {
-        let date = Date::new(2022, 1, 1);
-        let rule = DateGenerationRule::Twentieth;
-        let result = previous_twentieth(date, rule);
-        assert_eq!(result, Date::new(2021, 12, 20));
-
-        let date = Date::new(2022, 1, 1);
-        let rule = DateGenerationRule::TwentiethIMM;
-        let result = previous_twentieth(date, rule);
-        assert_eq!(result, Date::new(2021, 12, 20));
+        for (rule, next) in [
+            (DateGenerationRule::Twentieth, Date::new(2022, 1, 20)),
+            (DateGenerationRule::TwentiethIMM, Date::new(2022, 3, 20)),
+        ] {
+            assert_eq!(previous_twentieth(date, rule), Date::new(2021, 12, 20));
+            assert_eq!(next_twentieth(date, rule), next);
+        }
     }
 
     #[test]
@@ -801,110 +765,49 @@ mod tests {
     }
 
     #[test]
-    fn test_make_schedule_with_calendar() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let calendar = Calendar::NullCalendar(NullCalendar::new());
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_calendar(calendar);
+    fn calendar_and_conventions_adjust_regular_dates_and_maturity_independently() -> Result<()> {
+        let schedule = MakeSchedule::new(Date::new(2022, 1, 1), Date::new(2022, 5, 1))
+            .with_tenor(Period::new(1, TimeUnit::Months))
+            .with_calendar(Calendar::TARGET(TARGET::new()))
+            .with_convention(BusinessDayConvention::Following)
+            .with_termination_date_convention(BusinessDayConvention::Preceding)
+            .build()?;
         assert_eq!(
-            make_schedule.calendar,
-            Calendar::NullCalendar(NullCalendar::new())
+            schedule.dates,
+            [
+                Date::new(2022, 1, 3),
+                Date::new(2022, 2, 1),
+                Date::new(2022, 3, 1),
+                Date::new(2022, 4, 1),
+                Date::new(2022, 4, 29),
+            ]
         );
+        Ok(())
     }
 
     #[test]
-    fn test_make_schedule_with_convention() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let convention = BusinessDayConvention::Unadjusted;
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_convention(convention);
-        assert_eq!(make_schedule.convention, BusinessDayConvention::Unadjusted);
+    fn direction_helpers_override_the_previous_rule() {
+        let builder = MakeSchedule::new(Date::new(2022, 1, 1), Date::new(2022, 3, 1))
+            .with_tenor(Period::new(1, TimeUnit::Months))
+            .with_rule(DateGenerationRule::Twentieth);
+        assert_eq!(builder.rule, DateGenerationRule::Twentieth);
+        let forward = builder.forwards();
+        assert_eq!(forward.rule, DateGenerationRule::Forward);
+        assert_eq!(forward.backwards().rule, DateGenerationRule::Backward);
     }
 
     #[test]
-    fn test_make_schedule_with_termination_date_convention() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let termination_date_convention = BusinessDayConvention::Unadjusted;
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_termination_date_convention(termination_date_convention);
-        assert_eq!(
-            make_schedule.termination_date_convention,
-            BusinessDayConvention::Unadjusted
-        );
-    }
-
-    #[test]
-    fn test_make_schedule_with_rule() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let rule = DateGenerationRule::Backward;
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_rule(rule);
-        assert_eq!(make_schedule.rule, DateGenerationRule::Backward);
-    }
-
-    #[test]
-    fn test_make_schedule_forwards() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let make_schedule = MakeSchedule::new(from, to).with_tenor(tenor).forwards();
-        assert_eq!(make_schedule.rule, DateGenerationRule::Forward);
-    }
-
-    #[test]
-    fn test_make_schedule_backwards() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let make_schedule = MakeSchedule::new(from, to).with_tenor(tenor).backwards();
-        assert_eq!(make_schedule.rule, DateGenerationRule::Backward);
-    }
-
-    #[test]
-    fn test_make_schedule_end_of_month() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2022, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .end_of_month(true);
-        assert!(make_schedule.end_of_month);
-    }
-
-    #[test]
-    fn test_make_schedule_with_first_date() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2023, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let first_date = Date::new(2022, 2, 1);
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_first_date(first_date);
-        assert_eq!(make_schedule.first_date, Date::new(2022, 2, 1));
-    }
-
-    #[test]
-    fn test_make_schedule_with_next_to_last_date() {
-        let from = Date::new(2022, 1, 1);
-        let to = Date::new(2023, 3, 1);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let next_to_last_date = Date::new(2023, 2, 1);
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_next_to_last_date(next_to_last_date);
-        assert_eq!(make_schedule.next_to_last_date, Date::new(2023, 2, 1));
+    fn explicit_stub_anchors_survive_schedule_construction() -> Result<()> {
+        let first = Date::new(2022, 2, 1);
+        let penultimate = Date::new(2023, 2, 1);
+        let schedule = MakeSchedule::new(Date::new(2022, 1, 1), Date::new(2023, 3, 1))
+            .with_tenor(Period::new(1, TimeUnit::Months))
+            .with_first_date(first)
+            .with_next_to_last_date(penultimate)
+            .build()?;
+        assert_eq!(schedule.first_date(), first);
+        assert_eq!(schedule.next_to_last_date(), penultimate);
+        Ok(())
     }
 
     #[test]
@@ -1003,71 +906,44 @@ mod tests {
     }
 
     #[test]
-    fn test_make_schedule_with_end_of_month() {
-        let from = Date::new(2022, 1, 31);
-        let to = Date::new(2022, 3, 31);
-        let tenor = Period::new(1, TimeUnit::Months);
-        let make_schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .end_of_month(true);
-        assert!(make_schedule.end_of_month);
-    }
-
-    #[test]
-    fn test_dates_past_end_date_with_eom_adjustment() -> Result<()> {
-        let from = Date::new(2013, 3, 28);
-        let to = Date::new(2015, 3, 30);
-        let tenor = Period::new(1, TimeUnit::Years);
-        let calendar = Calendar::TARGET(TARGET::new());
-        let convention = BusinessDayConvention::Unadjusted;
-        let termination_date_convention = BusinessDayConvention::Unadjusted;
-        let end_of_month = true;
-        let schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_calendar(calendar)
-            .with_convention(convention)
-            .with_termination_date_convention(termination_date_convention)
-            .forwards()
-            .end_of_month(end_of_month)
-            .build()?;
-
-        let expected = vec![
-            Date::new(2013, 3, 28),
-            Date::new(2014, 3, 31),
-            Date::new(2015, 3, 30),
-        ];
-
-        assert_eq!(schedule.dates, expected);
-
+    fn monthly_schedules_roll_from_month_end_only_when_anchored_there() -> Result<()> {
+        for (anchor_day, february_day) in [(1, 1), (31, 28)] {
+            let from = Date::new(2022, 1, anchor_day);
+            let to = Date::new(2022, 3, anchor_day);
+            let schedule = MakeSchedule::new(from, to)
+                .with_tenor(Period::new(1, TimeUnit::Months))
+                .end_of_month(true)
+                .build()?;
+            assert!(schedule.end_of_month());
+            assert_eq!(schedule.dates, [from, Date::new(2022, 2, february_day), to]);
+        }
         Ok(())
     }
 
     #[test]
-    fn test_dates_same_as_end_date_with_eom_adjustment() -> Result<()> {
+    fn twentieth_rule_rejects_end_of_month_adjustment() {
+        let result = MakeSchedule::new(Date::new(2022, 1, 1), Date::new(2022, 3, 1))
+            .with_tenor(Period::new(1, TimeUnit::Months))
+            .with_rule(DateGenerationRule::Twentieth)
+            .end_of_month(true)
+            .build();
+        assert!(matches!(result, Err(QSError::MakeScheduleErr(_))));
+    }
+
+    #[test]
+    fn month_end_rolls_never_duplicate_or_pass_maturity() -> Result<()> {
         let from = Date::new(2013, 3, 28);
-        let to = Date::new(2015, 3, 31);
-        let tenor = Period::new(1, TimeUnit::Years);
-        let calendar = Calendar::TARGET(TARGET::new());
-        let convention = BusinessDayConvention::Unadjusted;
-        let termination_date_convention = BusinessDayConvention::Unadjusted;
-        let end_of_month = true;
-        let schedule = MakeSchedule::new(from, to)
-            .with_tenor(tenor)
-            .with_calendar(calendar)
-            .with_convention(convention)
-            .with_termination_date_convention(termination_date_convention)
-            .forwards()
-            .end_of_month(end_of_month)
-            .build()?;
-
-        let expected = vec![
-            Date::new(2013, 3, 28),
-            Date::new(2014, 3, 31),
-            Date::new(2015, 3, 31),
-        ];
-
-        assert_eq!(schedule.dates, expected);
-
+        for maturity in [Date::new(2015, 3, 30), Date::new(2015, 3, 31)] {
+            let schedule = MakeSchedule::new(from, maturity)
+                .with_tenor(Period::new(1, TimeUnit::Years))
+                .with_calendar(Calendar::TARGET(TARGET::new()))
+                .with_convention(BusinessDayConvention::Unadjusted)
+                .with_termination_date_convention(BusinessDayConvention::Unadjusted)
+                .forwards()
+                .end_of_month(true)
+                .build()?;
+            assert_eq!(schedule.dates, [from, Date::new(2014, 3, 31), maturity]);
+        }
         Ok(())
     }
 

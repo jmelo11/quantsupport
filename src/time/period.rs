@@ -705,176 +705,69 @@ mod tests {
     }
 
     #[test]
-    fn test_period_negation() {
-        let p = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let negated = -p;
-        assert_eq!(negated.length, -5);
-        assert_eq!(negated.units, TimeUnit::Days);
+    fn arithmetic_in_days_preserves_the_unit() -> Result<()> {
+        let five_days = Period::new(5, TimeUnit::Days);
+        let three_days = Period::new(3, TimeUnit::Days);
+        assert_eq!(-five_days, Period::new(-5, TimeUnit::Days));
+        assert_eq!((five_days + three_days)?, Period::new(8, TimeUnit::Days));
+        assert_eq!((five_days - three_days)?, Period::new(2, TimeUnit::Days));
+        let mut doubled = five_days;
+        doubled *= 2;
+        assert_eq!(doubled, Period::new(10, TimeUnit::Days));
+        Ok(())
     }
 
     #[test]
-    fn test_period_addition() {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 8);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_subtraction() {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 - p2).unwrap_or_else(|e| panic!("period subtraction should succeed: {e}"));
-        assert_eq!(p3.length, 2);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_multiplication() {
-        let mut p = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        p *= 2;
-        assert_eq!(p.length, 10);
-        assert_eq!(p.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_normalize_weeks() {
-        let mut p = Period {
-            length: 7,
-            units: TimeUnit::Days,
-        };
-        p.normalize();
-        assert_eq!(p.length, 1);
-        assert_eq!(p.units, TimeUnit::Weeks);
-    }
-
-    #[test]
-    fn test_normalize_years() {
-        let mut p = Period {
-            length: 12,
-            units: TimeUnit::Months,
-        };
-        p.normalize();
-        assert_eq!(p.length, 1);
-        assert_eq!(p.units, TimeUnit::Years);
-    }
-
-    #[test]
-    fn test_period_addition_different_units_years_months() {
-        let p1 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let p2 = Period {
-            length: 6,
-            units: TimeUnit::Months,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 18);
-        assert_eq!(p3.units, TimeUnit::Months);
-    }
-
-    #[test]
-    fn test_period_addition_different_units_weeks_days() {
-        let p1 = Period {
-            length: 2,
-            units: TimeUnit::Weeks,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 17);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_addition_days_weeks() {
-        let p1 = Period {
-            length: 10,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Weeks,
-        };
-        let p3: Period =
-            (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 17);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_addition_months_years() {
-        let p1 = Period {
-            length: 6,
-            units: TimeUnit::Months,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 18);
-        assert_eq!(p3.units, TimeUnit::Months);
-    }
-
-    #[test]
-    fn test_impossible_addition_weeks_years() -> Result<()> {
-        // should err
-        let p1 = Period {
-            length: 2,
-            units: TimeUnit::Weeks,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let r = p1 + p2;
-        match r {
-            Err(_) => Ok(()),
-            Ok(_) => Err(QSError::PeriodOperationErr(
-                "impossible addition between 2W and 1Y".to_string(),
-            )),
+    fn normalize_converts_whole_weeks_and_years() {
+        for (mut period, expected) in [
+            (
+                Period::new(7, TimeUnit::Days),
+                Period::new(1, TimeUnit::Weeks),
+            ),
+            (
+                Period::new(12, TimeUnit::Months),
+                Period::new(1, TimeUnit::Years),
+            ),
+        ] {
+            period.normalize();
+            assert_eq!(period, expected);
         }
     }
 
     #[test]
-    fn test_impossible_addition_days_years() -> Result<()> {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let r = p1 + p2;
-        match r {
-            Err(_) => Ok(()),
-            Ok(_) => Err(QSError::PeriodOperationErr(
-                "impossible addition between 5D and 1Y".to_string(),
-            )),
+    fn mixed_unit_sums_use_the_finer_unit_in_either_order() -> Result<()> {
+        for (longer, shorter, expected) in [
+            (
+                Period::new(1, TimeUnit::Years),
+                Period::new(6, TimeUnit::Months),
+                Period::new(18, TimeUnit::Months),
+            ),
+            (
+                Period::new(2, TimeUnit::Weeks),
+                Period::new(3, TimeUnit::Days),
+                Period::new(17, TimeUnit::Days),
+            ),
+            (
+                Period::new(1, TimeUnit::Weeks),
+                Period::new(10, TimeUnit::Days),
+                Period::new(17, TimeUnit::Days),
+            ),
+        ] {
+            assert_eq!((longer + shorter)?, expected);
+            assert_eq!((shorter + longer)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn years_cannot_be_added_to_a_fixed_number_of_days_or_weeks() {
+        let year = Period::new(1, TimeUnit::Years);
+        for period in [
+            Period::new(2, TimeUnit::Weeks),
+            Period::new(5, TimeUnit::Days),
+        ] {
+            assert!(matches!(period + year, Err(QSError::PeriodOperationErr(_))));
+            assert!(matches!(year + period, Err(QSError::PeriodOperationErr(_))));
         }
     }
 

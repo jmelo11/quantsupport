@@ -78,10 +78,10 @@ fn parse_strike(id: &str, kind: &str, value: &str) -> Result<Strike> {
     }
 }
 
-/// Quote level enumeration.
+/// Selects the observed market level used for calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
-    /// Explicitly supplied mid level; no bid/ask average is inferred.
+    /// Supplied mid quote, independent of the bid and ask.
     #[default]
     Mid,
     /// Dealer's buying price.
@@ -90,15 +90,15 @@ pub enum Level {
     Ask,
 }
 
-/// Quote levels associated with an instrument identifier. The requested level
-/// must be present; missing levels are not inferred from other prices.
+/// Observed prices, rates or volatilities. Each requested level must be supplied.
 ///
-/// Units depend on the instrument: rates/spreads are decimals, futures use
-/// price points (e.g. `95.25`), and bond prices use their configured quote units
-/// (commonly 100). Black volatilities are annualized decimals; normal
-/// volatilities use underlying rate/price units per square-root year. FX
-/// outrights use quote currency per base currency; FX points are raw
-/// forward-minus-spot differences, not pip counts.
+/// - Rates and spreads use decimals. A spread of `0.0025` is 25 basis points.
+/// - Futures use price points such as `95.25`. Bond prices use the configured
+///   quote basis, commonly 100.
+/// - Black volatility is an annualized decimal. Normal volatility is measured
+///   in underlying rate or price units per square-root year.
+/// - An FX outright is quote currency per unit of base currency. Forward
+///   points are the outright minus spot in those same units.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct QuoteLevels {
     /// Mid price/level.
@@ -211,7 +211,7 @@ pub enum QuoteInstrument {
     Cds,
 }
 
-/// Represents the strategy for which the volatility quotes.
+/// Option strategy associated with an implied volatility quote.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum OptionStrategy {
     /// Straddle strategy.
@@ -286,11 +286,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
     }
 }
 
-/// `QuoteDetails` describes the instrument being quoted: its product family, currencies,
-/// indices, term and any coupon, strike or payment conventions.
+/// Contract terms encoded in a market identifier, including currencies, indices,
+/// tenor and payment conventions. [`Quote`] pairs these terms with the observed
+/// prices, rates or volatilities in [`QuoteLevels`].
 ///
-/// `QuoteDetails` keeps those contract terms together. The observed bid, mid and
-/// ask values are stored in `QuoteLevels`; `Quote` combines the details and values.
 /// For example, `FixedRateDeposit_USD_SOFR_6M` describes a six-month USD deposit
 /// associated with SOFR. A mid value of `0.04` is its quoted rate of 4%.
 ///
@@ -308,7 +307,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// the product, which determines the meaning of the remaining fields. For example,
 /// `Swap_USD_TermSOFR3m_5Y_Semiannual_Quarterly` describes a five-year USD swap
 /// against three-month Term SOFR, with semiannual fixed payments and quarterly
-/// floating payments.
+/// floating payments. The two frequency slots describe schedules. For swaps,
+/// OIS and swaptions, `pay_leg_frequency()` selects the fixed leg and
+/// `receive_leg_frequency()` the floating leg. Position direction is separate.
+/// The calibration builders for regular swaps and OIS receive fixed and pay floating.
 ///
 /// `CCY` is a currency code such as `USD`; `Index` is a market index such as
 /// `SOFR`, `ICP` or `TermSOFR3m`. `Tenor` and `Expiry` are periods such as `1D`,
@@ -432,16 +434,16 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// | `CapletFloorlet_CCY_Index_IndexTenor_Expiry_Strike_Strategy_VolType[_DayCounter]` | Single-period rate option with optional payoff accrual day count. |
 /// | `Swaption_CCY_Index_Expiry_SwapTenor[_FixedFreq[_FloatFreq]]_Strike_VolType[_FixedDayCounter[_FloatDayCounter]]` | Swaption volatility with independent underlying coupon day counts. |
 ///
-/// `Strike` expands to `Absolute_0.04`, `Relative_0.01` or `ATM`. `Absolute` specifies
-/// the strike itself; `Relative` adds an offset to the forward; `ATM` uses the
-/// forward and needs no numeric strike. For example,
-/// `Swaption_USD_SOFR_1Y_5Y_ATM_Black` quotes the volatility of an at-the-money
-/// option expiring in one year on a five-year SOFR swap.
+/// `Absolute_0.04` sets a strike of 4%. `Relative_0.01` stores a relative
+/// strike and `ATM` identifies an at-the-money quote. An omitted number after
+/// `Absolute` or `Relative` defaults to zero. The cap and swaption calibration
+/// builders resolve [`Strike`] with a forward of zero. For a known contractual
+/// strike, supply its absolute value.
 ///
-/// `VolType` is `Black` for lognormal volatility or `Normal` for absolute-rate
-/// volatility. Volatilities use decimals: a Black value of
-/// `0.20` means 20%. The caplet/floorlet `Strategy` field accepts `Straddle`,
-/// `Strangle`, `RiskReversal` or `Butterfly`, as defined by `OptionStrategy`.
+/// `Swaption_USD_SOFR_1Y_5Y_ATM_Black` quotes a one-year option on a five-year
+/// SOFR swap. A Black quote of `0.20` means 20% annualized volatility. A normal
+/// rate volatility of `0.005` means 50 basis points per square-root year.
+/// Caplet and floorlet quotes also specify an [`OptionStrategy`].
 ///
 /// # Day-count parameters
 ///
@@ -1461,12 +1463,11 @@ impl QuoteDetails {
         Ok(det)
     }
 
-    /// `{Instrument}_CCY_{Index}_{Tenor}[_{Freq}]_{Strike}_{VolType}` (without strike value)
+    /// Parses a cap or floor volatility identifier.
     ///
-    /// `{Instrument}_CCY_{Index}_{Tenor}[_{Freq}]_{Strike}_{StrikeValue}_{VolType}` (with strike value)
-    ///
-    /// e.g. `CapFloor_USD_SOFR_1Y_Absolute_Black` or
-    /// `CapFloor_USD_SOFR_1Y_Quarterly_Absolute_Black`
+    /// `CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black` specifies quarterly
+    /// payments over one year and a 3% strike. The optional frequency follows
+    /// the tenor. A day-count convention may follow the volatility type.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
@@ -1631,12 +1632,12 @@ impl QuoteDetails {
         )
     }
 
-    /// Swaption identifier parser.
+    /// Parses the option expiry followed by the underlying swap tenor.
     ///
-    /// `{Instrument}_CCY_{Index}_{Expiry}_{SwapTenor}[_{PayFreq}_{RecvFreq}]_{Strike}_{VolType}` (no strike value)
-    /// `{Instrument}_CCY_{Index}_{Expiry}_{SwapTenor}[_{PayFreq}_{RecvFreq}]_{Strike}_{StrikeValue}_{VolType}` (with strike value)
-    /// e.g. `Swaption_USD_SOFR_3M_2Y_Absolute_Black` or
-    /// `Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_Black`
+    /// In `Swaption_USD_SOFR_3M_2Y_Annual_Quarterly_Absolute_0.04_Black`,
+    /// the option expires in three months. The two-year swap pays fixed coupons
+    /// annually at 4% and floating coupons quarterly. Either frequency can use
+    /// the index default. An empty fixed slot preserves a floating override.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
@@ -2030,7 +2031,7 @@ where
     }
 }
 
-/// Contains the quote information.
+/// Contract details and the observed market levels for that contract.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Quote {
     details: QuoteDetails,
@@ -2056,23 +2057,20 @@ impl Quote {
         &self.levels
     }
 
-    /// Builds a concrete financial instrument from this quote.
+    /// Builds the calibration instrument for a selected market level.
     ///
-    /// # Arguments
-    /// * `reference_date` – the as-of / valuation date. Tenors are rolled
-    ///   from this date to determine maturity / delivery.
-    /// * `level` – which price level to extract (`Mid`, `Bid`, `Ask`).
-    /// * `fx_spot` – optional FX spot rate for cross-currency instruments.
-    ///   When provided, the domestic notional is set to
-    ///   `fx_spot × foreign_notional` so that notional exchanges are
-    ///   balanced at inception.
+    /// `reference_date` anchors settlement and expiry calculations. The quote
+    /// level selects the market observation. Trade size and long or short
+    /// direction are separate from the bid, mid or ask selection.
+    ///
+    /// Swaps use a unit notional. For cross-currency swaps, `fx_spot` is
+    /// domestic currency per unit of foreign currency. The foreign notional
+    /// is one and the domestic notional equals spot, or one if omitted.
     ///
     /// # Errors
-    /// Returns an error when:
-    /// * the quote level is unavailable,
-    /// * required detail fields are missing,
-    /// * the instrument type is not directly buildable (e.g. vol-only quotes), or
-    /// * the underlying maker returns an error.
+    /// Returns an error for missing levels or terms, invalid contracts, or
+    /// quotes consumed directly by a curve builder, including CDS, discount
+    /// factors, zero rates and futures convexity adjustments.
     pub fn build_instrument(
         &self,
         reference_date: Date,
@@ -2210,7 +2208,7 @@ impl Quote {
             .ok_or_else(|| QSError::ValueNotSetErr(format!("Market index on {context}")))
     }
 
-    /// OIS swap - mid value is the fixed rate.
+    /// Builds a receive-fixed OIS at the selected annual decimal rate.
     fn build_ois<T: Scalar + Default>(
         &self,
         rate: f64,
@@ -2639,7 +2637,7 @@ impl Quote {
         Ok(CalibrationInstrumentType::FloatFloatCrossCurrencySwap(xccy))
     }
 
-    /// European Fx Call — strike and expiry from details.
+    /// Builds a European call on the base currency.
     fn build_fx_call<T: Scalar + Default>(
         &self,
         reference_date: Date,
@@ -2647,7 +2645,7 @@ impl Quote {
         self.build_fx_option(reference_date, EuroOptionType::Call)
     }
 
-    /// European Fx Call — strike and expiry from details.
+    /// Builds a European put on the base currency.
     fn build_fx_put<T: Scalar + Default>(
         &self,
         reference_date: Date,
@@ -2738,10 +2736,8 @@ impl Quote {
         })
     }
 
-    /// Builds a single `CapletFloorlet` from a vol quote.
-    ///
-    /// The quote value is the market vol; the strike, expiry, and index tenor
-    /// are extracted from the parsed `QuoteDetails`.
+    /// Builds a caplet from the quoted strike, expiry and index tenor.
+    /// The observed volatility remains a calibration input.
     fn build_caplet_floorlet(&self, reference_date: Date) -> Result<CalibrationInstrumentType> {
         use crate::instruments::rates::capletfloorlet::{
             CapletFloorlet as CFL, CapletFloorletType,
@@ -2780,8 +2776,7 @@ impl Quote {
         Ok(CalibrationInstrumentType::CapletFloorlet(cfl))
     }
 
-    /// Interest rate Cap or Floor — strike and tenor from details.
-    /// The quote value is used as the strike when the details don't carry one.
+    /// Builds a cap, falling back to the quote level only if no strike is set.
     fn build_cap_floor<T: Scalar + Default>(
         &self,
         value: f64,
@@ -2797,8 +2792,6 @@ impl Quote {
         let rd = market_index.rate_index_details()?.rate_definition();
         let rd = d.day_counter().map_or(rd, |dc| rd.with_day_counter(dc));
 
-        // The quote value is treated as the strike. If the details already
-        // carry a parsed strike, prefer that.
         let strike = d.strike().unwrap_or(Strike::Absolute(value)).resolve(0.0);
 
         // Default to Cap for the quote-driven builder.
@@ -2825,9 +2818,8 @@ impl Quote {
         Ok(CalibrationInstrumentType::CapFloor(cf))
     }
 
-    /// European swaption — builds the underlying swap and wraps it.
-    /// The quote value is used as the strike (fixed rate) when the details
-    /// don't carry one.
+    /// Builds a payer swaption with the underlying swap starting at expiry.
+    /// The quote level supplies the fixed rate only if no strike is set.
     fn build_swaption<T: Scalar + Default>(
         &self,
         value: f64,
@@ -2892,14 +2884,26 @@ mod tests {
         Date::new(2026, 2, 24)
     }
 
-    // -- FromStr round-trips ------------------------------------------------
-
     #[test]
-    fn parse_ois_identifier() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
-        assert_eq!(det.identifier(), "OIS_USD_SOFR_1Y");
-        assert_eq!(*det.instrument(), QuoteInstrument::OIS);
-        assert_eq!(det.currency(), Some(Currency::USD));
+    fn ois_frequency_slots_select_fixed_and_overnight_schedules() -> Result<()> {
+        for (identifier, fixed, overnight) in [
+            ("OIS_USD_SOFR_1Y", None, None),
+            ("OIS_USD_SOFR_1Y_Annual", Some(Frequency::Annual), None),
+            (
+                "OIS_USD_SOFR_1Y_Semiannual_Quarterly",
+                Some(Frequency::Semiannual),
+                Some(Frequency::Quarterly),
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(details.identifier(), identifier);
+            assert_eq!(*details.instrument(), QuoteInstrument::OIS);
+            assert_eq!(details.currency(), Some(Currency::USD));
+            assert_eq!(details.market_index(), Some(&MarketIndex::SOFR));
+            assert_eq!(details.pay_leg_frequency(), fixed, "{identifier}");
+            assert_eq!(details.receive_leg_frequency(), overnight, "{identifier}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2971,13 +2975,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_cap_floor_identifier() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_Black".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::CapFloor);
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.0)));
-
-        let det2: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_0.03_Black".parse().unwrap();
-        assert_eq!(det2.strike(), Some(Strike::Absolute(0.03)));
+    fn cap_frequency_and_strike_are_independent() -> Result<()> {
+        for (identifier, frequency, strike) in [
+            ("CapFloor_USD_SOFR_1Y_Absolute_Black", None, 0.0),
+            ("CapFloor_USD_SOFR_1Y_Absolute_0.03_Black", None, 0.03),
+            (
+                "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_Black",
+                Some(Frequency::Quarterly),
+                0.0,
+            ),
+            (
+                "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black",
+                Some(Frequency::Quarterly),
+                0.03,
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(*details.instrument(), QuoteInstrument::CapFloor);
+            assert_eq!(details.pay_leg_frequency(), frequency, "{identifier}");
+            assert_eq!(
+                details.strike(),
+                Some(Strike::Absolute(strike)),
+                "{identifier}"
+            );
+            assert_eq!(
+                details.vol_type(),
+                Some(&VolatilityType::Black),
+                "{identifier}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2990,9 +3017,44 @@ mod tests {
     }
 
     #[test]
-    fn parse_swaption_identifier() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_Black".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::EuropeanSwaption);
+    fn swaption_expiry_and_tenor_precede_optional_leg_frequencies() -> Result<()> {
+        for (identifier, fixed, floating, strike) in [
+            (
+                "Swaption_USD_SOFR_3M_2Y_Absolute_Black",
+                None,
+                None,
+                Strike::Absolute(0.0),
+            ),
+            (
+                "Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_0.04_Black",
+                Some(Frequency::Semiannual),
+                Some(Frequency::Semiannual),
+                Strike::Absolute(0.04),
+            ),
+            (
+                "Swaption_USD_SOFR_3M_2Y__Quarterly_ATM_Black",
+                None,
+                Some(Frequency::Quarterly),
+                Strike::Atm,
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(*details.instrument(), QuoteInstrument::EuropeanSwaption);
+            assert_eq!(
+                details.option_expiry(),
+                Some(Period::new(3, TimeUnit::Months))
+            );
+            assert_eq!(details.tenor(), Some(Period::new(2, TimeUnit::Years)));
+            assert_eq!(details.pay_leg_frequency(), fixed, "{identifier}");
+            assert_eq!(details.receive_leg_frequency(), floating, "{identifier}");
+            assert_eq!(details.strike(), Some(strike), "{identifier}");
+            assert_eq!(
+                details.vol_type(),
+                Some(&VolatilityType::Black),
+                "{identifier}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -3229,10 +3291,11 @@ mod tests {
         let inst = quote
             .build_instrument(ref_date(), Level::Mid, None)
             .unwrap();
-        assert!(matches!(
-            inst,
-            CalibrationInstrumentType::EuropeanSwaption(_)
-        ));
+        let CalibrationInstrumentType::EuropeanSwaption(option) = inst else {
+            panic!("expected a European swaption");
+        };
+        assert!(matches!(option.underlying_type(), SwaptionType::Payer));
+        assert!((option.strike() - 0.04).abs() < 1e-12);
     }
 
     #[test]
@@ -3242,7 +3305,11 @@ mod tests {
         let inst = quote
             .build_instrument(ref_date(), Level::Mid, None)
             .unwrap();
-        assert!(matches!(inst, CalibrationInstrumentType::CapFloor(_)));
+        let CalibrationInstrumentType::CapFloor(cap) = inst else {
+            panic!("expected a cap");
+        };
+        assert!(matches!(cap.payoff_type(), CapFloorType::Cap));
+        assert_eq!(cap.strike(), Strike::Absolute(0.03));
     }
 
     #[test]
@@ -3252,34 +3319,10 @@ mod tests {
                 .parse()
                 .unwrap();
         let quote = Quote::new(details, QuoteLevels::with_mid(0.33));
-        let result = quote.build_instrument(ref_date(), Level::Mid, None);
-        assert!(result.is_ok());
-        let inst = result.unwrap();
+        let inst = quote
+            .build_instrument(ref_date(), Level::Mid, None)
+            .expect("caplet calibration instrument");
         assert!(matches!(inst, CalibrationInstrumentType::CapletFloorlet(_)));
-    }
-
-    // -- frequency parsing --------------------------------------------------
-
-    #[test]
-    fn parse_ois_with_frequencies() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y_Semiannual_Quarterly".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::OIS);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.receive_leg_frequency(), Some(Frequency::Quarterly));
-    }
-
-    #[test]
-    fn parse_ois_with_single_frequency() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y_Annual".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Annual));
-        assert_eq!(det.receive_leg_frequency(), None);
-    }
-
-    #[test]
-    fn parse_ois_without_frequency_still_works() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-        assert_eq!(det.receive_leg_frequency(), None);
     }
 
     #[test]
@@ -3455,105 +3498,86 @@ mod tests {
         Ok(())
     }
 
+    fn assert_swap_coupon_terms(
+        identifier: &str,
+        swap: &Swap<f64>,
+        (fixed_count, fixed_basis): (usize, DayCounter),
+        (floating_count, floating_basis): (usize, DayCounter),
+    ) -> Result<()> {
+        let fixed_coupons = swap
+            .fixed_leg()
+            .cashflows()
+            .iter()
+            .filter(|cashflow| matches!(cashflow, CashflowType::FixedRateCoupon(_)))
+            .count();
+        let floating_coupons = swap
+            .floating_leg()
+            .cashflows()
+            .iter()
+            .filter(|cashflow| matches!(cashflow, CashflowType::FloatingRateCoupon(_)))
+            .count();
+        assert_eq!(fixed_coupons, fixed_count, "fixed coupons on {identifier}");
+        assert_eq!(
+            floating_coupons, floating_count,
+            "floating coupons on {identifier}"
+        );
+        assert_leg_day_count(swap.fixed_leg(), fixed_basis)?;
+        assert_leg_day_count(swap.floating_leg(), floating_basis)
+    }
+
     #[test]
     fn swap_defaults_follow_each_index_and_preserve_partial_overrides() -> Result<()> {
+        use DayCounter::{Actual360, Actual365, Thirty360};
+
         let reference = Date::new(2026, 10, 2);
-        for (identifier, fixed_count, floating_count, fixed_dc, floating_dc, start) in [
-            (
-                "Swap_JPY_TIBOR6m_1Y",
-                2,
-                2,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
-            (
-                "Swap_NOK_NIBOR6m_1Y",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
-            ),
+        let spot = Date::new(2026, 10, 6);
+        for (identifier, fixed, floating, start) in [
+            ("Swap_JPY_TIBOR6m_1Y", (2, Actual365), (2, Actual365), spot),
+            ("Swap_NOK_NIBOR6m_1Y", (1, Thirty360), (2, Actual360), spot),
             (
                 "Swap_NZD_BKBM3m_1Y",
-                2,
-                4,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (2, Actual365),
+                (4, Actual365),
                 reference,
             ),
-            (
-                "Swap_AUD_BBSW3m_1Y",
-                4,
-                4,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
-            (
-                "Swap_AUD_BBSW6m_5Y",
-                10,
-                10,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
+            ("Swap_AUD_BBSW3m_1Y", (4, Actual365), (4, Actual365), spot),
+            ("Swap_AUD_BBSW6m_5Y", (10, Actual365), (10, Actual365), spot),
             (
                 "Swap_GBP_SONIA_1Y",
-                1,
-                1,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (1, Actual365),
+                (1, Actual365),
                 reference,
             ),
-            (
-                "Swap_USD_SOFR_1Y",
-                1,
-                1,
-                DayCounter::Actual360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
-            ),
-            // Each supplied positional field leaves every other index default intact.
+            ("Swap_USD_SOFR_1Y", (1, Actual360), (1, Actual360), spot),
+            // Override one convention at a time, keeping the other NIBOR defaults.
             (
                 "Swap_NOK_NIBOR6m_1Y_Monthly",
-                12,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (12, Thirty360),
+                (2, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y__Quarterly",
-                1,
-                4,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (1, Thirty360),
+                (4, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y____Actual365",
-                1,
-                2,
-                DayCounter::Actual365,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (1, Actual365),
+                (2, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y_____Actual365",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
+                (1, Thirty360),
+                (2, Actual365),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y___0",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
+                (1, Thirty360),
+                (2, Actual360),
                 reference,
             ),
         ] {
@@ -3562,91 +3586,48 @@ mod tests {
             else {
                 panic!("expected swap for {identifier}");
             };
-            assert_eq!(
-                swap.fixed_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FixedRateCoupon(_)))
-                    .count(),
-                fixed_count,
-                "{identifier}"
-            );
-            assert_eq!(
-                swap.floating_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FloatingRateCoupon(_)))
-                    .count(),
-                floating_count,
-                "{identifier}"
-            );
+            assert_swap_coupon_terms(identifier, &swap, fixed, floating)?;
             let first = swap
                 .fixed_leg()
                 .cashflows()
                 .iter()
-                .find_map(|cf| match cf {
+                .find_map(|cashflow| match cashflow {
                     CashflowType::FixedRateCoupon(coupon) => Some(coupon),
                     _ => None,
                 })
-                .expect("fixed coupon");
+                .expect("first fixed coupon");
             assert_eq!(first.accrual_start_date(), start, "{identifier}");
-            assert_leg_day_count(swap.fixed_leg(), fixed_dc)?;
-            assert_leg_day_count(swap.floating_leg(), floating_dc)?;
         }
         Ok(())
     }
 
     #[test]
     fn swaption_underlying_uses_index_swap_defaults() -> Result<()> {
-        for (identifier, fixed_count, floating_count, fixed_dc, floating_dc) in [
+        use DayCounter::{Actual360, Actual365, Thirty360};
+
+        for (identifier, fixed, floating) in [
             (
                 "Swaption_EUR_EURIBOR6m_1Y_2Y_ATM_Black",
-                2,
-                4,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
+                (2, Thirty360),
+                (4, Actual360),
             ),
             (
                 "Swaption_JPY_TIBOR3m_1Y_2Y_ATM_Black",
-                4,
-                8,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (4, Actual365),
+                (8, Actual365),
             ),
             (
                 "Swaption_NOK_NIBOR6m_1Y_2Y__Quarterly_ATM_Black__Actual365",
-                2,
-                8,
-                DayCounter::Thirty360,
-                DayCounter::Actual365,
+                (2, Thirty360),
+                (8, Actual365),
             ),
         ] {
             let CalibrationInstrumentType::EuropeanSwaption(option) =
                 day_count_quote(identifier)?.build_instrument(ref_date(), Level::Mid, None)?
             else {
-                panic!("expected swaption");
+                panic!("expected swaption for {identifier}");
             };
-            let swap = option.underlying();
-            assert_eq!(
-                swap.fixed_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FixedRateCoupon(_)))
-                    .count(),
-                fixed_count,
-                "{identifier}"
-            );
-            assert_eq!(
-                swap.floating_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FloatingRateCoupon(_)))
-                    .count(),
-                floating_count,
-                "{identifier}"
-            );
-            assert_leg_day_count(swap.fixed_leg(), fixed_dc)?;
-            assert_leg_day_count(swap.floating_leg(), floating_dc)?;
+            assert_swap_coupon_terms(identifier, option.underlying(), fixed, floating)?;
         }
         Ok(())
     }
@@ -4052,39 +4033,6 @@ mod tests {
         assert_eq!(det.receive_leg_frequency(), Some(Frequency::Quarterly));
     }
 
-    #[test]
-    fn parse_swaption_with_frequencies() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_0.04_Black"
-            .parse()
-            .unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::EuropeanSwaption);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.receive_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.04)));
-    }
-
-    #[test]
-    fn parse_swaption_without_frequencies_still_works() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_Black".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-        assert_eq!(det.receive_leg_frequency(), None);
-    }
-
-    #[test]
-    fn parse_cap_floor_with_frequency() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black"
-            .parse()
-            .unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::CapFloor);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Quarterly));
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.03)));
-    }
-
-    #[test]
-    fn parse_cap_floor_without_frequency_still_works() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_Black".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-    }
     fn day_count_quote(identifier: &str) -> Result<Quote> {
         Ok(Quote::new(identifier.parse()?, QuoteLevels::with_mid(0.03)))
     }

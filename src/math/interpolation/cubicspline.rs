@@ -176,7 +176,7 @@ impl StaticInterpolate<Recorded> for CubicSplineInterpolator {
         // Compute second derivatives (moments) M via the Thomas algorithm.
         let m = compute_moments_dual(x_, y_);
 
-        // Locate interval using the real part.
+        // Use the primal value to select the interval.
         let idx =
             match x_.binary_search_by(|&probe| probe.partial_cmp(&x).unwrap_or(Ordering::Equal)) {
                 Ok(i) => i.min(n - 2),
@@ -298,50 +298,31 @@ mod tests {
     }
 
     #[test]
-    fn test_cubic_spline_recorded() {
-        let x_ = vec![
-            Recorded::from(0.0),
-            Recorded::from(1.0),
-            Recorded::from(2.0),
-            Recorded::from(3.0),
-        ];
-        let y_ = vec![
-            Recorded::from(0.0),
-            Recorded::from(1.0),
-            Recorded::from(4.0),
-            Recorded::from(9.0),
-        ];
-        let x = Recorded::from(1.5);
-        let y = CubicSplineInterpolator::interpolate(x, &x_, &y_, true).unwrap();
-        // Should be close to 1.5^2 = 2.25 for quadratic data
-        assert!(
-            (y.value() - 2.25).abs() < 0.5,
-            "expected ~2.25, got {}",
-            y.value()
-        );
+    fn recorded_spline_matches_the_natural_spline_at_the_midpoint() {
+        let knots = [0.0, 1.0, 2.0, 3.0].map(Recorded::from);
+        let values = [0.0, 1.0, 4.0, 9.0].map(Recorded::from);
+        let midpoint =
+            CubicSplineInterpolator::interpolate(Recorded::from(1.5), &knots, &values, true)
+                .unwrap();
+        // Both interior second derivatives are 12/5, reducing the linear midpoint by 0.3.
+        assert!((midpoint.value() - 2.2).abs() < 1e-12);
     }
 
     #[test]
-    fn test_cubic_spline_ad_sensitivities() {
+    fn natural_spline_sensitivities_include_the_nonadjacent_pillar() {
         Recording::start();
-        let x_ = vec![
-            Recorded::from(0.0),
-            Recorded::from(1.0),
-            Recorded::from(2.0),
-        ];
-        let y_ = vec![
-            Recorded::from(0.0),
-            Recorded::from(1.0),
-            Recorded::from(4.0),
-        ];
-        let x = Recorded::from(0.5);
-        let y = CubicSplineInterpolator::interpolate(x, &x_, &y_, true).unwrap();
-        // Just check that differentiate doesn't panic and produces finite adjoints.
-        let _ = y.differentiate();
-        for yi in &y_ {
-            if let Ok(adj) = yi.derivative() {
-                assert!(adj.value().is_finite(), "derivative is not finite");
-            }
+        let knots = [0.0, 1.0, 2.0].map(Recorded::from);
+        let pillars = [0.0, 1.0, 4.0].map(Recorded::new);
+        let midpoint =
+            CubicSplineInterpolator::interpolate(Recorded::from(0.5), &knots, &pillars, true)
+                .unwrap();
+        // On this grid S(0.5) = (13*y0 + 22*y1 - 3*y2) / 32.
+        assert!((midpoint.value() - 10.0 / 32.0).abs() < 1e-12);
+        midpoint.differentiate().expect("spline sensitivity");
+        for (pillar, numerator) in pillars.into_iter().zip([13.0, 22.0, -3.0]) {
+            let weight = pillar.derivative().expect("pillar weight").value();
+            assert!((weight - numerator / 32.0).abs() < 1e-12, "weight {weight}");
         }
+        Recording::stop();
     }
 }

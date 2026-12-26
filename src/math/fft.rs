@@ -1,8 +1,9 @@
-//! Radix-2 Cooley–Tukey Fast Fourier Transform (forward DFT).
+//! Radix-2 Cooley–Tukey fast Fourier transform (forward DFT).
 //!
-//! Operates **in-place** on slices of [`Complex<T>`](num_complex::Complex) whose length
-//! is a power of two, with empty and singleton slices accepted as no-ops.
-//! The scalar `T` must implement [`Scalar`](crate::ad::scalar::Scalar).
+//! The transform updates the real and imaginary parts of each
+//! [`Complex<T>`](num_complex::Complex) in place using the
+//! [scalar operations](crate::ad::scalar::Scalar) of `T`. The length must be a power of two.
+//! Empty and single-element slices remain unchanged.
 //!
 //! # Example
 //! ```

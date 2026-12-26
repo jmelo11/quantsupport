@@ -45,10 +45,7 @@ use crate::{
 /// discounted numeraire-deflated value)`.
 pub type CapturedCashflow = (Date, Option<Currency>, NumericType, NumericType);
 
-/// # Value
-/// Enum representing the possible values of a variable
-/// in the scripting language. We could say that this language
-/// is dynamically typed.
+/// A script variable can hold a different type after each assignment.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// Boolean script value.
@@ -126,8 +123,7 @@ impl Div for Value {
     }
 }
 
-/// # SingleScenarioEvaluator
-/// Visitor that evaluates the expression tree
+/// Evaluates a payoff script along one simulated market path.
 pub struct SingleScenarioEvaluator<'a> {
     variables: RefCell<Vec<Value>>,
     digit_stack: RefCell<Vec<NumericType>>,
@@ -147,7 +143,7 @@ pub struct SingleScenarioEvaluator<'a> {
 }
 
 impl<'a> SingleScenarioEvaluator<'a> {
-    /// Creates an evaluator without variables or simulation_path data.
+    /// Creates an evaluator without variables or a simulation path.
     pub fn new() -> Self {
         SingleScenarioEvaluator {
             variables: RefCell::new(Vec::new()),
@@ -168,7 +164,7 @@ impl<'a> SingleScenarioEvaluator<'a> {
         }
     }
 
-    /// Assigns the market-data simulation_path used by financial expressions.
+    /// Supplies market observations for financial expressions.
     pub fn with_simulation_path(mut self, simulation_path: &'a SimulationPath) -> Self {
         self.simulation_path = Some(simulation_path);
         self
@@ -866,87 +862,38 @@ impl<'a> Evaluator<'a> {
 
 #[cfg(test)]
 use crate::scripting::{
-    nodes::event::Event,
-    nodes::traits::NodeVisitor,
-    parsing::{lexer::Lexer, parser::Parser},
-    visitors::varindexer::VarIndexer,
+    nodes::event::Event, nodes::traits::NodeVisitor, visitors::varindexer::VarIndexer,
 };
 
 #[cfg(test)]
-mod general_tests {
+mod node_tests {
 
     use super::*;
 
     #[test]
-    fn test_add_node() {
-        let mut base = Node::new_base();
-        let mut add = Node::new_add();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(1.0);
-
-        add.add_child(c1);
-        add.add_child(c2);
-        base.add_child(add);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 2.0);
-    }
-
-    #[test]
-    fn test_subtract_node() {
-        let mut base = Node::new_base();
-        let mut subtract = Node::new_subtract();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(1.0);
-
-        subtract.add_child(c1);
-        subtract.add_child(c2);
-        base.add_child(subtract);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 0.0);
-    }
-
-    #[test]
-    fn test_multiply_node() {
-        let mut base = Node::new_base();
-        let mut multiply = Node::new_multiply();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-
-        multiply.add_child(c1);
-        multiply.add_child(c2);
-        base.add_child(multiply);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 2.0);
-    }
-
-    #[test]
-    fn test_divide_node() {
-        let mut base = Node::new_base();
-        let mut divide = Node::new_divide();
-
-        let c1 = Node::new_constant(4.0);
-        let c2 = Node::new_constant(2.0);
-
-        divide.add_child(c1);
-        divide.add_child(c2);
-        base.add_child(divide);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 2.0);
+    fn binary_arithmetic_preserves_operand_order() {
+        for (mut operation, left, right, expected) in [
+            (Node::new_add(), 1.0, 1.0, 2.0),
+            (Node::new_subtract(), 1.0, 1.0, 0.0),
+            (Node::new_subtract(), 3.0, 5.0, -2.0),
+            (Node::new_multiply(), 1.0, 2.0, 2.0),
+            (Node::new_divide(), 4.0, 2.0, 2.0),
+            (Node::new_min(), 1.0, 2.0, 1.0),
+            (Node::new_max(), 1.0, 2.0, 2.0),
+            (Node::new_pow(), 2.0, 3.0, 8.0),
+        ] {
+            operation.add_child(Node::new_constant(left));
+            operation.add_child(Node::new_constant(right));
+            let mut expression = Node::new_base();
+            expression.add_child(operation);
+            let evaluator = SingleScenarioEvaluator::new();
+            evaluator.const_visit(&expression).unwrap();
+            let result = evaluator.digit_stack().pop().unwrap().value();
+            assert!(
+                (result - expected).abs() < 1e-12,
+                "{expression:?} gave {result}"
+            );
+        }
     }
 
     #[test]
@@ -1053,94 +1000,29 @@ mod general_tests {
     }
 
     #[test]
-    fn test_equal() {
-        let mut base = Node::new_base();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(1.0);
-
-        let mut equal = Node::new_equal();
-        equal.add_child(c1);
-        equal.add_child(c2);
-
-        base.add_child(equal);
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(1);
-        evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
-    }
-
-    #[test]
-    fn test_superior() {
-        let mut base = Node::new_base();
-
-        let c1 = Node::new_constant(2.0);
-        let c2 = Node::new_constant(1.0);
-
-        let mut and = Node::new_superior();
-        and.add_child(c1);
-        and.add_child(c2);
-
-        base.add_child(and);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
-    }
-
-    #[test]
-    fn test_inferior() {
-        let mut base = Node::new_base();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-
-        let mut and = Node::new_inferior();
-        and.add_child(c1);
-        and.add_child(c2);
-
-        base.add_child(and);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
-    }
-
-    #[test]
-    fn test_superior_or_equal() {
-        let mut base = Node::new_base();
-
-        let c1 = Node::new_constant(2.0);
-        let c2 = Node::new_constant(1.0);
-
-        let mut and = Node::new_superior_or_equal();
-        and.add_child(c1);
-        and.add_child(c2);
-
-        base.add_child(and);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
-    }
-
-    #[test]
-    fn test_inferior_or_equal() {
-        let mut base = Node::new_base();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-
-        let mut and = Node::new_inferior_or_equal();
-        and.add_child(c1);
-        and.add_child(c2);
-
-        base.add_child(and);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
+    fn comparisons_distinguish_strict_and_inclusive_boundaries() {
+        for (mut comparison, left, right, expected) in [
+            (Node::new_equal(), 1.0, 1.0, true),
+            (Node::new_equal(), 1.0, 2.0, false),
+            (Node::new_not_equal(), 1.0, 2.0, true),
+            (Node::new_not_equal(), 1.0, 1.0, false),
+            (Node::new_superior(), 2.0, 1.0, true),
+            (Node::new_superior(), 1.0, 1.0, false),
+            (Node::new_superior_or_equal(), 2.0, 1.0, true),
+            (Node::new_superior_or_equal(), 1.0, 1.0, true),
+            (Node::new_inferior(), 1.0, 2.0, true),
+            (Node::new_inferior(), 1.0, 1.0, false),
+            (Node::new_inferior_or_equal(), 1.0, 2.0, true),
+            (Node::new_inferior_or_equal(), 1.0, 1.0, true),
+        ] {
+            comparison.add_child(Node::new_constant(left));
+            comparison.add_child(Node::new_constant(right));
+            let mut expression = Node::new_base();
+            expression.add_child(comparison);
+            let evaluator = SingleScenarioEvaluator::new();
+            evaluator.const_visit(&expression).unwrap();
+            assert_eq!(evaluator.boolean_stack(), [expected], "{expression:?}");
+        }
     }
 
     #[test]
@@ -1307,411 +1189,189 @@ mod general_tests {
 }
 
 #[cfg(test)]
-mod expr_evaluator_tests {
+mod script_tests {
     use super::*;
 
-    #[test]
-    fn test_simple_addition() {
-        let script = "
-            x = 1;
-            y = 2;
-            z = x + y;
-        "
-        .to_string();
+    fn number(value: f64) -> Value {
+        Value::Number(NumericType::new(value))
+    }
 
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
+    fn evaluate(script: &str) -> (VarIndexer, Vec<Value>) {
+        let mut expression = Node::try_from(script).unwrap();
         let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
+        indexer.visit(&mut expression).unwrap();
         let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
+        evaluator.const_visit(&expression).unwrap();
+        (indexer, evaluator.variables())
+    }
 
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(1.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(3.0))
-        );
+    fn variable(script: &str, name: &str) -> Value {
+        let (indexer, values) = evaluate(script);
+        let index = indexer.get_variable_index(name).expect("declared variable");
+        values[index].clone()
     }
 
     #[test]
-    fn test_simple_if_condition() {
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 1 {
-                z = 3;
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(4.0))
-        );
+    fn arithmetic_reads_prior_assignments() {
+        let (_, values) = evaluate("x = 1; y = 2; z = x + y;");
+        assert_eq!(values, [number(1.0), number(2.0), number(3.0)]);
     }
 
     #[test]
-    fn test_if_else_condition() {
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 1 {
-                z = 3;
-            } else {
-                z = 4;
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(4.0))
-        );
+    fn branches_change_only_the_selected_variables() {
+        for (branch, expected) in [
+            ("if x == 1 { z = 3; }", 4.0),
+            ("if x == 1 { z = 3; } else { z = 4; }", 4.0),
+            ("if x == 1 { z = 3; } else { z = 6; }", 6.0),
+            (
+                "if x == 1 { z = 3; } else { if y == 1 { z = 4; } else { z = 5; } }",
+                5.0,
+            ),
+            (
+                "if x == 1 { z = 3; } if y == 1 { z = 4; } else { z = 5; }",
+                5.0,
+            ),
+        ] {
+            let script = format!("x = 2; y = 2; z = x + y; {branch}");
+            let (_, values) = evaluate(&script);
+            assert_eq!(
+                values,
+                [number(2.0), number(2.0), number(expected)],
+                "{branch}"
+            );
+        }
     }
 
     #[test]
-    fn test_nested_if_else_conditions() {
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 1 {
-                z = 3;
-            } else {
-                if y == 1 {
-                    z = 4;
-                } else {
-                    z = 5;
-                }
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(5.0))
-        );
+    fn variable_declared_in_a_skipped_branch_stays_null() {
+        for (threshold, sum, extra) in [(1, 4.0, Value::Null), (2, 3.0, number(4.0))] {
+            let script =
+                format!("x = 2; y = 2; z = x + y; if x == {threshold} {{ z = 3; w = 4; }}");
+            let (_, values) = evaluate(&script);
+            assert_eq!(
+                values,
+                [number(2.0), number(2.0), number(sum), extra],
+                "{script}"
+            );
+        }
     }
 
     #[test]
-    fn test_new_variable_in_if_condition() {
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 1 {
-                z = 3;
-                w = 4;
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(4.0))
-        );
-        assert_eq!(*evaluator.variables().get(3).unwrap(), Value::Null);
-
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 2 {
-                z = 3;
-                w = 4;
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(3.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(3).unwrap(),
-            Value::Number(NumericType::new(4.0))
-        );
+    fn string_assignments_can_replace_a_numeric_value() {
+        for (script, expected) in [
+            (r#"x = "Hello world";"#, "Hello world"),
+            (r#"x = 1; x = "String";"#, "String"),
+        ] {
+            assert_eq!(
+                variable(script, "x"),
+                Value::String(expected.into()),
+                "{script}"
+            );
+        }
     }
 
     #[test]
-    fn test_nested_if_else_conditions_2() {
-        let script = "
-            x = 2;
-            y = 2;
-            z = x + y;
-            if x == 1 {
-                z = 3;
-            }
-            if y == 1 {
-                z = 4;
-            } else {
-                z = 5;
-            }
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(1).unwrap(),
-            Value::Number(NumericType::new(2.0))
-        );
-        assert_eq!(
-            *evaluator.variables().get(2).unwrap(),
-            Value::Number(NumericType::new(5.0))
-        );
+    fn comparisons_assign_boolean_values() {
+        assert_eq!(variable("x = 1 < 2;", "x"), Value::Bool(true));
     }
 
     #[test]
-    fn test_string_assignment() {
-        let script = "
-            x = \"Hello world\";
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::String("Hello world".to_string())
-        );
+    fn loops_sum_an_inclusive_range_or_list() {
+        for (script, target) in [
+            (
+                "total = 0; for i in range(1,3) { total = total + i; }",
+                "total",
+            ),
+            ("sum = 0; for x in [1,2,3] { sum = sum + x; }", "sum"),
+            (
+                "arr = [1,2,3]; sum = 0; for v in arr { sum = sum + v; }",
+                "sum",
+            ),
+        ] {
+            assert_eq!(variable(script, target), number(6.0), "{script}");
+        }
     }
 
     #[test]
-    fn test_variable_reassignment() {
-        let script = "
-            x = 1;
-            x = \"String\";
-        "
-        .to_string();
-
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
-
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
-
-        assert_eq!(
-            *evaluator.variables().get(0).unwrap(),
-            Value::String("String".to_string())
-        );
+    fn list_assignment_evaluates_literals_and_variables_in_order() {
+        for script in ["a = [1,2];", "x = 1; a = [x, 2];"] {
+            assert_eq!(
+                variable(script, "a"),
+                Value::Array(vec![number(1.0), number(2.0)]),
+                "{script}"
+            );
+        }
     }
 
     #[test]
-    fn test_boolean_assignment_from_expression() {
-        let script = "
-            x = 1 < 2;
-        "
-        .to_string();
+    fn list_indexes_start_at_zero() {
+        assert_eq!(variable("arr = [1,2,3]; x = arr[1];", "x"), number(2.0));
+    }
 
-        let tokens = Lexer::new(script).tokenize().unwrap();
-        let mut nodes = Parser::new(tokens).parse().unwrap();
+    #[test]
+    fn compound_assignments_apply_in_order() {
+        let script = "x = 1; x += 2; x -= 1; x *= 3; x /= 2;";
+        assert_eq!(variable(script, "x"), number(3.0));
+    }
 
+    #[test]
+    fn literal_list_mean_uses_all_elements() {
+        assert_eq!(variable("avg = [1,2,3].mean();", "avg"), number(2.0));
+    }
+
+    #[test]
+    fn test_array_indexing_out_of_bounds() {
+        let script = "arr = [1,2,3]; x = arr[5];";
+        let mut expr = Node::try_from(script).unwrap();
         let indexer = VarIndexer::new();
-        indexer.visit(&mut nodes).unwrap();
-
+        indexer.visit(&mut expr).unwrap();
         let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&nodes).unwrap();
+        let result = evaluator.const_visit(&expr);
+        assert!(result.is_err());
+    }
 
-        assert_eq!(*evaluator.variables().get(0).unwrap(), Value::Bool(true));
+    #[test]
+    fn append_updates_mean_and_population_standard_deviation() {
+        let script = "arr = [1,2]; arr.append(3); mean_val = arr.mean(); std_val = arr.std();";
+        let (indexer, values) = evaluate(script);
+        let lookup = |name| &values[indexer.get_variable_index(name).expect("declared variable")];
+        assert_eq!(
+            lookup("arr"),
+            &Value::Array(vec![number(1.0), number(2.0), number(3.0)])
+        );
+        for (name, expected) in [("mean_val", 2.0), ("std_val", (2.0_f64 / 3.0).sqrt())] {
+            let Value::Number(actual) = lookup(name) else {
+                panic!("expected a number for {name}");
+            };
+            assert!((actual.value() - expected).abs() < 1e-8, "{name}");
+        }
     }
 }
 
 #[cfg(test)]
-mod ai_gen_tests {
+mod evaluator_tests {
 
     use super::*;
     #[test]
-    fn test_unary_plus_node() {
-        // Test the UnaryPlus node to ensure it correctly processes the value without changing it.
-        let mut base = Node::new_base();
-        let mut unary_plus = Node::new_unary_plus();
-
-        let c1 = Node::new_constant(1.0);
-
-        unary_plus.add_child(c1);
-        base.add_child(unary_plus);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 1.0);
-    }
-
-    #[test]
-    fn test_unary_minus_node() {
-        // Test the UnaryMinus node to ensure it correctly negates the value.
-        let mut base = Node::new_base();
-        let mut unary_minus = Node::new_unary_minus();
-
-        let c1 = Node::new_constant(1.0);
-
-        unary_minus.add_child(c1);
-        base.add_child(unary_minus);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), -1.0);
-    }
-
-    #[test]
-    fn test_min_node() {
-        // Test the Min node to ensure it correctly finds the minimum value between two constants.
-        let mut base = Node::new_base();
-        let mut min = Node::new_min();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-
-        min.add_child(c1);
-        min.add_child(c2);
-        base.add_child(min);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 1.0);
-    }
-
-    #[test]
-    fn test_max_node() {
-        // Test the Max node to ensure it correctly finds the maximum value between two constants.
-        let mut base = Node::new_base();
-        let mut max = Node::new_max();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-        max.add_child(c1);
-        max.add_child(c2);
-        base.add_child(max);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.digit_stack().pop().unwrap(), 2.0);
+    fn unary_operators_and_inverse_functions() {
+        for (mut operation, input, expected) in [
+            (Node::new_unary_plus(), 1.0, 1.0),
+            (Node::new_unary_minus(), 1.0, -1.0),
+            (Node::new_ln(), std::f64::consts::E, 1.0),
+            (Node::new_exp(), 1.0, std::f64::consts::E),
+        ] {
+            operation.add_child(Node::new_constant(input));
+            let mut expression = Node::new_base();
+            expression.add_child(operation);
+            let evaluator = SingleScenarioEvaluator::new();
+            evaluator.const_visit(&expression).unwrap();
+            let result = evaluator.digit_stack().pop().unwrap().value();
+            assert!((result - expected).abs() < f64::EPSILON, "{expression:?}");
+        }
     }
 
     #[test]
     fn test_fif_node() {
-        // Test the Fif node to ensure it correctly computes the functional if.
         let mut base = Node::new_base();
         let mut fif = Node::new_fif();
 
@@ -1727,60 +1387,6 @@ mod ai_gen_tests {
 
         let res = evaluator.digit_stack().pop().unwrap();
         assert!((res - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn test_pow_node() {
-        // Test the Pow node to ensure it correctly calculates the power of one constant to another.
-        let mut base = Node::new_base();
-        let mut pow = Node::new_pow();
-
-        let c1 = Node::new_constant(2.0);
-        let c2 = Node::new_constant(3.0);
-
-        pow.add_child(c1);
-        pow.add_child(c2);
-        base.add_child(pow);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        let value = evaluator.digit_stack().pop().unwrap().value();
-        assert!((value - 8.0).abs() < 1.0e-12);
-    }
-
-    #[test]
-    fn test_ln_node() {
-        // Test the Ln node to ensure it correctly calculates the natural logarithm of a constant.
-        let mut base = Node::new_base();
-        let mut ln = Node::new_ln();
-
-        let c1 = Node::new_constant(2.718281828459045);
-
-        ln.add_child(c1);
-        base.add_child(ln);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert!((evaluator.digit_stack().pop().unwrap() - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_exp_node() {
-        // Test the Exp node to ensure it correctly calculates the exponential of a constant.
-        let mut base = Node::new_base();
-        let mut exp = Node::new_exp();
-
-        let c1 = Node::new_constant(1.0);
-
-        exp.add_child(c1);
-        base.add_child(exp);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert!((evaluator.digit_stack().pop().unwrap() - 2.718281828459045).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1869,27 +1475,7 @@ mod ai_gen_tests {
     }
 
     #[test]
-    fn test_not_equal_node() {
-        // Test the NotEqual node to ensure it correctly evaluates the inequality of two constants.
-        let mut base = Node::new_base();
-        let mut not_equal = Node::new_not_equal();
-
-        let c1 = Node::new_constant(1.0);
-        let c2 = Node::new_constant(2.0);
-
-        not_equal.add_child(c1);
-        not_equal.add_child(c2);
-        base.add_child(not_equal);
-
-        let evaluator = SingleScenarioEvaluator::new();
-        evaluator.const_visit(&base).unwrap();
-
-        assert_eq!(evaluator.boolean_stack().pop().unwrap(), true);
-    }
-
-    #[test]
     fn test_add_assign_number() {
-        // Test the AddAssign trait for Value::Number to ensure it correctly adds two numbers.
         let mut a = Value::Number(NumericType::new(3.0));
         let b = Value::Number(NumericType::new(1.0));
         a += b;
@@ -1898,7 +1484,6 @@ mod ai_gen_tests {
 
     #[test]
     fn test_add_assign_string() {
-        // Test the AddAssign trait for Value::String to ensure it correctly concatenates two strings.
         let mut a = Value::String("Hello".to_string());
         let b = Value::String(" World".to_string());
         a += b;
@@ -1907,7 +1492,6 @@ mod ai_gen_tests {
 
     #[test]
     fn test_sub_assign_number() {
-        // Test the SubAssign trait for Value::Number to ensure it correctly subtracts two numbers.
         let mut a = Value::Number(NumericType::new(3.0));
         let b = Value::Number(NumericType::new(1.0));
         a -= b;
@@ -1915,116 +1499,38 @@ mod ai_gen_tests {
     }
 
     #[test]
-    fn test_add_number_and_string() {
-        // Test the Add trait for Value to ensure it returns Value::Null when adding a number and a string.
-        let a = Value::Number(NumericType::new(1.0));
-        let b = Value::String("Hello".to_string());
-        let result = a + b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_sub_number_and_string() {
-        // Test the Sub trait for Value to ensure it returns Value::Null when subtracting a string from a number.
-        let a = Value::Number(NumericType::new(1.0));
-        let b = Value::String("Hello".to_string());
-        let result = a - b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_mul_number_and_string() {
-        // Test the Mul trait for Value to ensure it returns Value::Null when multiplying a number and a string.
-        let a = Value::Number(NumericType::new(1.0));
-        let b = Value::String("Hello".to_string());
-        let result = a * b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_div_number_and_string() {
-        // Test the Div trait for Value to ensure it returns Value::Null when dividing a number by a string.
-        let a = Value::Number(NumericType::new(1.0));
-        let b = Value::String("Hello".to_string());
-        let result = a / b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_add_bool_and_number() {
-        // Test the Add trait for Value to ensure it returns Value::Null when adding a boolean and a number.
-        let a = Value::Bool(true);
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a + b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_sub_bool_and_number() {
-        // Test the Sub trait for Value to ensure it returns Value::Null when subtracting a number from a boolean.
-        let a = Value::Bool(true);
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a - b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_mul_bool_and_number() {
-        // Test the Mul trait for Value to ensure it returns Value::Null when multiplying a boolean and a number.
-        let a = Value::Bool(true);
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a * b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_div_bool_and_number() {
-        // Test the Div trait for Value to ensure it returns Value::Null when dividing a boolean by a number.
-        let a = Value::Bool(true);
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a / b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_add_null_and_number() {
-        // Test the Add trait for Value to ensure it returns Value::Null when adding a null and a number.
-        let a = Value::Null;
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a + b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_sub_null_and_number() {
-        // Test the Sub trait for Value to ensure it returns Value::Null when subtracting a number from a null.
-        let a = Value::Null;
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a - b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_mul_null_and_number() {
-        // Test the Mul trait for Value to ensure it returns Value::Null when multiplying a null and a number.
-        let a = Value::Null;
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a * b;
-        assert_eq!(result, Value::Null);
-    }
-
-    #[test]
-    fn test_div_null_and_number() {
-        // Test the Div trait for Value to ensure it returns Value::Null when dividing a null by a number.
-        let a = Value::Null;
-        let b = Value::Number(NumericType::new(1.0));
-        let result = a / b;
-        assert_eq!(result, Value::Null);
+    fn arithmetic_with_incompatible_values_returns_null() {
+        let number = Value::Number(NumericType::new(1.0));
+        for (left, right) in [
+            (number.clone(), Value::String("Hello".into())),
+            (Value::Bool(true), number.clone()),
+            (Value::Null, number),
+        ] {
+            assert_eq!(
+                left.clone() + right.clone(),
+                Value::Null,
+                "{left:?} + {right:?}"
+            );
+            assert_eq!(
+                left.clone() - right.clone(),
+                Value::Null,
+                "{left:?} - {right:?}"
+            );
+            assert_eq!(
+                left.clone() * right.clone(),
+                Value::Null,
+                "{left:?} * {right:?}"
+            );
+            assert_eq!(
+                left.clone() / right.clone(),
+                Value::Null,
+                "{left:?} / {right:?}"
+            );
+        }
     }
 
     #[test]
     fn test_expr_evaluator_with_variables() {
-        // Test the SingleScenarioEvaluator to ensure it correctly resizes the variables.
         let evaluator = SingleScenarioEvaluator::new().with_variables(3);
         assert_eq!(evaluator.variables().len(), 3);
         assert_eq!(
@@ -2035,203 +1541,25 @@ mod ai_gen_tests {
 
     #[test]
     fn test_expr_evaluator_boolean_stack() {
-        // Test the SingleScenarioEvaluator to ensure it correctly returns the boolean stack.
         let evaluator = SingleScenarioEvaluator::new();
         evaluator.boolean_stack.borrow_mut().push(true);
         assert_eq!(evaluator.boolean_stack(), vec![true]);
     }
 
     #[test]
-    fn test_expr_evaluator_is_lhs_variable() {
-        // Test the SingleScenarioEvaluator to ensure it correctly sets and gets the is_lhs_variable flag.
-        let evaluator = SingleScenarioEvaluator::new();
-        *evaluator.is_lhs_variable.borrow_mut() = true;
-        assert_eq!(*evaluator.is_lhs_variable.borrow_mut(), true);
-    }
-
-    #[test]
-    fn test_expr_evaluator_lhs_variable() {
-        // Test the SingleScenarioEvaluator to ensure it correctly sets and gets the lhs_variable.
-        let evaluator = SingleScenarioEvaluator::new();
-        let node = Node::new_constant(1.0);
-        *evaluator.lhs_variable.borrow_mut() = Some(node.clone());
-        assert_eq!(*evaluator.lhs_variable.borrow_mut(), Some(node));
-    }
-
-    #[test]
-    fn test_for_each_range_loop() {
-        let script = "total = 0; for i in range(1,3) { total = total + i; }";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("total").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(*v, NumericType::new(6.0));
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_for_each_list_loop() {
-        let script = "sum = 0; for x in [1,2,3] { sum = sum + x; }";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("sum").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(*v, NumericType::new(6.0));
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_list_assignment() {
-        let script = "a = [1,2];";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("a").unwrap();
-        if let Value::Array(arr) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(arr.len(), 2);
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_list_with_variable_values() {
-        let script = "x = 1; a = [x, 2];";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("a").unwrap();
-        if let Value::Array(arr) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(arr.len(), 2);
-            match arr[0] {
-                Value::Number(n) => assert_eq!(n, NumericType::new(1.0)),
-                _ => panic!("unexpected value"),
-            }
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_array_indexing() {
-        let script = "arr = [1,2,3]; x = arr[1];";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("x").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(*v, NumericType::new(2.0));
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_array_indexing_out_of_bounds() {
-        let script = "arr = [1,2,3]; x = arr[5];";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        let result = evaluator.const_visit(&expr);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_for_each_variable_loop() {
-        let script = "arr = [1,2,3]; sum = 0; for v in arr { sum = sum + v; }";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("sum").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(*v, NumericType::new(6.0));
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_compound_assignments() {
-        let script = "x = 1; x += 2; x -= 1; x *= 3; x /= 2;";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("x").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert_eq!(*v, NumericType::new(3.0));
-        } else {
-            panic!("variable not found");
-        }
-    }
-
-    #[test]
-    fn test_append_and_statistics() {
-        let script = "arr = [1,2]; arr.append(3); mean_val = arr.mean(); std_val = arr.std();";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let arr_idx = indexer.get_variable_index("arr").unwrap();
-        if let Value::Array(arr) = evaluator.variables().get(arr_idx).unwrap() {
-            assert_eq!(arr.len(), 3);
-        } else {
-            panic!("arr not found");
-        }
-        let mean_idx = indexer.get_variable_index("mean_val").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(mean_idx).unwrap() {
-            assert!((v.value() - 2.0).abs() < 1e-8);
-        } else {
-            panic!("mean not found");
-        }
-        let std_idx = indexer.get_variable_index("std_val").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(std_idx).unwrap() {
-            assert!((v.value() - 0.81649658).abs() < 1e-6);
-        } else {
-            panic!("std not found");
-        }
-    }
-
-    #[test]
-    fn test_mean_on_literal_list() {
-        let script = "avg = [1,2,3].mean();";
-        let mut expr = Node::try_from(script).unwrap();
-        let indexer = VarIndexer::new();
-        indexer.visit(&mut expr).unwrap();
-        let evaluator = SingleScenarioEvaluator::new().with_variables(indexer.get_variables_size());
-        evaluator.const_visit(&expr).unwrap();
-        let idx = indexer.get_variable_index("avg").unwrap();
-        if let Value::Number(v) = evaluator.variables().get(idx).unwrap() {
-            assert!((v.value() - 2.0).abs() < 1e-8);
-        } else {
-            panic!("avg not found");
-        }
+    fn assignment_clears_the_target_before_a_variable_read() {
+        let evaluator = SingleScenarioEvaluator::new().with_variables(1);
+        let variable = Node::new_variable_with_id("amount".into(), 0);
+        let assignment = Node::new_asign_with_values(variable.clone(), Node::new_constant(3.0));
+        evaluator.const_visit(&assignment).unwrap();
+        assert!(!*evaluator.is_lhs_variable.borrow());
+        assert!(evaluator.lhs_variable.borrow().is_none());
+        evaluator.const_visit(&variable).unwrap();
+        assert_eq!(evaluator.digit_stack().pop().unwrap(), 3.0);
     }
 
     #[test]
     fn test_expr_evaluator_with_simulation_path_none() {
-        // Test the SingleScenarioEvaluator to ensure it correctly handles None simulation_path.
         let evaluator = SingleScenarioEvaluator::new();
         assert!(evaluator.simulation_path.is_none());
     }

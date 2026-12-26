@@ -12,27 +12,16 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// Day count convention enum.
-///
-/// This enum represents different day count conventions used in financial calculations. Each variant corresponds to a specific
-/// method of calculating the number of days between two dates and the year fraction.
-/// The supported conventions include:
-/// - [`Self::Actual360`]: Counts the actual number of days between two dates and divides by 360.
-/// - [`Self::Actual365`]: Counts the actual number of days between two dates and divides by 365.
-/// - [`Self::Thirty360`]: Assumes each month has 30 days and each year has 360 days.
-/// - [`Self::Thirty360US`]: Similar to Thirty360 but with specific rules for end-of-month dates.
-/// - [`Self::ActualActual`]: Split at calendar-year boundaries with each year's
-///   own denominator, including all complete intervening years.
-/// - [`Self::Business252`]: Brazil Settlement business days in `[start, end)`, divided by 252.
+/// Convention for converting accrual dates to a day count and a year fraction.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DayCounter {
-    /// Actual/360 day count convention
+    /// Actual calendar days divided by 360.
     Actual360,
-    /// Actual/365 Fixed: actual calendar days divided by 365, including leap years.
+    /// Actual calendar days divided by 365, including leap years.
     Actual365,
-    /// 30/360 day count convention
+    /// 30/360 (ISMA) with the month-end adjustments in [`Thirty360`].
     Thirty360,
-    /// Legacy US-style 30/360; see [`Thirty360US`] for exact February adjustments.
+    /// US-style 30/360 with the February adjustments in [`Thirty360US`].
     Thirty360US,
     /// Calendar-year Actual/Actual including complete intervening years.
     ActualActual,
@@ -104,131 +93,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_day_count_standard() {
+    fn reversing_a_one_day_accrual_reverses_the_day_count_and_fraction() {
         let start = Date::new(2020, 1, 1);
         let end = Date::new(2020, 1, 2);
-
-        let day_count = DayCounter::Actual360.day_count(start, end);
-        assert_eq!(day_count, 1);
-        let day_count = DayCounter::Actual365.day_count(start, end);
-        assert_eq!(day_count, 1);
-        let day_count = DayCounter::Thirty360.day_count(start, end);
-        assert_eq!(day_count, 1);
-        let day_count = DayCounter::Thirty360US.day_count(start, end);
-        assert_eq!(day_count, 1);
-        let day_count = DayCounter::ActualActual.day_count(start, end);
-        assert_eq!(day_count, 1);
+        for (basis, denominator) in [
+            (DayCounter::Actual360, 360.0),
+            (DayCounter::Actual365, 365.0),
+            (DayCounter::Thirty360, 360.0),
+            (DayCounter::Thirty360US, 360.0),
+            (DayCounter::ActualActual, 366.0),
+        ] {
+            assert_eq!(basis.day_count(start, end), 1, "{basis:?}");
+            assert_eq!(basis.day_count(end, start), -1, "{basis:?}");
+            assert!(
+                (basis.year_fraction(start, end) - 1.0 / denominator).abs() < 1e-12,
+                "{basis:?}"
+            );
+            assert!(
+                (basis.year_fraction(end, start) + 1.0 / denominator).abs() < 1e-12,
+                "{basis:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_day_count_standard_inverted() {
-        let start = Date::new(2020, 1, 1);
-        let end = Date::new(2020, 1, 2);
-
-        let day_count = DayCounter::Actual360.day_count(end, start);
-        assert_eq!(day_count, -1);
-        let day_count = DayCounter::Actual365.day_count(end, start);
-        assert_eq!(day_count, -1);
-        let day_count = DayCounter::Thirty360.day_count(end, start);
-        assert_eq!(day_count, -1);
-        let day_count = DayCounter::Thirty360US.day_count(end, start);
-        assert_eq!(day_count, -1);
-        let day_count = DayCounter::ActualActual.day_count(end, start);
-        assert_eq!(day_count, -1);
-    }
-
-    fn almost_eq(a: f64, b: f64, eps: f64) -> bool {
-        (a - b).abs() < eps
-    }
-
-    #[test]
-    fn test_year_fraction() {
-        let start = Date::new(2020, 1, 1);
-        let end = Date::new(2020, 1, 2);
-
-        let year_fraction = DayCounter::Actual360.year_fraction(start, end);
-        assert!(almost_eq(year_fraction, 1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::Actual365.year_fraction(start, end);
-        assert!(almost_eq(year_fraction, 1.0 / 365.0, 1e-12));
-        let year_fraction = DayCounter::Thirty360.year_fraction(start, end);
-        assert!(almost_eq(year_fraction, 1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::Thirty360US.year_fraction(start, end);
-        assert!(almost_eq(year_fraction, 1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::ActualActual.year_fraction(start, end);
-        assert!(almost_eq(year_fraction, 1.0 / 366.0, 1e-12));
+    fn thirty_360_adjusts_an_ending_31st_only_for_late_month_starts() {
+        let december_10 = Date::new(2023, 12, 10);
+        let december_30 = Date::new(2023, 12, 30);
+        let december_31 = Date::new(2023, 12, 31);
+        let january_1 = Date::new(2024, 1, 1);
+        for (start, end, days) in [
+            (december_10, december_30, 20.0),
+            (december_10, december_31, 21.0),
+            (december_10, january_1, 21.0),
+            (december_30, december_31, 0.0),
+            (december_30, january_1, 1.0),
+            (december_31, january_1, 1.0),
+        ] {
+            let fraction = DayCounter::Thirty360.year_fraction(start, end);
+            assert!((fraction - days / 360.0).abs() < 1e-12, "{start} to {end}");
+        }
     }
 
     #[test]
-    fn test_year_fraction_inverse() {
-        let start = Date::new(2020, 1, 1);
-        let end = Date::new(2020, 1, 2);
-
-        let year_fraction = DayCounter::Actual360.year_fraction(end, start);
-        assert!(almost_eq(year_fraction, -1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::Actual365.year_fraction(end, start);
-        assert!(almost_eq(year_fraction, -1.0 / 365.0, 1e-12));
-        let year_fraction = DayCounter::Thirty360.year_fraction(end, start);
-        assert!(almost_eq(year_fraction, -1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::Thirty360US.year_fraction(end, start);
-        assert!(almost_eq(year_fraction, -1.0 / 360.0, 1e-12));
-        let year_fraction = DayCounter::ActualActual.year_fraction(end, start);
-        assert!(almost_eq(year_fraction, -1.0 / 366.0, 1e-12));
-    }
-
-    #[test]
-    fn test_year_fraction_trithy360_end_of_month() {
-        let start = Date::new(2023, 12, 10);
-        let end_1 = Date::new(2023, 12, 30);
-        let end_2 = Date::new(2023, 12, 31);
-
-        let yf_1 = DayCounter::Thirty360.year_fraction(start, end_1);
-        let yf_2 = DayCounter::Thirty360.year_fraction(start, end_2);
-        assert!(!almost_eq(yf_1, yf_2, 1e-12));
-    }
-
-    #[test]
-    fn test_year_fraction_trithy360_beetween_end_and_start_of_month() {
-        let start = Date::new(2023, 12, 10);
-        let end_1 = Date::new(2023, 12, 31);
-        let end_2 = Date::new(2024, 1, 1);
-
-        let yf_1 = DayCounter::Thirty360.year_fraction(start, end_1);
-        let yf_2 = DayCounter::Thirty360.year_fraction(start, end_2);
-        assert!(almost_eq(yf_1, yf_2, 1e-12));
-    }
-
-    #[test]
-    fn test_year_fraction_trithy360_star_in_end_of_month() {
-        let start = Date::new(2023, 12, 30);
-        let end_1 = Date::new(2023, 12, 31);
-        let end_2 = Date::new(2024, 1, 1);
-
-        let yf_1 = DayCounter::Thirty360.year_fraction(start, end_1);
-        let yf_2 = DayCounter::Thirty360.year_fraction(start, end_2);
-        assert!((yf_1 - yf_2).abs() > 1e-12);
-    }
-
-    #[test]
-    fn test_year_fraction_trithy360_leap_february() {
-        let start = Date::new(2024, 2, 10);
-        let end_1 = Date::new(2024, 2, 29);
-        let end_2 = Date::new(2024, 3, 1);
-
-        let yf_1 = DayCounter::Thirty360.year_fraction(start, end_1);
-        let yf_2 = DayCounter::Thirty360.year_fraction(start, end_2);
-
-        assert!(!almost_eq(yf_1, yf_2, 1e-12));
-    }
-
-    #[test]
-    fn test_year_fraction_trithy360_february() {
-        let start = Date::new(2023, 2, 10);
-        let end_1 = Date::new(2023, 2, 28);
-        let end_2 = Date::new(2023, 3, 1);
-
-        let yf_1 = DayCounter::Thirty360.year_fraction(start, end_1);
-        let yf_2 = DayCounter::Thirty360.year_fraction(start, end_2);
-
-        assert!(!almost_eq(yf_1, yf_2, 1e-12));
+    fn thirty_360_counts_february_end_without_a_month_end_adjustment() {
+        for (year, last_day, days) in [(2023, 28, 18.0), (2024, 29, 19.0)] {
+            let start = Date::new(year, 2, 10);
+            let february_end =
+                DayCounter::Thirty360.year_fraction(start, Date::new(year, 2, last_day));
+            let march_start = DayCounter::Thirty360.year_fraction(start, Date::new(year, 3, 1));
+            assert!((february_end - days / 360.0).abs() < 1e-12, "{year}");
+            assert!((march_start - 21.0 / 360.0).abs() < 1e-12, "{year}");
+        }
     }
 }
