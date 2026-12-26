@@ -103,8 +103,8 @@ pub enum ClaimEvaluationStrategy {
 
     /// Exercise metadata wrapping an inner claim.
     ///
-    /// The basic evaluator always evaluates the inner claim; it does not solve
-    /// an exercise policy or gate payment on an exercise decision.
+    /// The basic evaluator and preprocessing reject this variant until an
+    /// exercise policy can decide whether the inner claim pays.
     ExerciseContingent {
         /// Date the exercise may occur.
         exercise_date: Date,

@@ -51,10 +51,7 @@ fn sensitivities(result: &ExposureResult) -> Result<BTreeMap<String, f64>> {
         .ok_or_else(|| QSError::ValueNotSetErr("XVA sensitivities".to_string()))
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let curve = discount_curve()?;
-    let context = pricing_context(&curve);
-
+fn compare_swaps(context: &PricingContext) -> Result<(ExposureResult, ExposureResult)> {
     // Both products enter XVA as ordinary contingent claims. Running them
     // independently makes both exposure and AAD sensitivity comparisons explicit.
     let native_claims = native_swap()?.into_contingent_claims()?;
@@ -82,8 +79,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         frequency: Frequency::Quarterly,
     };
 
-    let native_result = run_xva(&context, config.clone(), native_claims)?;
-    let scripted_result = run_xva(&context, config, scripted_claims)?;
+    let native_result = run_xva(context, config.clone(), native_claims)?;
+    let scripted_result = run_xva(context, config, scripted_claims)?;
+    Ok((native_result, scripted_result))
+}
+
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let curve = discount_curve()?;
+    let context = pricing_context(&curve);
+    let (native_result, scripted_result) = compare_swaps(&context)?;
     let native_epe = epe(&native_result)?;
     let scripted_epe = epe(&scripted_result)?;
     let maximum_epe_difference = native_epe
@@ -140,4 +144,39 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scripting_examples::discount_curve_with_terminal_factor;
+
+    fn total_adjustment(result: &ExposureResult) -> Result<f64> {
+        let measures = result
+            .xva_values
+            .as_ref()
+            .ok_or_else(|| QSError::ValueNotSetErr("XVA measures".into()))?;
+        Ok(measures.iter().map(|measure| measure.value).sum())
+    }
+
+    #[test]
+    fn native_and_scripted_direct_node_risk_match_revaluation() -> Result<()> {
+        const BUMP: f64 = 1e-6;
+        let price = |terminal_discount| {
+            let curve = discount_curve_with_terminal_factor(terminal_discount)?;
+            compare_swaps(&pricing_context(&curve))
+        };
+        let base = price(0.957)?;
+        let up = price(0.957 + BUMP)?;
+        let down = price(0.957 - BUMP)?;
+        for (result, higher, lower) in [(&base.0, &up.0, &down.0), (&base.1, &up.1, &down.1)] {
+            let central = (total_adjustment(higher)? - total_adjustment(lower)?) / (2.0 * BUMP);
+            let risk = sensitivities(result)?;
+            assert!((total_adjustment(result)? + 184.45660272).abs() < 1e-6);
+            assert!((central - 40_123.71262).abs() < 0.01, "central = {central}");
+            assert!((risk["SOFR.12M"] - central).abs() < 0.01, "risk = {risk:?}");
+            assert!(risk["SOFR.0M"].abs() < 1e-12);
+        }
+        Ok(())
+    }
 }

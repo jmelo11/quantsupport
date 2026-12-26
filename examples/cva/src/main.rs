@@ -1,19 +1,15 @@
 mod utils;
 
-use std::{collections::HashMap, error::Error, path::PathBuf, result::Result as StdResult};
+use std::{collections::HashMap, error::Error, path::Path, result::Result as StdResult};
 
 use quantsupport::prelude::*;
 
 use utils::{load_credit_curve_specs, load_curve_specs, load_quotes, load_vol_specs};
 
-/// Runs the CVA valuation example and displays adjustments, first risks and exposures.
-fn main() -> StdResult<(), Box<dyn Error>> {
-    // ── 1. Build PricingContext from market data ────────────────
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data_dir = manifest_dir.join("data");
+type ExampleResult<T> = StdResult<T, Box<dyn Error>>;
 
+fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     let quote_store = load_quotes(&data_dir.join("quotes.json"))?;
-    let ref_date = quote_store.reference_date();
     let curve_specs = load_curve_specs(&data_dir.join("curve_specs.json"))?;
     let credit_curve_specs = load_credit_curve_specs(&data_dir.join("credit_curve_specs.json"))?;
 
@@ -30,13 +26,11 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     let (volatility_surfaces, volatility_cubes) =
         load_vol_specs(&data_dir.join("vol_specs.json"))?.into_configurations();
 
-    println!("Reference date: {ref_date}");
-
     // FX spot: 1 CLP = 1/900 USD  (i.e. 900 CLP per 1 USD)
     let mut fx_store = FxStore::new();
     fx_store.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(1.0 / 900.0));
 
-    let mut ctx = PricingContext::new()
+    let mut context = PricingContext::new()
         .with_quote_store(quote_store)
         .with_fx_store(fx_store)
         .with_base_currency(Currency::USD)
@@ -45,13 +39,12 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_credit_curve_configurations(credit_curve_specs)
         .with_volatility_surface_configurations(volatility_surfaces)
         .with_volatility_cube_configurations(volatility_cubes);
-    ctx.initialize()?;
+    context.initialize()?;
 
-    println!("Curves bootstrapped (SOFR, ICP, Collateral CLP/USD, TermSOFR3m funding).");
-    println!("CORPORATE-A USD credit curve bootstrapped from 1Y, 3Y, 5Y and 10Y CDS quotes.");
-    println!("Volatility surface (SOFR caplets) and cube (ICP swaptions) built.");
+    Ok(context)
+}
 
-    // ── 2. Build trades ─────────────────────────────────────────
+fn interest_rate_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
     let swap = MakeSwap::<f64>::default()
         .with_identifier("USD_IRS_5Y".to_string())
         .with_start_date(ref_date)
@@ -70,9 +63,10 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_floating_leg_frequency(Frequency::Semiannual)
         .build()?;
     let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
-    let irs_claims = irs_trade.into_contingent_claims()?;
-    println!("IRS claims: {}", irs_claims.len());
+    Ok(irs_trade.into_contingent_claims()?)
+}
 
+fn cross_currency_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
     // Cross-currency float/float swap: receive CLP/ICP, pay USD/SOFR
     let fx_clpusd = 900.0_f64; // 900 CLP per 1 USD
     let xccy = MakeFloatFloatCrossCurrencySwap::<f64>::default()
@@ -92,30 +86,13 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         .with_foreign_leg_frequency(Frequency::Semiannual)
         .build()?;
 
-    let xccy_claims = xccy
-        .legs()
-        .to_vec()
-        .into_contingent_claims("CLPUSD_XCCY_5Y")?;
-    println!("XCCY claims: {}", xccy_claims.len());
+    Ok(xccy.legs().into_contingent_claims("CLPUSD_XCCY_5Y")?)
+}
 
-    // ── 3. Configure & run XVA engine ───────────────────────────
-    // The LGM models for SOFR and ICP are calibrated against the caplet
-    // surface and swaption cube constructed in the pricing context. The
-    // Collateral(CLP, USD) curve has no free parameters: it sets
-    // `"driver": "ICP"`, so it is simulated with the ICP model's factor and
-    // calibrated vols on top of its own FX-implied initial term structure
-    // (deterministic cross-currency basis).
-    let config: XvaEngineConfig =
-        serde_json::from_reader(std::fs::File::open(data_dir.join("xva_config.json"))?)?;
-
-    let mut engine = XvaEngine::new(&ctx, config)?;
-
-    // Both trades share the same CSA → single netting set.
-    // The client's CSA terms carry the collateral treatment and the
-    // credit/funding parameters used for CVA/FVA. FVA spreads combine the
-    // OIS-vs-TermSOFR basis implied by the bootstrapped funding curve
-    // (`funding_index`) with the bank's own funding spread curve over
-    // TermSOFR (`funding_spread_curve`).
+fn portfolio(data_dir: &Path, ref_date: Date) -> ExampleResult<HashMap<String, NettingSet>> {
+    // Both trades share one CSA and the same funding spread overlay.
+    let mut claims = interest_rate_swap(ref_date)?;
+    claims.extend(cross_currency_swap(ref_date)?);
     let csa: CsaTerms =
         serde_json::from_reader(std::fs::File::open(data_dir.join("csa_terms.json"))?)?;
     println!(
@@ -126,66 +103,172 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         csa.minimum_transfer_amount,
         csa.collateral_currency
     );
-    let n_claims = irs_claims.len() + xccy_claims.len();
-    let mut all_claims = irs_claims;
-    all_claims.extend(xccy_claims);
-
-    let mut netting_sets = HashMap::new();
-    netting_sets.insert(
+    Ok(HashMap::from([(
         "portfolio".to_string(),
-        NettingSet::with_csa_terms(all_claims, csa),
-    );
+        NettingSet::with_csa_terms(claims, csa),
+    )]))
+}
 
-    println!("Running XVA engine with {n_claims} claims...");
-    let result = engine.run(&mut netting_sets)?;
+fn simulation_config(data_dir: &Path) -> ExampleResult<XvaEngineConfig> {
+    // The collateral curve uses ICP's factor with its own FX-implied term structure.
+    Ok(serde_json::from_reader(std::fs::File::open(
+        data_dir.join("xva_config.json"),
+    )?)?)
+}
 
-    // ── 4. Display results ──────────────────────────────────────
+// Diagnostic controls for the Windows smoke test. Default runs retain the
+// checked-in monthly grid and Rayon's standard worker placement.
+fn run_config(data_dir: &Path) -> ExampleResult<XvaEngineConfig> {
+    let mut config = simulation_config(data_dir)?;
+    if let Some(grid) = std::env::var_os("QS_CVA_GRID") {
+        config.frequency = grid.to_str().ok_or("invalid grid name")?.parse()?;
+    }
+    if std::env::var("QS_CVA_MAIN_THREAD").as_deref() == Ok("1") {
+        rayon::ThreadPoolBuilder::new()
+            .use_current_thread()
+            .build_global()?;
+    }
+    Ok(config)
+}
+
+fn main() -> ExampleResult<()> {
+    let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let config = run_config(&data_dir)?;
+    let context = market(&data_dir)?;
+    let reference_date = context.quote_store().reference_date();
+    println!("Reference date: {reference_date}");
+    let mut netting_sets = portfolio(&data_dir, reference_date)?;
+    let mut engine = XvaEngine::new(&context, config)?;
+    let (result, cs01) = engine.run_with_cs01(&mut netting_sets)?;
+
+    print_adjustments(&result);
+    print_sensitivities(&result, &cs01);
+    print_profiles(&result.cubes);
+    Ok(())
+}
+
+fn print_adjustments(result: &ExposureResult) {
     println!("\nXVA Values:");
     if let Some(ref xva_values) = result.xva_values {
-        for v in xva_values {
+        for adjustment in xva_values {
             println!(
                 "  {:<12} {:<6} = {:>12.2}",
-                v.netting_set, v.measure, v.value
+                adjustment.netting_set, adjustment.measure, adjustment.value
             );
         }
     }
+}
 
-    println!("\nCurve pillar sensitivities (dXVA/dquote):");
+fn print_sensitivities(result: &ExposureResult, cs01: &[CdsSpreadSensitivity]) {
+    println!("\nModel input sensitivities (USD per unit):");
     if let Some(ref sensitivities) = result.sensitivities {
-        let mut sens = sensitivities.clone();
-        sens.sort_by(|a, b| a.0.cmp(&b.0));
-        let is_credit = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
-        for (label, value) in &sens {
-            if !is_credit(label) && value.abs() > 1e-10 {
+        let mut sorted = sensitivities.clone();
+        sorted.sort_by(|left, right| left.0.cmp(&right.0));
+        let is_credit_or_funding = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
+        for (label, value) in &sorted {
+            if !is_credit_or_funding(label) && value.abs() > 1e-10 {
                 println!("  {label:<30} = {value:>12.6}");
             }
         }
 
-        println!("\nCredit & funding sensitivities:");
-        for (label, value) in &sens {
-            if is_credit(label) {
+        println!("\nCredit and funding inputs (USD per unit, fixed system discounts):");
+        for (label, value) in &sorted {
+            if is_credit_or_funding(label) {
                 println!("  {label:<30} = {value:>12.6}");
             }
         }
     }
 
+    println!("\nCVA sensitivity to CDS par spreads (fixed exposure, discounts and recovery):");
+    for row in cs01 {
+        println!(
+            "  {} {} = {:.6} {}/bp",
+            row.netting_set, row.quote, row.amount_per_bp, row.currency
+        );
+    }
+}
+
+fn print_profiles(cubes: &[NpvCube]) {
     println!("\nRaw exposure profile (pre-margin, from cube):");
-    for cube in &result.cubes {
+    for cube in cubes {
         let epe = cube.epe();
         let ene = cube.ene();
         let ee = cube.ee();
         println!("  Trade: {}", cube.trade_id);
         println!("  {:<8} {:>14} {:>14} {:>14}", "Date", "EPE", "ENE", "EE");
-        for (i, d) in cube.dates.iter().enumerate().take(12) {
+        for (index, date) in cube.dates.iter().enumerate().take(12) {
             println!(
                 "  {:<8} {:>14.2} {:>14.2} {:>14.2}",
-                d, epe[i], ene[i], ee[i]
+                date, epe[index], ene[index], ee[index]
             );
         }
         if cube.dates.len() > 12 {
             println!("  ... ({} more dates)", cube.dates.len() - 12);
         }
     }
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cds_cs01_matches_rebootstrapped_cva_on_common_paths() -> ExampleResult<()> {
+        const QUOTE: &str = "Cds_CORPORATE-A_USD_3Y";
+        const BUMP_BP: f64 = 0.1;
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let context = market(&data_dir)?;
+        let reference_date = context.quote_store().reference_date();
+        let mut config = simulation_config(&data_dir)?;
+        config.frequency = Frequency::Semiannual;
+        let mut engine = XvaEngine::new(&context, config.clone())?;
+        let (result, cs01) = engine.run_with_cs01(&mut portfolio(&data_dir, reference_date)?)?;
+        let inputs = result
+            .sensitivities
+            .as_deref()
+            .ok_or("missing input risks")?;
+        assert!(inputs
+            .iter()
+            .any(|(label, _)| label.starts_with("portfolio.CVA.survival_per_unit.")));
+        assert!(inputs
+            .iter()
+            .any(|(label, _)| label.starts_with("portfolio.FVA.derived_forward_spread_per_unit.")));
+        assert!(inputs.iter().all(|(label, _)| !label.contains(QUOTE)));
+        let projected = cs01
+            .iter()
+            .find(|row| row.quote == QUOTE)
+            .ok_or("missing 3Y CS01")?;
+        assert_eq!(projected.currency, Currency::USD);
+        assert_eq!(projected.netting_set, "portfolio");
+
+        let bumped_cva = |shift_bp: f64| -> ExampleResult<f64> {
+            let mut quotes = context.quote_store().clone();
+            let quote = quotes.quote(QUOTE).ok_or("missing CDS quote")?;
+            let spread = quote.levels().value(Level::Mid)?;
+            quotes.add_quote(Quote::new(
+                quote.details().clone(),
+                QuoteLevels::with_mid(spread + shift_bp * 1e-4),
+            ));
+            let mut bumped = context.clone().with_quote_store(quotes);
+            bumped.initialize()?;
+            let mut engine = XvaEngine::new(&bumped, config.clone())?;
+            let result = engine.run(&mut portfolio(&data_dir, reference_date)?)?;
+            let cva = result
+                .xva_values
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|row| row.measure == "CVA" && row.netting_set == "portfolio")
+                .ok_or("missing CVA")?;
+            Ok(cva.value)
+        };
+        let central = (bumped_cva(BUMP_BP)? - bumped_cva(-BUMP_BP)?) / (2.0 * BUMP_BP);
+        assert!(central.abs() > 1e-3);
+        assert!(
+            (central - projected.amount_per_bp).abs() < 1e-4,
+            "central = {central}, projected = {} USD/bp",
+            projected.amount_per_bp
+        );
+        Ok(())
+    }
 }

@@ -413,7 +413,6 @@ where
 /// # Errors
 /// Returns an error for invalid margin parameters, missing simulated collateral
 /// observations, failed claim evaluation or failed derivative propagation.
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_with_margin<S, H1, H2, H3>(
     dates: &[Date],
     trades: &HashMap<String, &[ContingentClaim], H1>,
@@ -427,161 +426,185 @@ where
     H2: BuildHasher + Sync,
     H3: BuildHasher + Sync,
 {
-    let n_paths = model_setup.n_paths();
-    let n_dates = dates.len();
-    let mut ns_ids: Vec<String> = trades.keys().cloned().collect();
-    ns_ids.sort();
-    let ns_ids = &ns_ids;
-
-    // Per-netting-set factory slices, aligned with `ns_ids`.
-    let ns_factories: Vec<&[Box<dyn XvaAggregatorFactory>]> = ns_ids
+    let path_count = model_setup.n_paths();
+    if dates.is_empty() || path_count == 0 {
+        return Err(QSError::InvalidValueErr(
+            "Exposure requires dates and paths".into(),
+        ));
+    }
+    let mut netting_set_ids: Vec<_> = trades.keys().cloned().collect();
+    netting_set_ids.sort();
+    let factories_by_set: Vec<_> = netting_set_ids
         .iter()
         .map(|id| factories.get(id).map_or(&[][..], Vec::as_slice))
         .collect();
-    let ns_factories = &ns_factories;
+    let margin_by_set: Vec<_> = netting_set_ids.iter().map(|id| margins.get(id)).collect();
+    let claims_by_date = active_claims(dates, &netting_set_ids, trades);
 
-    let active_claims_by_date: Vec<Vec<(usize, &ContingentClaim)>> = dates
-        .iter()
-        .map(|eval_date| {
-            ns_ids
-                .iter()
-                .enumerate()
-                .flat_map(|(ns_index, ns_id)| {
-                    trades[ns_id.as_str()]
-                        .iter()
-                        .filter(move |claim| claim.payment_date() > *eval_date)
-                        .map(move |claim| (ns_index, claim))
-                })
-                .collect()
-        })
-        .collect();
-    let active_claims_by_date = &active_claims_by_date;
-
-    // Build chunks (one per rayon thread)
-    let n_threads = rayon::current_num_threads();
-    let chunk_size = n_paths.div_ceil(n_threads);
-
-    let chunks: Vec<(usize, usize)> = (0..n_threads)
-        .map(|t| {
-            let start = t * chunk_size;
-            let end = (start + chunk_size).min(n_paths);
-            (start, end)
-        })
-        .filter(|(s, e)| s < e)
-        .collect();
-
-    let chunk_results: Vec<ChunkResult> = chunks
+    let chunk_size = path_count.div_ceil(rayon::current_num_threads());
+    let chunks = (0..path_count).step_by(chunk_size).collect::<Vec<_>>();
+    let chunk_results = chunks
         .into_par_iter()
-        .map(|(start, end)| -> Result<ChunkResult> {
-            Recording::clear();
+        .map(|start| {
+            let _scope = crate::ad::RecordingScope::new();
             Recording::start();
-
             model_setup.with_model(dates, &mut |model, model_leaves| {
-                // Per-netting-set aggregator bundles (pre-mark leaves).
-                let bundles: Vec<Vec<AggregatorBundle>> = ns_factories
+                let bundles: Vec<Vec<_>> = factories_by_set
                     .iter()
-                    .map(|fs| {
-                        fs.iter()
-                            .map(|f| f.create_aggregator(dates[0], dates))
+                    .map(|factories| {
+                        factories
+                            .iter()
+                            .map(|factory| factory.create_aggregator(dates[0], dates))
                             .collect()
                     })
                     .collect();
-
+                let paths = start..(start + chunk_size).min(path_count);
+                let mut chunk = ChunkResult::new(paths.len(), &bundles);
                 Recording::checkpoint();
-
-                let mut xva_accums: Vec<Vec<f64>> =
-                    bundles.iter().map(|b| vec![0.0_f64; b.len()]).collect();
-                let mut cubes: Vec<Vec<Vec<f64>>> = ns_ids
-                    .iter()
-                    .map(|_| Vec::with_capacity(end - start))
-                    .collect();
-
-                for i in start..end {
+                for path_index in paths {
                     Recording::restart();
-
-                    let scenario = model.generate_path(i)?;
-                    let mut total = Recorded::zero();
-                    let mut ns_npvs = vec![vec![Recorded::zero(); n_dates]; ns_ids.len()];
-                    let mut ns_npvs_f64 = vec![vec![0.0_f64; n_dates]; ns_ids.len()];
-
-                    for (date_index, active_claims) in active_claims_by_date.iter().enumerate() {
-                        let date_responses = &scenario[date_index];
-                        for &(ns_index, claim) in active_claims {
-                            let value =
-                                claim.evaluate_recorded(dates[date_index], date_responses)?;
-                            ns_npvs[ns_index][date_index] =
-                                ns_npvs[ns_index][date_index].add_val(value);
-                            ns_npvs_f64[ns_index][date_index] += value.value();
-                        }
-                    }
-
-                    for (ns, npvs) in ns_npvs.iter().enumerate() {
-                        cubes[ns].push(ns_npvs_f64[ns].clone());
-
-                        let adjusted = margins
-                            .get(&ns_ids[ns])
-                            .map(|margin| margin.adjust_path(npvs, &scenario))
-                            .transpose()?;
-                        let exposures = adjusted.as_deref().unwrap_or(npvs);
-
-                        // Per-netting-set aggregation with the client's own terms.
-                        for (a, bundle) in bundles[ns].iter().enumerate() {
-                            let c_p = bundle.aggregator.aggregate_path(exposures, dates);
-                            xva_accums[ns][a] += c_p.value();
-                            total = total.add_val(c_p);
-                        }
-                    }
-
-                    if total.is_recorded() {
-                        total.differentiate_accumulating()?;
-                    }
+                    let scenario = model.generate_path(path_index)?;
+                    let values =
+                        value_active_claims(dates, &claims_by_date, &scenario, bundles.len())?;
+                    chunk.accumulate_path(dates, &scenario, &values, &margin_by_set, &bundles)?;
                 }
-
                 Recording::release_checkpoint();
-
-                let mut sensitivities = Vec::new();
-                for (label, leaf) in model_leaves {
-                    if let Ok(adj) = leaf.derivative() {
-                        sensitivities.push((label.clone(), adj.value()));
-                    }
-                }
-                for (ns_id, ns_bundles) in ns_ids.iter().zip(&bundles) {
-                    for bundle in ns_bundles {
-                        for (label, leaf) in &bundle.leaves {
-                            if let Ok(adj) = leaf.derivative() {
-                                sensitivities.push((format!("{ns_id}.{label}"), adj.value()));
-                            }
-                        }
-                    }
-                }
-
-                Ok(ChunkResult {
-                    cubes,
-                    xva_accums,
-                    sensitivities,
-                })
+                chunk.collect_sensitivities(model_leaves, &netting_set_ids, &bundles);
+                Ok(chunk)
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok(reduce_chunk_results(
+        &chunk_results,
+        &netting_set_ids,
+        &factories_by_set,
+        dates,
+    ))
+}
 
-    let result = reduce_chunk_results(&chunk_results, ns_ids, ns_factories, dates);
+type ActiveClaims<'a> = Vec<(usize, &'a ContingentClaim)>;
 
-    Ok(result)
+fn active_claims<'a, H: BuildHasher>(
+    dates: &[Date],
+    netting_set_ids: &[String],
+    trades: &HashMap<String, &'a [ContingentClaim], H>,
+) -> Vec<ActiveClaims<'a>> {
+    dates
+        .iter()
+        .map(|date| {
+            netting_set_ids
+                .iter()
+                .enumerate()
+                .flat_map(|(set_index, id)| {
+                    trades[id]
+                        .iter()
+                        .filter(move |claim| claim.payment_date() > *date)
+                        .map(move |claim| (set_index, claim))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn value_active_claims(
+    dates: &[Date],
+    claims_by_date: &[ActiveClaims<'_>],
+    scenario: &PathScenario<Recorded>,
+    set_count: usize,
+) -> Result<Vec<Vec<Recorded>>> {
+    if scenario.len() != dates.len() {
+        return Err(QSError::InvalidValueErr(
+            "Exposure scenario does not match the date grid".into(),
+        ));
+    }
+    let mut values = vec![vec![Recorded::zero(); dates.len()]; set_count];
+    for (date_index, claims) in claims_by_date.iter().enumerate() {
+        for &(set_index, claim) in claims {
+            let value = claim.evaluate_recorded(dates[date_index], &scenario[date_index])?;
+            let position = &mut values[set_index][date_index];
+            *position = position.add_val(value);
+        }
+    }
+    Ok(values)
+}
+
+impl ChunkResult {
+    fn new(path_count: usize, bundles: &[Vec<AggregatorBundle>]) -> Self {
+        Self {
+            cubes: bundles
+                .iter()
+                .map(|_| Vec::with_capacity(path_count))
+                .collect(),
+            xva_accums: bundles.iter().map(|set| vec![0.0; set.len()]).collect(),
+            sensitivities: Vec::new(),
+        }
+    }
+
+    fn accumulate_path(
+        &mut self,
+        dates: &[Date],
+        scenario: &PathScenario<Recorded>,
+        values: &[Vec<Recorded>],
+        margins: &[Option<&VariationMarginSimulation>],
+        bundles: &[Vec<AggregatorBundle>],
+    ) -> Result<()> {
+        let mut total = Recorded::zero();
+        for (set_index, raw_values) in values.iter().enumerate() {
+            // Report the pre-margin cube even when adjustments use collateral.
+            self.cubes[set_index].push(raw_values.iter().map(Recorded::value).collect());
+            let adjusted = margins[set_index]
+                .map(|margin| margin.adjust_path(raw_values, scenario))
+                .transpose()?;
+            let exposures = adjusted.as_deref().unwrap_or(raw_values);
+            for (aggregator_index, bundle) in bundles[set_index].iter().enumerate() {
+                let contribution = bundle.aggregator.aggregate_path(exposures, dates);
+                self.xva_accums[set_index][aggregator_index] += contribution.value();
+                total = total.add_val(contribution);
+            }
+        }
+        if total.is_recorded() {
+            total.differentiate_accumulating()?;
+        }
+        Ok(())
+    }
+
+    fn collect_sensitivities(
+        &mut self,
+        model_leaves: &[(String, Recorded)],
+        netting_set_ids: &[String],
+        bundles: &[Vec<AggregatorBundle>],
+    ) {
+        for (label, leaf) in model_leaves {
+            if let Ok(derivative) = leaf.derivative() {
+                self.sensitivities.push((label.clone(), derivative.value()));
+            }
+        }
+        for (set_id, set_bundles) in netting_set_ids.iter().zip(bundles) {
+            for bundle in set_bundles {
+                for (label, leaf) in &bundle.leaves {
+                    if let Ok(derivative) = leaf.derivative() {
+                        self.sensitivities
+                            .push((format!("{set_id}.{label}"), derivative.value()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Merges per-thread chunk results into a single [`ExposureResult`].
 fn reduce_chunk_results(
     chunk_results: &[ChunkResult],
-    ns_ids: &[String],
-    ns_factories: &[&[Box<dyn XvaAggregatorFactory>]],
+    netting_set_ids: &[String],
+    factories_by_set: &[&[Box<dyn XvaAggregatorFactory>]],
     dates: &[Date],
 ) -> ExposureResult {
-    let mut total_xva: Vec<Vec<f64>> = ns_factories
+    let mut total_xva: Vec<Vec<f64>> = factories_by_set
         .iter()
-        .map(|fs| vec![0.0_f64; fs.len()])
+        .map(|factories| vec![0.0_f64; factories.len()])
         .collect();
-    let mut sens_map: HashMap<String, f64> = HashMap::new();
-    let mut merged_cubes: Vec<Vec<Vec<f64>>> = ns_ids.iter().map(|_| Vec::new()).collect();
+    let mut sensitivities_by_label: HashMap<String, f64> = HashMap::new();
+    let mut merged_cubes: Vec<Vec<Vec<f64>>> = netting_set_ids.iter().map(|_| Vec::new()).collect();
 
     for chunk in chunk_results {
         for (totals, accums) in total_xva.iter_mut().zip(&chunk.xva_accums) {
@@ -589,33 +612,41 @@ fn reduce_chunk_results(
                 *total += value;
             }
         }
-        for (label, adj) in &chunk.sensitivities {
-            *sens_map.entry(label.clone()).or_insert(0.0) += adj;
+        for (label, derivative) in &chunk.sensitivities {
+            *sensitivities_by_label.entry(label.clone()).or_insert(0.0) += derivative;
         }
         for (cube, paths) in merged_cubes.iter_mut().zip(&chunk.cubes) {
             cube.extend(paths.iter().cloned());
         }
     }
 
-    let xva_values: Vec<XvaValue> = ns_ids
+    let xva_values: Vec<XvaValue> = netting_set_ids
         .iter()
         .enumerate()
-        .flat_map(|(ns, ns_id)| {
-            ns_factories[ns]
-                .iter()
-                .enumerate()
-                .map(move |(a, f)| (ns, ns_id.clone(), a, f.name().to_string()))
+        .flat_map(|(set_index, set_id)| {
+            factories_by_set[set_index].iter().enumerate().map(
+                move |(aggregator_index, factory)| {
+                    (
+                        set_index,
+                        set_id.clone(),
+                        aggregator_index,
+                        factory.name().to_string(),
+                    )
+                },
+            )
         })
-        .map(|(ns, netting_set, a, measure)| XvaValue {
-            netting_set,
-            measure,
-            value: total_xva[ns][a],
-        })
+        .map(
+            |(set_index, netting_set, aggregator_index, measure)| XvaValue {
+                netting_set,
+                measure,
+                value: total_xva[set_index][aggregator_index],
+            },
+        )
         .collect();
 
-    let sensitivities: Vec<(String, f64)> = sens_map.into_iter().collect();
+    let sensitivities: Vec<(String, f64)> = sensitivities_by_label.into_iter().collect();
 
-    let cubes = ns_ids
+    let cubes = netting_set_ids
         .iter()
         .cloned()
         .zip(merged_cubes)
@@ -1021,7 +1052,7 @@ mod tests {
         let discount_policy = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
         let mut ns = NettingSet::new(claims, Box::new(discount_policy));
         let mut inspector = PreprocessorExecutor::new();
-        inspector.visit(once(&mut ns));
+        inspector.visit(once(&mut ns)).expect("valid swap requests");
         let requests = inspector.requests().to_vec();
         let claims = ns.into_claims();
 

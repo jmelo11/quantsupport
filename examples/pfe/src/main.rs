@@ -187,7 +187,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // ── 5. Inspector: assign indices & collect simulation requests
     let fixing_pp = FixingPreprocessor::new(ref_date, DayCounter::Actual360, fixing_store);
     let mut inspector = PreprocessorExecutor::new().with_preprocessor(Box::new(fixing_pp));
-    inspector.visit(netting_sets.values_mut());
+    inspector.visit(netting_sets.values_mut())?;
 
     let requests: Vec<_> = inspector.requests().to_vec();
 

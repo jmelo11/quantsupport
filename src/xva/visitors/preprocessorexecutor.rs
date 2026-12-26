@@ -17,7 +17,8 @@ use crate::{
         fxrequest::FxRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
     },
     time::date::Date,
-    xva::nettingset::NettingSet,
+    utils::errors::Result,
+    xva::{claimevaluationstrategy::ClaimEvaluationStrategy, nettingset::NettingSet},
 };
 
 use super::{
@@ -124,44 +125,71 @@ impl PreprocessorExecutor {
     /// only identical market observations share storage. Scripted response blocks
     /// remain contiguous and are shared only when their complete layouts match.
     ///
-    /// Discount-policy errors are not propagated: the request then has no
-    /// discount factor. Claim evaluation defaults a missing discount to one.
-    pub fn visit<'a>(&mut self, netting_sets: impl IntoIterator<Item = &'a mut NettingSet>) {
+    /// # Errors
+    /// Returns an error for unsupported exercise claims or discount-policy
+    /// failures. The netting set is identified by its zero-based position.
+    pub fn visit<'a>(
+        &mut self,
+        netting_sets: impl IntoIterator<Item = &'a mut NettingSet>,
+    ) -> Result<()> {
+        self.visit_named(netting_sets.into_iter().enumerate())
+    }
+
+    /// Uses the engine's netting set identifiers in preparation errors.
+    pub(crate) fn visit_named<'a, Id: std::fmt::Display>(
+        &mut self,
+        netting_sets: impl IntoIterator<Item = (Id, &'a mut NettingSet)>,
+    ) -> Result<()> {
         self.requests.clear();
+        let mut prepared_requests = Vec::new();
         let mut blocks: HashMap<Vec<SimulationRequest>, usize> = HashMap::new();
 
-        for ns in netting_sets {
+        for (set_id, netting_set) in netting_sets {
             // Phase 1: per-claim preprocessing.
-            for claim in ns.claims_mut() {
-                for pp in &self.preprocessors {
-                    pp.process(claim);
+            for claim in netting_set.claims_mut() {
+                claim.reset_preparation();
+                for preprocessor in &self.preprocessors {
+                    preprocessor.process(claim);
                 }
             }
 
             // Phase 2: compression.
             if self.compress {
-                ClaimCompressionPreprocessor::compress(ns.claims_vec_mut());
+                ClaimCompressionPreprocessor::compress(netting_set.claims_vec_mut());
             }
 
             // Phase 3 + 4: discount resolution & index assignment.
-            let (policy, claims) = ns.discount_policy_and_claims_mut();
+            let (policy, claims) = netting_set.discount_policy_and_claims_mut();
             for claim in claims {
+                if matches!(
+                    claim.evaluation_strategy(),
+                    ClaimEvaluationStrategy::ExerciseContingent { .. }
+                ) {
+                    return Err(claim.unsupported_exercise());
+                }
+                let discount_index = policy.accept(claim).map_err(|cause| {
+                    cause.context(format!(
+                        "discount policy for netting set '{set_id}', trade '{}' paying on {}",
+                        claim.trade_id(),
+                        claim.payment_date()
+                    ))
+                })?;
                 let mut requests = claim.simulation_requests();
                 for request in &mut requests {
                     request.expiration_date = Some(claim.payment_date());
                 }
-                if let Ok(discount_index) = policy.accept(claim) {
-                    requests[0].discount_request =
-                        Some(DiscountRequest::new(discount_index, claim.payment_date()));
-                }
+                requests[0].discount_request =
+                    Some(DiscountRequest::new(discount_index, claim.payment_date()));
                 let index = *blocks.entry(requests).or_insert_with_key(|block| {
-                    let index = self.requests.len();
-                    self.requests.extend_from_slice(block);
+                    let index = prepared_requests.len();
+                    prepared_requests.extend_from_slice(block);
                     index
                 });
                 claim.set_idx(index);
             }
         }
+        self.requests = prepared_requests;
+        Ok(())
     }
 
     /// Returns distinct response blocks in first-encounter order.
@@ -188,9 +216,7 @@ mod tests {
             product::ScriptedProduct,
         },
         time::daycounter::DayCounter,
-        utils::errors::Result,
         xva::{
-            claimevaluationstrategy::ClaimEvaluationStrategy,
             contigentclaim::ContingentClaim,
             visitors::{
                 exposureevaluator::{ExposureEvaluator, ExposureResult},
@@ -285,6 +311,25 @@ mod tests {
         ExposureEvaluator::<f64>::new(dates, &model).evaluate(&trades)
     }
 
+    #[test]
+    fn failed_discount_policy_reports_trade_and_set_instead_of_skipping_discount() {
+        use crate::core::collateral::FixedIncomeDiscountPolicy;
+        let mut set = NettingSet::new(claims(), Box::new(FixedIncomeDiscountPolicy::new(false)));
+        let mut processor = PreprocessorExecutor::new();
+        let Err(error) = processor.visit_named([("client", &mut set)]) else {
+            panic!("an incompatible discount policy should fail");
+        };
+        assert!(matches!(
+            error.root_cause(),
+            crate::utils::errors::QSError::InvalidValueErr(_)
+        ));
+        let message = error.to_string();
+        assert!(message.contains("fixed.a"));
+        assert!(message.contains("client"));
+        assert!(message.contains("Unsupported asset class"));
+        assert!(processor.requests().is_empty());
+    }
+
     /// Checks every cube entry against independent, unshared request construction.
     #[test]
     fn shared_requests_preserve_trade_cubes_and_expiration() -> Result<()> {
@@ -296,7 +341,7 @@ mod tests {
             )),
         );
         let mut processor = PreprocessorExecutor::new();
-        processor.visit(once(&mut shared));
+        processor.visit(once(&mut shared))?;
         assert_eq!(processor.requests().len(), 4);
         assert_eq!(shared.claims()[0].idx(), shared.claims()[1].idx());
         assert_eq!(shared.claims()[2].idx(), shared.claims()[4].idx());
@@ -332,7 +377,7 @@ mod tests {
 
     /// Checks that different CSA discount curves cannot alias the same response block.
     #[test]
-    fn request_sharing_respects_each_netting_sets_discount_policy() {
+    fn request_sharing_respects_each_netting_sets_discount_policy() -> Result<()> {
         let mut first = NettingSet::new(
             claims(),
             Box::new(SingleCurveCSADiscountPolicy::new(
@@ -348,14 +393,15 @@ mod tests {
             )),
         );
         let mut processor = PreprocessorExecutor::new();
-        processor.visit([&mut first, &mut second]);
+        processor.visit([&mut first, &mut second])?;
         assert_eq!(processor.requests().len(), 8);
         for (left, right) in first.claims().iter().zip(second.claims()) {
             assert_ne!(left.idx(), right.idx());
         }
-        processor.visit(once(&mut second));
+        processor.visit(once(&mut second))?;
         assert_eq!(processor.requests().len(), 4);
         assert_eq!(second.claims()[0].idx(), Some(0));
+        Ok(())
     }
 
     /// Checks that sharing whole scripted blocks preserves their contiguous tail layouts.
@@ -388,7 +434,7 @@ mod tests {
             )),
         );
         let mut processor = PreprocessorExecutor::new();
-        processor.visit(once(&mut set));
+        processor.visit(once(&mut set))?;
         assert_eq!(set.claims()[0].idx(), Some(0));
         assert_eq!(set.claims()[1].idx(), Some(0));
         assert_eq!(set.claims()[2].idx(), Some(width));

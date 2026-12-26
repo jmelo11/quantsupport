@@ -173,7 +173,7 @@ impl SwapPfeFixture {
         let mut netting_set = NettingSet::new(all_claims, Box::new(discount_policy));
 
         let mut inspector = PreprocessorExecutor::new();
-        inspector.visit(std::iter::once(&mut netting_set));
+        inspector.visit(std::iter::once(&mut netting_set))?;
         let mut requests = inspector.requests().to_vec();
         if !expire_requests {
             for request in &mut requests {

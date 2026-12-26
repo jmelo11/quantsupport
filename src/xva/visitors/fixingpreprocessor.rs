@@ -2,7 +2,10 @@ use crate::{
     indices::marketindex::MarketIndex,
     quotes::fixingstore::FixingStore,
     time::{date::Date, daycounter::DayCounter},
-    xva::{claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim},
+    xva::{
+        claimevaluationstrategy::ClaimEvaluationStrategy,
+        contigentclaim::{ContingentClaim, Fixing, PartialFixing},
+    },
 };
 
 use super::claimpreprocessor::ClaimPreprocessor;
@@ -21,7 +24,8 @@ use super::claimpreprocessor::ClaimPreprocessor;
 ///     and stored as a `partial_fixing` so only the remaining period
 ///     needs simulation.
 ///
-/// Resolution is best-effort: missing term fixings leave the claim unchanged.
+/// Reprocessing discards prior history and preserves caller-supplied fixings.
+/// Missing term fixings leave the rate unresolved.
 /// Overnight compounding uses only stored observations in `[start, end)`;
 /// absent dates are not validated or filled, and an empty range on an existing
 /// index yields an accrual factor of one. Today's fixing is not resolved here.
@@ -61,6 +65,7 @@ impl FixingPreprocessor {
 
 impl ClaimPreprocessor for FixingPreprocessor {
     fn process(&self, claim: &mut ContingentClaim) {
+        claim.reset_preparation();
         let is_rate_claim = matches!(
             claim.evaluation_strategy(),
             ClaimEvaluationStrategy::LinearRate { .. }
@@ -92,7 +97,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
         if !in_arrears {
             // Term rate: single historical fixing at fixing_date.
             if let Ok(rate) = self.fixing_store.fixing(&market_index, fixing_date) {
-                claim.set_realized_fixing(rate);
+                claim.set_historical_fixing(Fixing::Realized(rate));
             }
         } else if accrual_end <= self.ref_date {
             // In-arrears, fully realized: compound daily fixings.
@@ -102,7 +107,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
                 let tau = self.day_counter.year_fraction(accrual_start, accrual_end);
                 if tau.abs() > 1e-14 {
                     let rate = (factor - 1.0) / tau;
-                    claim.set_realized_fixing(rate);
+                    claim.set_historical_fixing(Fixing::Realized(rate));
                 }
             }
         } else if accrual_start < self.ref_date {
@@ -110,7 +115,13 @@ impl ClaimPreprocessor for FixingPreprocessor {
             if let Some(realized_factor) =
                 self.compound_daily_fixings(&market_index, accrual_start, self.ref_date)
             {
-                claim.set_partial_fixing(realized_factor, accrual_start, self.ref_date);
+                claim.set_historical_fixing(Fixing::Partial {
+                    details: PartialFixing {
+                        realized_accrual_factor: realized_factor,
+                        original_accrual_start: accrual_start,
+                    },
+                    forecast_start: self.ref_date,
+                });
             }
         }
     }

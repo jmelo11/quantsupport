@@ -34,6 +34,16 @@ pub fn accrual_periods() -> [(Date, Date); 4] {
 
 /// Curve shared by both valuation routes.
 pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
+    discount_curve_with_terminal_factor(0.9570)
+}
+
+/// Varies only the final discount for an independent XVA risk check.
+///
+/// # Errors
+/// Returns any invalid curve layout or pillar label error.
+pub fn discount_curve_with_terminal_factor(
+    terminal_discount: f64,
+) -> Result<DiscountTermStructure<Recorded>> {
     DiscountTermStructure::<Recorded>::new(
         vec![
             reference_date(),
@@ -47,7 +57,7 @@ pub fn discount_curve() -> Result<DiscountTermStructure<Recorded>> {
             Recorded::from(0.9900),
             Recorded::from(0.9795),
             Recorded::from(0.9685),
-            Recorded::from(0.9570),
+            Recorded::from(terminal_discount),
         ],
         DayCounter::Actual360,
         Interpolator::LogLinear,

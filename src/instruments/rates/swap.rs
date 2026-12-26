@@ -205,9 +205,57 @@ impl SwapTrade<f64> {
         &self,
     ) -> Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
         let trade_id = self.instrument().identifier();
-        self.instrument()
-            .legs()
-            .to_vec()
-            .into_contingent_claims(&trade_id)
+        self.legs().into_contingent_claims(&trade_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn borrowed_swap_legs_keep_each_claim_in_contract_order() -> Result<()> {
+        let start = Date::new(2026, 1, 15);
+        let swap = MakeSwap::<f64>::default()
+            .with_identifier("USD_IRS_30Y".into())
+            .with_start_date(start)
+            .with_maturity_date(start.advance(30, TimeUnit::Years)?)
+            .with_fixed_rate(0.0378)
+            .with_notional(10_000_000.0)
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual360,
+                Compounding::Simple,
+                Frequency::Semiannual,
+            ))
+            .with_currency(Currency::USD)
+            .with_market_index(MarketIndex::SOFR)
+            .with_side(Side::LongReceive)
+            .with_fixed_leg_frequency(Frequency::Quarterly)
+            .with_floating_leg_frequency(Frequency::Semiannual)
+            .build()?;
+        let trade = SwapTrade::new(swap, start, 10_000_000.0, Side::LongReceive);
+        let actual = trade.into_contingent_claims()?;
+        let mut expected = Vec::new();
+        for leg in trade.legs() {
+            expected.extend(leg.into_contingent_claims("USD_IRS_30Y")?);
+        }
+        assert_eq!(actual.len(), expected.len());
+        assert!(!actual.is_empty());
+        for (claim, original) in actual.iter().zip(expected) {
+            assert_eq!(claim.trade_id(), original.trade_id());
+            assert_eq!(claim.leg_id(), original.leg_id());
+            assert_eq!(claim.payment_date(), original.payment_date());
+            assert_eq!(claim.side(), original.side());
+            assert_eq!(claim.notional(), original.notional());
+            assert_eq!(
+                claim.simulation_requests().len(),
+                original.simulation_requests().len()
+            );
+            assert_eq!(
+                std::mem::discriminant(claim.evaluation_strategy()),
+                std::mem::discriminant(original.evaluation_strategy())
+            );
+        }
+        Ok(())
     }
 }

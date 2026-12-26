@@ -79,20 +79,37 @@ The engine returns one list of labelled derivatives for the whole run.
 
 ### Credit-curve CVA
 
-The high-level engine copies the survival probabilities at the credit pillars,
-with their labels. `CreditCurveCvaFactory` uses these as independent AD inputs.
-A label such as `CVA.<quote-like label>` is therefore a derivative with respect
-to a **survival pillar**, not to the CDS spread quote. Recovery has its own
-label. A label that looks like a quote does not change the units of the input.
+The engine treats each survival probability as an independent AD input.
+`<set>.CVA.survival_per_unit.<index>.<date>` measures CVA in reporting
+currency per unit of survival probability at that date. Recovery has its own
+label.
+
+Call `engine.run_with_cs01(&mut netting_sets)?` to obtain the usual exposure
+result and a separate list of CDS sensitivities. For a par spread \\(s_j\\)
+expressed as a decimal and survival probabilities \\(Q_i\\), the engine
+calculates the first-order change in CVA for a one basis point increase as
+
+\\[
+\mathrm{CS01}_j = 10^{-4}\sum_i
+\frac{\partial \mathrm{CVA}}{\partial Q_i}
+\frac{\partial Q_i}{\partial s_j}.
+\\]
+
+The sum includes every survival node affected by the quote. The credit
+bootstrap supplies the second factor. Exposures, discounts, funding and
+recovery stay fixed. Each row identifies the netting set, quote, currency
+and amount per basis point. A credit curve with missing or inconsistent
+calibration data returns an error when this projection is requested. Flat
+credit spreads produce no CDS rows.
 
 ### Funding
 
-Spreads derived from a funding index are also copied as numbers.
-`FundingCurveFvaFactory` uses them as independent AD inputs, usually with an
-`FVA.` label prefix. Their sensitivity is not carried back to the funding or
-system curve quotes. Explicit funding-spread curves report risk to their own
-dated zero-rate pillars. Keep these apart from direct sensitivities to credit
-or funding curves.
+`<set>.FVA.derived_forward_spread_per_unit.<index>.<date>` measures FVA in
+reporting currency per unit of annual decimal forward spread. The date marks
+the end of the funding interval. The engine holds the funding and system
+curves fixed when differentiating this spread. An explicit funding-spread
+overlay has its own dated zero-rate inputs. The example reports these inputs
+separately from CDS CS01.
 
 ### Validation
 

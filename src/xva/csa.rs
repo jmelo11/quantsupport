@@ -96,9 +96,10 @@ pub struct CsaTerms {
     /// flat [`Self::funding_spread`].
     #[serde(default)]
     pub funding_index: Option<MarketIndex>,
-    /// Bootstrapped credit curve of the counterparty. When set, CVA uses the
-    /// survival probabilities of this curve (with sensitivities to the CDS
-    /// quotes) instead of the flat `credit_spread`.
+    /// Counterparty credit curve used for CVA and survival sensitivities.
+    ///
+    /// Use [`crate::xva::engine::XvaEngine::run_with_cs01`] to request CDS
+    /// par-spread sensitivities as well.
     #[serde(default)]
     pub credit_index: Option<MarketIndex>,
 }

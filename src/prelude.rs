@@ -285,7 +285,7 @@ pub use crate::{
         },
         contigentclaim::ContingentClaim,
         csa::CsaTerms,
-        engine::{FxModelConfig, LgmModelConfig, XvaEngine, XvaEngineConfig},
+        engine::{CdsSpreadSensitivity, FxModelConfig, LgmModelConfig, XvaEngine, XvaEngineConfig},
         makecontigentclaim::IntoContingentClaims,
         nettingset::NettingSet,
         visitors::{

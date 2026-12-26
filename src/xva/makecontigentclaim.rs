@@ -192,7 +192,7 @@ impl MakeContingentClaim {
 /// Trait for types that can be decomposed into a flat list of [`ContingentClaim`]s.
 ///
 /// Implemented for [`Leg<f64>`] (converts each cashflow into one claim)
-/// and for `Vec<Leg<f64>>` (concatenates all legs).
+/// and for slices or vectors of legs (concatenates them in order).
 pub trait IntoContingentClaims {
     /// Decomposes `self` into contingent claims, tagging each with `trade_id`.
     ///
@@ -306,6 +306,12 @@ impl IntoContingentClaims for Leg<f64> {
 }
 
 impl IntoContingentClaims for Vec<Leg<f64>> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.as_slice().into_contingent_claims(trade_id)
+    }
+}
+
+impl IntoContingentClaims for [Leg<f64>] {
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let mut claims = Vec::new();
         for leg in self {

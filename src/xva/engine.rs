@@ -149,6 +149,19 @@ pub struct XvaEngineConfig {
     pub frequency: Frequency,
 }
 
+/// Change in CVA for a one basis point increase in one CDS par spread.
+#[derive(Debug)]
+pub struct CdsSpreadSensitivity {
+    /// Netting set whose exposures are adjusted.
+    pub netting_set: String,
+    /// Original CDS par-spread quote identifier.
+    pub quote: String,
+    /// Reporting currency of the adjustment.
+    pub currency: Currency,
+    /// First-order change in the reporting currency per basis point.
+    pub amount_per_bp: f64,
+}
+
 /// High-level XVA engine.
 ///
 /// Takes a fully initialised [`PricingContext`] (with bootstrapped curves)
@@ -284,6 +297,15 @@ impl XvaEngine {
         let fx_store = context.fx_store();
         let domestic = context.base_currency();
         for fx_cfg in &config.fx_configs {
+            if !(-1.0..=1.0).contains(&fx_cfg.rho)
+                || fx_cfg.foreign_currency == domestic
+                || fx_spots.contains_key(&fx_cfg.foreign_currency)
+            {
+                return Err(QSError::InvalidValueErr(format!(
+                    "expected a distinct foreign currency and rate/FX correlation in [-1, 1] for {}",
+                    fx_cfg.foreign_currency
+                )));
+            }
             // Get rate as: 1 foreign = X domestic (e.g. 1 CLP = 0.00111 USD)
             let rate = fx_store
                 .get_fx_rate(fx_cfg.foreign_currency, domestic)
@@ -296,33 +318,7 @@ impl XvaEngine {
             fx_spots.insert(fx_cfg.foreign_currency, rate.value());
         }
 
-        // Snapshot bootstrapped credit (survival) curves for per-counterparty CVA.
-        let mut credit_curves = HashMap::new();
-        for (index, element) in store.credit_curves() {
-            let borrowed = element.curve();
-            let nodes = borrowed.nodes().ok_or_else(|| {
-                QSError::NotFoundErr(format!("Credit curve {index} has no nodes"))
-            })?;
-            // Node 0 is the reference date with S = 1; pillars follow.
-            let pillar_dates: Vec<Date> = nodes.iter().skip(1).map(|(d, _)| *d).collect();
-            let survivals: Vec<f64> = nodes.iter().skip(1).map(|(_, v)| v.value()).collect();
-            let mut labels = borrowed.pillar_labels().unwrap_or_default();
-            if labels.len() != pillar_dates.len() {
-                labels = (0..pillar_dates.len())
-                    .map(|i| format!("{index}.pillar_{i}"))
-                    .collect();
-            }
-            let dc = borrowed.day_counter().unwrap_or(DayCounter::Actual365);
-            credit_curves.insert(
-                index.clone(),
-                CreditCurveSnapshot {
-                    pillar_dates,
-                    survivals,
-                    labels,
-                    day_counter: dc,
-                },
-            );
-        }
+        let credit_curves = Self::snapshot_credit_curves(store)?;
 
         // Snapshot every bootstrapped discount curve for funding-curve FVA.
         let funding_curves = Self::snapshot_discount_curves(store);
@@ -395,6 +391,50 @@ impl XvaEngine {
             &inputs.margins,
             &self.setup,
         )
+    }
+
+    /// Runs XVA and separately projects survival-level derivatives to CDS CS01.
+    ///
+    /// The credit calibration matrix must use decimal par spreads. Exposure,
+    /// system discount factors, recovery and funding are held fixed. Flat
+    /// credit spreads have no CDS quote mapping and contribute no CS01 rows.
+    ///
+    /// # Errors
+    /// Propagates valuation failures and rejects missing or invalid credit
+    /// calibration data or survival derivatives for a requested curve.
+    pub fn run_with_cs01(
+        &mut self,
+        netting_sets: &mut HashMap<String, NettingSet>,
+    ) -> Result<(ExposureResult, Vec<CdsSpreadSensitivity>)> {
+        let result = self.run(netting_sets)?;
+        let derivatives = result
+            .sensitivities
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect::<HashMap<_, _>>();
+        let mut projected = Vec::new();
+        let mut ordered_sets: Vec<_> = netting_sets.iter().collect();
+        ordered_sets.sort_by_key(|(name, _)| *name);
+        for (name, set) in ordered_sets {
+            let Some(index) = set
+                .csa_terms()
+                .and_then(|terms| terms.credit_index.as_ref())
+            else {
+                continue;
+            };
+            let curve = self
+                .credit_curves
+                .get(index)
+                .ok_or_else(|| QSError::NotFoundErr(format!("credit curve {index}")))?;
+            projected.extend(
+                curve
+                    .project_cs01(name, self.setup.domestic_currency, &derivatives)
+                    .map_err(|error| error.context(format!("CS01 for {name} on {index}")))?,
+            );
+        }
+        Ok((result, projected))
     }
 
     /// Prepares the existing engine's path calculation for repeated execution.
@@ -477,7 +517,7 @@ impl XvaEngine {
         // 2. Visit all netting sets in-place, assigning global indices.
         let mut ordered_sets = netting_sets.iter_mut().collect::<Vec<_>>();
         ordered_sets.sort_by_key(|(id, _)| *id);
-        inspector.visit(ordered_sets.into_iter().map(|(_, set)| set));
+        inspector.visit_named(ordered_sets)?;
         self.setup.requests = inspector.requests().to_vec();
 
         // 2b. Validate that every resolved discount index has a simulated
@@ -848,6 +888,40 @@ impl XvaEngine {
         }
     }
 
+    /// Keep simulation coordinates separate from the calibration inputs.
+    fn snapshot_credit_curves(
+        store: &ConstructedElementStore,
+    ) -> Result<HashMap<MarketIndex, CreditCurveSnapshot>> {
+        let mut snapshots = HashMap::new();
+        for (index, element) in store.credit_curves() {
+            let curve = element.curve();
+            let nodes = curve.nodes().ok_or_else(|| {
+                QSError::NotFoundErr(format!("Credit curve {index} has no nodes"))
+            })?;
+            let (pillar_dates, survivals): (Vec<_>, Vec<_>) = nodes
+                .iter()
+                .skip(1)
+                .map(|(date, survival)| (*date, survival.value()))
+                .unzip();
+            let labels = pillar_dates
+                .iter()
+                .map(|date| format!("survival_per_unit.{index}.{date}"))
+                .collect();
+            snapshots.insert(
+                index.clone(),
+                CreditCurveSnapshot {
+                    pillar_dates,
+                    survivals,
+                    labels,
+                    day_counter: curve.day_counter().unwrap_or(DayCounter::Actual365),
+                    quote_labels: curve.pillar_labels().unwrap_or_default(),
+                    survival_jacobian: curve.ift_sensitivities().map(<[Vec<f64>]>::to_vec),
+                },
+            );
+        }
+        Ok(snapshots)
+    }
+
     /// Snapshots the f64 data of every bootstrapped discount curve in the
     /// store (used for funding-curve FVA lookups).
     fn snapshot_discount_curves(
@@ -938,13 +1012,10 @@ impl XvaEngine {
                 pillar_dates.push(*date);
                 prev = *date;
             }
-            let mut labels = snapshot.pillar_labels.clone();
-            if labels.len() != pillar_dates.len() {
-                labels = pillar_dates
-                    .iter()
-                    .map(|d| format!("{funding_index}.{d}"))
-                    .collect();
-            }
+            let labels = pillar_dates
+                .iter()
+                .map(|date| format!("derived_forward_spread_per_unit.{funding_index}.{date}"))
+                .collect();
             Ok(Box::new(FundingCurveFvaFactory {
                 pillar_dates,
                 pillar_spreads,
@@ -998,6 +1069,60 @@ struct CreditCurveSnapshot {
     survivals: Vec<f64>,
     labels: Vec<String>,
     day_counter: DayCounter,
+    quote_labels: Vec<String>,
+    survival_jacobian: Option<Vec<Vec<f64>>>,
+}
+
+impl CreditCurveSnapshot {
+    /// Sum over all affected survival nodes before converting decimal spreads to bp.
+    fn project_cs01(
+        &self,
+        netting_set: &str,
+        currency: Currency,
+        derivatives: &HashMap<&str, f64>,
+    ) -> Result<Vec<CdsSpreadSensitivity>> {
+        let matrix = self
+            .survival_jacobian
+            .as_ref()
+            .ok_or_else(|| QSError::ValueNotSetErr("CDS calibration Jacobian".into()))?;
+        if self.quote_labels.is_empty()
+            || self.labels.is_empty()
+            || matrix.len() != self.labels.len()
+            || matrix.iter().any(|row| {
+                row.len() != self.quote_labels.len() || row.iter().any(|value| !value.is_finite())
+            })
+        {
+            return Err(QSError::InvalidValueErr(
+                "invalid survival-to-CDS Jacobian".into(),
+            ));
+        }
+        let mut amounts = vec![0.0; self.quote_labels.len()];
+        for (label, row) in self.labels.iter().zip(matrix) {
+            let key = format!("{netting_set}.CVA.{label}");
+            let risk = derivatives
+                .get(key.as_str())
+                .ok_or(QSError::NotFoundErr(key))?;
+            for (amount, &slope) in amounts.iter_mut().zip(row) {
+                *amount = slope.mul_add(*risk, *amount);
+            }
+        }
+        if amounts.iter().any(|amount| !amount.is_finite()) {
+            return Err(QSError::InvalidValueErr(
+                "non-finite CDS sensitivity".into(),
+            ));
+        }
+        Ok(self
+            .quote_labels
+            .iter()
+            .zip(amounts)
+            .map(|(quote, amount)| CdsSpreadSensitivity {
+                netting_set: netting_set.to_owned(),
+                quote: quote.clone(),
+                currency,
+                amount_per_bp: amount * 0.0001,
+            })
+            .collect())
+    }
 }
 
 /// Resolved sigma schedule plus optional calibrated vol-quote pillars.
@@ -1059,38 +1184,77 @@ struct VolPillar {
 }
 
 impl CurveSnapshot {
-    /// Build a `DiscountTermStructure<Recorded>` on the current thread's capture.
-    ///
-    /// # Errors
-    /// Returns an error if curve construction or pillar assignment fails.
+    /// Rebuilds the worker curve, sharing each direct discount with its AD input.
     fn build_recorded_curve(&self) -> Result<DiscountTermStructure<Recorded>> {
-        let dfs: Vec<Recorded> = self
+        let mut discounts: Vec<_> = self
             .discount_factors
             .iter()
-            .map(|&v| Recorded::scalar(v))
+            .copied()
+            .map(Recorded::scalar)
             .collect();
-        let pvs: Vec<Recorded> = self
+        if discounts.is_empty() || self.pillar_labels.len() != self.pillar_values.len() {
+            return Err(QSError::InvalidValueErr(
+                "invalid XVA curve or pillar layout".into(),
+            ));
+        }
+        let mut pillars: Vec<_> = self
             .pillar_values
             .iter()
-            .map(|&v| Recorded::scalar(v))
+            .copied()
+            .map(Recorded::scalar)
             .collect();
+
+        if let Some(matrix) = &self.ift_sensitivities {
+            if matrix.len() != discounts.len() - 1
+                || matrix.iter().any(|row| row.len() != pillars.len())
+            {
+                return Err(QSError::InvalidValueErr(
+                    "XVA curve needs one sensitivity row per future discount and one column per pillar".into(),
+                ));
+            }
+        } else if !pillars.is_empty() {
+            self.connect_direct_discounts(&mut discounts, &mut pillars)?;
+        }
 
         let mut curve = DiscountTermStructure::<Recorded>::new(
             self.dates.clone(),
-            dfs,
+            discounts,
             self.day_counter,
             self.interpolator,
             true,
-        )?
-        .with_pillar_values(pvs)?
-        .with_pillar_labels(self.pillar_labels.clone())?;
-
-        if let Some(ift) = &self.ift_sensitivities {
-            curve = curve.with_ift_sensitivities(ift.clone())?;
+        )?;
+        if !pillars.is_empty() {
+            curve = curve
+                .with_pillar_values(pillars)?
+                .with_pillar_labels(self.pillar_labels.clone())?;
         }
-
-        curve.register_pillars();
+        if let Some(matrix) = &self.ift_sensitivities {
+            curve = curve.with_ift_sensitivities(matrix.clone())?;
+            curve.register_pillars();
+        }
         Ok(curve)
+    }
+
+    /// Direct grids can label all nodes or just future ones. Keep a quoted
+    /// origin as a reportable input with zero sensitivity. Re-registering the
+    /// pillars after sharing would disconnect the discounts from those inputs.
+    fn connect_direct_discounts(
+        &self,
+        discounts: &mut [Recorded],
+        pillars: &mut [Recorded],
+    ) -> Result<()> {
+        let includes_origin = pillars.len() == discounts.len();
+        let future_start = usize::from(includes_origin);
+        let first_labelled_node = usize::from(!includes_origin);
+        if self.pillar_values != self.discount_factors[first_labelled_node..] {
+            return Err(QSError::InvalidValueErr(
+                "XVA pillars differing from direct discount nodes require a sensitivity matrix"
+                    .into(),
+            ));
+        }
+        pillars.iter_mut().for_each(Recorded::register_input);
+        discounts[1..].copy_from_slice(&pillars[future_start..]);
+        Ok(())
     }
 }
 
@@ -1334,11 +1498,23 @@ mod preparation_tests {
                 frequency: Frequency::Quarterly,
             },
         )?;
+        Ok((engine, portfolio(margin, 15.0, 0.001, None), context))
+    }
+
+    /// Builds independently editable contractual terms for binding tests.
+    fn portfolio(
+        margin: bool,
+        counterparty_threshold: f64,
+        spread: f64,
+        observed_rate: Option<f64>,
+    ) -> HashMap<String, NettingSet> {
+        let reference = Date::new(2025, 1, 1);
+        let maturity = Date::new(2027, 1, 1);
         let terms = CsaTerms {
             collateral_index: MarketIndex::SOFR,
             collateral_currency: Currency::USD,
             variation_margin: margin,
-            counterparty_threshold: 15.0,
+            counterparty_threshold,
             own_threshold: 20.0,
             minimum_transfer_amount: 5.0,
             credit_spread: 0.01,
@@ -1362,7 +1538,7 @@ mod preparation_tests {
             ClaimEvaluationStrategy::Deterministic { amount: 400.0 },
             Some(MarketIndex::SOFR),
         );
-        let floating = ContingentClaim::new(
+        let mut floating = ContingentClaim::new(
             "floating".into(),
             1,
             maturity,
@@ -1374,20 +1550,20 @@ mod preparation_tests {
             5_000.0,
             Side::PayShort,
             ClaimEvaluationStrategy::LinearRate {
-                spread: 0.001,
+                spread,
                 day_counter: DayCounter::Actual365,
             },
             Some(MarketIndex::SOFR),
         );
-        Ok((
-            engine,
-            HashMap::from([(
-                "client".into(),
-                NettingSet::with_csa_terms(vec![fixed, floating], terms),
-            )]),
-            context,
-        ))
+        if let Some(rate) = observed_rate {
+            floating.set_realized_fixing(rate);
+        }
+        HashMap::from([(
+            "client".into(),
+            NettingSet::with_csa_terms(vec![fixed, floating], terms),
+        )])
     }
+
     /// Indexes adjustment results by netting set and measure.
     fn values(result: &ExposureResult) -> BTreeMap<String, f64> {
         result
@@ -1420,6 +1596,9 @@ mod preparation_tests {
             assert_eq!(actual.trade_id, expected.trade_id);
             assert_eq!(actual.dates, expected.dates);
             assert_eq!(actual.npvs.len(), expected.npvs.len());
+            for cube in [actual, expected] {
+                assert!(cube.npvs.iter().all(|path| path.len() == cube.dates.len()));
+            }
             for (actual, expected) in actual
                 .npvs
                 .iter()
@@ -1475,6 +1654,201 @@ mod preparation_tests {
         )
     }
 
+    #[test]
+    fn xva_configuration_correlates_domestic_rate_and_fx_draws() -> Result<()> {
+        let (engine, _, context) = fixture(false, 0.94)?;
+        let mut elements = context.constructed_elements().clone();
+        let domestic = elements.discount_curves()[&MarketIndex::SOFR].clone();
+        elements
+            .discount_curves_mut()
+            .insert(MarketIndex::ESTR, domestic);
+        let mut fx = FxStore::new();
+        fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::scalar(1.15));
+        let context = context
+            .with_fx_store(fx)
+            .with_constructed_elements(elements);
+        let mut config = engine.configuration;
+        config.n_paths = 8192;
+        config.model_configs.push(LgmModelConfig {
+            market_index: MarketIndex::ESTR,
+            ..config.model_configs[0].clone()
+        });
+        config.fx_configs.push(FxModelConfig {
+            foreign_currency: Currency::EUR,
+            fx_vol: 0.1,
+            rho: f64::NAN,
+        });
+        assert!(matches!(
+            XvaEngine::new(&context, config.clone()),
+            Err(QSError::InvalidValueErr(_))
+        ));
+        config.fx_configs[0].rho = 0.6;
+        let engine = XvaEngine::new(&context, config)?;
+        engine
+            .setup
+            .with_model(&[Date::new(2025, 7, 1)], &mut |model, _| {
+                let plan = model
+                    .compiled_path_plan()?
+                    .ok_or_else(|| QSError::EvaluationErr("expected a compiled path".into()))?;
+                assert_eq!(plan.factor_count(), 3);
+                // Antithetic pairs have zero sample means.
+                let (mut covariance, mut rate_variance, mut fx_variance) = (0.0, 0.0, 0.0);
+                let mut draws = [0.0; 3];
+                for path in 0..model.n_paths() {
+                    plan.fill_draws(path, &mut draws, &mut [0.0; 3])?;
+                    covariance += draws[0] * draws[2];
+                    rate_variance += draws[0].powi(2);
+                    fx_variance += draws[2].powi(2);
+                }
+                let correlation = covariance / (rate_variance * fx_variance).sqrt();
+                assert!((correlation - 0.6).abs() < 0.03, "{correlation}");
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn cs01_projection_uses_all_survival_nodes_and_requires_every_bucket() -> Result<()> {
+        let mut snapshot = CreditCurveSnapshot {
+            pillar_dates: vec![Date::new(2026, 1, 1), Date::new(2027, 1, 1)],
+            survivals: vec![0.98, 0.96],
+            labels: vec!["first".into(), "second".into()],
+            day_counter: DayCounter::Actual365,
+            quote_labels: vec!["CDS.1Y".into(), "CDS.2Y".into()],
+            survival_jacobian: Some(vec![vec![-1.0, 0.0], vec![0.5, -2.0]]),
+        };
+        let mut derivatives = HashMap::from([("set.CVA.first", -20_000.0)]);
+        assert!(snapshot
+            .project_cs01("set", Currency::USD, &derivatives)
+            .is_err());
+        derivatives.insert("set.CVA.second", -10_000.0);
+        let rows = snapshot.project_cs01("set", Currency::USD, &derivatives)?;
+        assert!((rows[0].amount_per_bp - 1.5).abs() < 1e-12);
+        assert!((rows[1].amount_per_bp - 2.0).abs() < 1e-12);
+        snapshot.survival_jacobian = None;
+        assert!(snapshot
+            .project_cs01("set", Currency::USD, &derivatives)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_and_rectangular_curve_inputs_preserve_discount_derivatives() -> Result<()> {
+        use crate::ad::recording::{Recording, RecordingScope};
+        let _scope = RecordingScope::new();
+        let mut snapshot = CurveSnapshot {
+            dates: vec![Date::new(2025, 1, 1), Date::new(2026, 1, 1)],
+            discount_factors: vec![1.0, 0.95],
+            day_counter: DayCounter::Actual365,
+            interpolator: Interpolator::LogLinear,
+            pillar_labels: vec!["SOFR.1Y".into()],
+            pillar_values: vec![0.95],
+            ift_sensitivities: None,
+        };
+
+        for expected in [vec![1.0], vec![0.0, 1.0], vec![0.4, -0.3]] {
+            Recording::start();
+            let curve = snapshot.build_recorded_curve()?;
+            let discounts = curve.discount_factors();
+            (discounts[0] + discounts[1]).differentiate()?;
+            let inputs = curve.pillars().unwrap_or_default();
+            assert_eq!(expected.len(), inputs.len());
+            for ((_, value), target) in inputs.iter().zip(&expected) {
+                assert!((value.derivative()?.value() - target).abs() < 1e-12);
+            }
+            Recording::stop();
+
+            if expected.len() == 1 {
+                snapshot.pillar_labels.insert(0, "SOFR.0M".into());
+                snapshot.pillar_values.insert(0, 1.0);
+            } else {
+                snapshot.ift_sensitivities = Some(vec![vec![0.4, -0.3]]);
+            }
+        }
+
+        snapshot.ift_sensitivities = Some(vec![vec![1.0]]);
+        assert!(snapshot.build_recorded_curve().is_err());
+        snapshot.ift_sensitivities = None;
+        snapshot.pillar_values[1] = 0.04;
+        assert!(snapshot.build_recorded_curve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rolling_a_partially_fixed_coupon_matches_fresh_exposure_and_risk() -> Result<()> {
+        let start = Date::new(2025, 1, 1);
+        let mut history = FixingStore::default();
+        for (date, rate) in [(start, 0.02), (start + 90, 0.03)] {
+            history.add_fixing(&MarketIndex::SOFR, date, rate);
+        }
+        let (mut engine, mut reused, _) = fixture(false, 0.94)?;
+        for date in [start + 90, start + 180, start] {
+            let (_, mut fresh, context) = fixture(false, 0.94)?;
+            let curve = DiscountTermStructure::<Recorded>::new(
+                vec![date, Date::new(2026, 1, 1), Date::new(2027, 1, 1)],
+                vec![
+                    Recorded::one(),
+                    Recorded::scalar(0.97),
+                    Recorded::scalar(0.94),
+                ],
+                DayCounter::Actual365,
+                Interpolator::LogLinear,
+                true,
+            )?
+            .with_pillar_labels(vec![
+                "origin".into(),
+                "SOFR.1Y".into(),
+                "SOFR.2Y".into(),
+            ])?;
+            let mut elements = ConstructedElementStore::default();
+            elements.discount_curves_mut().insert(
+                MarketIndex::SOFR,
+                DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(curve))),
+            );
+            let context = context
+                .with_quote_store(QuoteStore::new(date))
+                .with_fixing_store(history.clone())
+                .with_constructed_elements(elements);
+            let mut baseline = XvaEngine::new(&context, engine.configuration.clone())?;
+            engine.update_market(&context)?;
+            let result = engine.run(&mut reused)?;
+            let expected = baseline.run(&mut fresh)?;
+            check(&result, &expected);
+            let coupon = &reused["client"].claims()[1];
+            assert_eq!(coupon.accrual_start(), Some(start));
+            assert_eq!(coupon.partial_fixing().is_some(), date > start);
+            assert_eq!(
+                coupon
+                    .simulation_request()
+                    .forward_rate_request
+                    .and_then(|request| request.start_date()),
+                Some(date)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_just_the_projection_start_invalidates_the_prepared_binding() -> Result<()> {
+        let start = Date::new(2025, 1, 1);
+        let (mut engine, mut sets, _) = fixture(false, 0.94)?;
+        let (mut fresh_engine, mut fresh, _) = fixture(false, 0.94)?;
+        let set_start = |sets: &mut HashMap<String, NettingSet>, forecast_start| {
+            let coupon = &mut sets.get_mut("client").unwrap().claims_mut()[1];
+            coupon.set_partial_fixing(1.002, start, forecast_start);
+            coupon.set_idx(1);
+        };
+        set_start(&mut sets, start + 30);
+        let previous = engine.run(&mut sets)?;
+        let key = binding_key(&sets);
+        set_start(&mut sets, start + 60);
+        assert_ne!(key, binding_key(&sets));
+        set_start(&mut fresh, start + 60);
+        let result = engine.run(&mut sets)?;
+        check(&result, &fresh_engine.run(&mut fresh)?);
+        assert_ne!(values(&previous), values(&result));
+        Ok(())
+    }
+
     /// Checks automatic preparation matches reference for small runs.
     #[test]
     fn automatic_preparation_matches_reference_for_small_runs() -> Result<()> {
@@ -1503,27 +1877,90 @@ mod preparation_tests {
         let (mut fresh, mut fresh_sets, context) = fixture(true, 0.91)?;
         let expected = reference(&mut fresh, &mut fresh_sets)?;
         engine.update_market(&context)?;
-        engine.prepare(&mut sets)?;
-        assert!(engine.preparation_reused_code());
         let current = engine.run(&mut sets)?;
         check(&current, &expected);
+        assert!(engine.preparation_reused_code());
         assert_ne!(values(&old), values(&current));
         assert_ne!(risks(&old), risks(&current));
         Ok(())
     }
 
-    /// Checks claim mutation invalidates prepared values.
+    /// Rebinding after a constant or request change should retrace different code.
+    fn check_rebinding(
+        mut original: HashMap<String, NettingSet>,
+        mut updated: HashMap<String, NettingSet>,
+    ) -> Result<()> {
+        let (mut engine, _, _) = fixture(false, 0.94)?;
+        let previous = engine.run(&mut original)?;
+        let (mut fresh_engine, _, _) = fixture(false, 0.94)?;
+        // Index the updated claims first. This avoids relying on absent offsets
+        // to invalidate the cache for a changed rate or collateral threshold.
+        let expected = reference(&mut fresh_engine, &mut updated)?;
+        let current = engine.run(&mut updated)?;
+        check(&current, &expected);
+        assert_ne!(values(&previous), values(&current));
+        assert!(!engine.preparation_reused_code());
+        Ok(())
+    }
+
+    #[test]
+    fn contractual_spread_change_replaces_the_compiled_coupon() -> Result<()> {
+        check_rebinding(
+            portfolio(false, 15.0, 0.001, None),
+            portfolio(false, 15.0, 0.002, None),
+        )
+    }
+
+    #[test]
+    fn corrected_fixing_replaces_the_observation_without_changing_requests() -> Result<()> {
+        check_rebinding(
+            portfolio(false, 15.0, 0.001, Some(0.02)),
+            portfolio(false, 15.0, 0.001, Some(0.03)),
+        )
+    }
+
+    #[test]
+    fn margin_threshold_change_replaces_the_compiled_call_rule() -> Result<()> {
+        check_rebinding(
+            portfolio(true, 15.0, 0.001, None),
+            portfolio(true, 35.0, 0.001, None),
+        )
+    }
+
     #[test]
     fn claim_mutation_invalidates_prepared_values() -> Result<()> {
+        let original = portfolio(false, 15.0, 0.001, None);
+        let mut updated = portfolio(false, 15.0, 0.001, None);
+        updated
+            .get_mut("client")
+            .unwrap()
+            .claims_vec_mut()
+            .remove(0);
+        check_rebinding(original, updated)
+    }
+
+    #[test]
+    fn fixing_a_projected_coupon_removes_the_forward_request() -> Result<()> {
         let (mut engine, mut sets, _) = fixture(false, 0.94)?;
-        engine.prepare(&mut sets)?;
         let old = engine.run(&mut sets)?;
-        sets.get_mut("client").unwrap().claims_vec_mut().remove(0);
-        let expected = reference(&mut engine, &mut sets)?;
-        engine.prepare(&mut sets)?;
+        assert!(engine
+            .setup
+            .requests
+            .iter()
+            .any(|request| request.forward_rate_request.is_some()));
+        sets.get_mut("client").unwrap().claims_mut()[1].set_realized_fixing(0.02);
+        let (mut fresh_engine, _, _) = fixture(false, 0.94)?;
+        let mut fresh_sets = portfolio(false, 15.0, 0.001, Some(0.02));
+        let expected = reference(&mut fresh_engine, &mut fresh_sets)?;
         let current = engine.run(&mut sets)?;
         check(&current, &expected);
         assert_ne!(values(&old), values(&current));
+        assert!(engine
+            .setup
+            .requests
+            .iter()
+            .all(|request| request.forward_rate_request.is_none()));
+        assert!(!engine.preparation_reused_code());
         Ok(())
     }
 }

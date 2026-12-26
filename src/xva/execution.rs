@@ -439,7 +439,8 @@ fn claim_key(claim: &ContingentClaim) -> Option<String> {
         ),
         claim.partial_fixing().map(|partial| (
             partial.realized_accrual_factor.to_bits(),
-            partial.original_accrual_start
+            partial.original_accrual_start,
+            claim.forecast_start()
         ))
     ))
 }

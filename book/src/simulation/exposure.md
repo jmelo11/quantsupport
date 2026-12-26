@@ -20,7 +20,6 @@ computed. It can be:
 - a rate coupon;
 - a coupon with optionality;
 - a payoff on spot or a path;
-- a payment that depends on exercise;
 - a scripted payment.
 
 For a native claim, the value is
@@ -35,6 +34,15 @@ The strategy gives the raw amount \\(a\\). Discounting, currency conversion,
 sign, and notional give the other factors. A scripted claim gets its value from
 the compiled script instead. When you build claims, apply the notional only
 once, following the strategy's convention.
+
+An `ExerciseContingent` wrapper needs an exercise policy. The engine rejects
+this strategy until it can decide whether the inner claim pays.
+
+When preparing claims manually, propagate errors from
+`inspector.visit(netting_sets.values_mut())?`. A failed discount policy
+identifies the netting set and trade. For an undiscounted payment, supply
+a discount factor of one explicitly. Indexed payments also require an FX
+response, including a rate of one for an identity conversion.
 
 Before simulation:
 
@@ -81,7 +89,12 @@ and negative parts.
 
 - Each rate factor gives its mean reversion and parameter source, or reuses
   another factor as its driver.
-- FX settings add foreign currencies, volatilities, and supported correlations.
+- Each FX configuration sets its volatility and its correlation with the
+  domestic rate shock. The same correlation enters the FX drift and the
+  simulated shocks. FX shocks share the domestic shock and have independent
+  residuals, so their pairwise correlation is the product of their two
+  domestic correlations. A full matrix supplied to `LgmMarketModel` takes
+  precedence over individual FX correlations.
 - The configured frequency sets the simulation and exposure date grid.
 
 `run` does the following:
@@ -132,9 +145,12 @@ Preparation:
 - computes the map from model coefficients to the labelled market inputs used
   for risk.
 
-Each later run uses fresh random draws and computes new exposures, adjustments,
-and first derivatives. A changed contract or collateral agreement can require a
-new preparation.
+Each run uses the configured random seed and computes exposures, adjustments
+and first derivatives again. The engine checks the netting set identifiers,
+CSA terms and ordered claims before applying the prepared coefficients. A
+change to a contractual spread, observed fixing, projection interval or
+margin threshold triggers preparation on the next `run`. Fixing a projected
+coupon also removes its forward request and refreshes the response offsets.
 
 For a small, one-off valuation, preparation can take most of the time. Compare
 the cost of the first call with the cost of repeated runs to decide whether
@@ -151,10 +167,17 @@ engine.prepare(&mut netting_sets)?;
 let updated = engine.run(&mut netting_sets)?;
 ```
 
-`update_market` refreshes the engine's market data and calibration. The next
-`prepare` refreshes the coefficients and their sensitivity to quotes. If the
-calculation has the same structure, the compiled code is reused. Otherwise it
-is compiled again.
+`update_market` refreshes market data and calibration. The next `prepare`
+or `run` rebuilds the coefficients and their quote sensitivities. After a
+date roll, the engine recomputes historical fixings from the contractual
+accrual period. Only the remaining projection starts at the new valuation
+date. An explicit fixing supplied by the caller takes precedence over history.
+
+The engine reuses compiled code only when the operations, embedded constants,
+input and output layouts, and comparison guards still match. A quote move can
+change runtime coefficients while keeping the same code. A change to an
+embedded coupon rate or margin threshold requires new code.
+`preparation_reused_code()` reports the result of the latest preparation.
 
 Scripted and path-dependent claims run differently inside the same engine: each
 path is recorded and its gradient is compiled and run. Calling `prepare`
@@ -180,9 +203,14 @@ Finite grids and path counts are still approximations.
 
 AD limits:
 
-- The system discount factors are stored as numbers and held fixed.
-- Credit and funding inputs enter as their own AD inputs. Their original
-  calibrations are not replayed.
+- The system discount factors used in aggregation are held fixed.
+- The simulated model curve carries risk to labelled future discount factors.
+  A labelled time-zero discount stays fixed. If the labelled values differ
+  from the discount grid, supply a calibration Jacobian with one row per
+  future discount and one column per source quote.
+- Survival probabilities and derived funding spreads are separate AD inputs.
+  `run_with_cs01` also applies the credit calibration Jacobian and returns
+  CVA sensitivities to CDS par spreads in reporting currency per basis point.
 
 The [adjustment chapter](../xva/cva-dva-fva.md) explains what the derivatives
 mean. The [collateral chapter](../xva/netting-csa.md) explains which exposures
