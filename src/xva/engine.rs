@@ -149,7 +149,7 @@ pub struct XvaEngineConfig {
     pub frequency: Frequency,
 }
 
-/// Change in CVA for a one basis point increase in one CDS par spread.
+/// First-order change in CVA for a 1 bp increase in a single CDS par spread.
 #[derive(Debug)]
 pub struct CdsSpreadSensitivity {
     /// Netting set whose exposures are adjusted.
@@ -1074,7 +1074,8 @@ struct CreditCurveSnapshot {
 }
 
 impl CreditCurveSnapshot {
-    /// Sum over all affected survival nodes before converting decimal spreads to bp.
+    /// Apply the chain rule across survival pillars for each CDS quote.
+    /// Multiply the derivative with respect to the decimal spread by 0.0001 for a 1 bp move.
     fn project_cs01(
         &self,
         netting_set: &str,

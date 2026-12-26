@@ -307,9 +307,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// the product, which determines the meaning of the remaining fields. For example,
 /// `Swap_USD_TermSOFR3m_5Y_Semiannual_Quarterly` describes a five-year USD swap
 /// against three-month Term SOFR, with semiannual fixed payments and quarterly
-/// floating payments. The two frequency slots describe schedules. For swaps,
-/// OIS and swaptions, `pay_leg_frequency()` selects the fixed leg and
-/// `receive_leg_frequency()` the floating leg. Position direction is separate.
+/// floating payments.
+///
+/// For swaps, OIS and swaptions, `pay_leg_frequency()` specifies the fixed leg's
+/// payment frequency and `receive_leg_frequency()` the floating leg's frequency.
 /// The calibration builders for regular swaps and OIS receive fixed and pay floating.
 ///
 /// `CCY` is a currency code such as `USD`; `Index` is a market index such as
@@ -454,9 +455,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// retains its native fixing/forward-rate quoting convention.
 /// `FixedRateBond_USD_SOFR_6M_Annual_0_AnchorYield_Thirty360_Actual365`
 /// selects 30/360 coupons and ACT/365 yield conversion.
-/// A cap's day count changes payoff accrual; the volatility time convention
-/// remains unchanged. A zero-rate day count overrides the configuration's rate
-/// basis, and all zero-rate quotes on one curve must use the same conventions.
+/// A cap's day-count convention determines the coupon accrual fraction.
+/// The Black pricer uses the index day count for the time to fixing.
+/// A zero-rate quote can override the curve's day-count convention. All
+/// zero-rate quotes on one curve must use the same conventions.
 ///
 /// # OIS parameters
 ///
@@ -1636,8 +1638,8 @@ impl QuoteDetails {
     ///
     /// In `Swaption_USD_SOFR_3M_2Y_Annual_Quarterly_Absolute_0.04_Black`,
     /// the option expires in three months. The two-year swap pays fixed coupons
-    /// annually at 4% and floating coupons quarterly. Either frequency can use
-    /// the index default. An empty fixed slot preserves a floating override.
+    /// annually at 4% and floating coupons quarterly. Leave the fixed frequency
+    /// empty to override only the floating frequency.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
@@ -2885,7 +2887,7 @@ mod tests {
     }
 
     #[test]
-    fn ois_frequency_slots_select_fixed_and_overnight_schedules() -> Result<()> {
+    fn ois_frequencies_specify_fixed_and_overnight_payment_schedules() -> Result<()> {
         for (identifier, fixed, overnight) in [
             ("OIS_USD_SOFR_1Y", None, None),
             ("OIS_USD_SOFR_1Y_Annual", Some(Frequency::Annual), None),

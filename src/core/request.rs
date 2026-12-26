@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn principal_changes_hands_twice_but_only_the_coupon_accrues_interest() -> Result<()> {
+    fn disbursement_and_redemption_have_opposite_signs_and_zero_accrual() -> Result<()> {
         let advance = Date::new(2024, 1, 1);
         let interest = Date::new(2024, 4, 1);
         let maturity = Date::new(2025, 1, 1);

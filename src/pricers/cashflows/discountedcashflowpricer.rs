@@ -29,8 +29,8 @@ use crate::{
 };
 use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
 
-/// Only floating coupons have per-valuation fixing slots. Their clone creates
-/// a separate lock so the shared trade never holds another capture's projection.
+/// Copy legs with floating coupons so each valuation can set its own observed
+/// or projected rates without changing the trade shared by other valuations.
 fn valuation_legs(legs: &[Leg<Recorded>]) -> Cow<'_, [Leg<Recorded>]> {
     if legs
         .iter()
@@ -68,9 +68,9 @@ impl PricerState for DCFState<'_> {
 /// Discounts resolved linear cashflows with each leg's direction.
 ///
 /// Supports fixed and floating coupons, constant amounts and principal exchanges.
-/// Embedded options and other nonlinear cashflows are rejected. Historical observations
-/// resolve started coupons, while future coupons use their forwarding curves.
-/// Resolved fixings live only in this evaluation. Request cashflows to inspect them.
+/// Embedded options and other nonlinear cashflows are rejected. Floating
+/// coupons can combine historical fixings with rates projected for the
+/// remaining accrual period. Request cashflows to inspect the rates used.
 /// A discount policy can select separate collateral curves. Cross-currency
 /// collateral discounting converts leg amounts at spot into collateral currency.
 /// The context supplies the base currency for monetary values and sensitivities,

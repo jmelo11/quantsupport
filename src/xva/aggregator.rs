@@ -419,8 +419,9 @@ impl XvaAggregatorFactory for CvaFactory {
 ///
 /// Survival probabilities at the simulation dates are log-linearly
 /// interpolated between the curve pillars (flat-hazard extrapolation beyond
-/// the last pillar). Each `CVA.` derivative measures the change in CVA per
-/// unit of survival probability at that pillar. Recovery is a separate input.
+/// the last pillar). Each pillar sensitivity measures the change in CVA per
+/// unit of survival probability at that date. `CVA.recovery` measures the
+/// change per unit of recovery with the survival curve held fixed.
 /// System discount factors stay fixed during differentiation.
 ///
 /// Use [`crate::xva::engine::XvaEngine::run_with_cs01`] to project survival

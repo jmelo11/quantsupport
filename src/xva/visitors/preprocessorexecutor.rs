@@ -2,7 +2,7 @@
 //!
 //! The [executor](crate::xva::visitors::preprocessorexecutor::PreprocessorExecutor) applies the configured
 //! [claim preprocessors](crate::xva::visitors::claimpreprocessor::ClaimPreprocessor) to each [netting set](crate::xva::nettingset::NettingSet).
-//! For example, it can replace known fixings before combining deterministic
+//! For example, it can resolve past fixings before combining deterministic
 //! cashflows. Each set's [discount policy](crate::core::collateral::DiscountPolicy)
 //! selects the applicable discount curves.
 //!

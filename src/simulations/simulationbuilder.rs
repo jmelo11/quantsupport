@@ -6,8 +6,9 @@
 //! the [simulation results](crate::core::elements::montecarlosimulationelement::MonteCarloSimulationElement) by market index.
 //!
 //! The model uses `f64` and seeded normal draws. The stored paths carry no
-//! derivatives of the path generation step. For Brownian motion, the initial
-//! discount curve determines carry at each observation date.
+//! derivatives of the path generation step. For geometric Brownian motion,
+//! the initial discount curve and the dividend yield determine the forward
+//! price at each observation date.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 

@@ -790,9 +790,10 @@ pub(super) fn bond_market_data_request(
 
 /// Prices a fixed-rate bond from its clean price, dirty price or Z-spread.
 ///
-/// Prices are quoted per configured bond units. The Z-spread is a continuously
-/// compounded annual decimal, so `0.0125` adds 125 basis points to discounting.
-/// The reported value includes trade size and side.
+/// A price quote applies to the specified amount of face value, usually 100.
+/// The Z-spread is added to continuously compounded zero rates. For example,
+/// `0.0125` adds 125 basis points. The reported present value includes the
+/// position size and direction.
 #[derive(Default)]
 pub struct BondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
@@ -997,7 +998,7 @@ pub mod test_support {
         fixed_bond_with_face(evaluation_date, maturity_date, coupon, FACE)
     }
 
-    /// Builds a face-sized contractual leg while retaining quote units of 100.
+    /// Builds cashflows for the full face amount with prices quoted per 100 of principal.
     pub(super) fn fixed_bond_with_face(
         evaluation_date: Date,
         maturity_date: Date,

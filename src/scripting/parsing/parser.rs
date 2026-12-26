@@ -1893,13 +1893,13 @@ mod expression_tests {
     }
 
     #[test]
-    fn coverage_preserves_accrual_dates_and_day_count() {
+    fn cvg_preserves_accrual_dates_and_day_count_convention() {
         let script = r#"x = cvg("2020-01-01", "2020-06-01", "Actual360");"#;
-        let mut coverage = Node::new_cvg();
+        let mut year_fraction = Node::new_cvg();
         for argument in ["2020-01-01", "2020-06-01", "Actual360"] {
-            coverage.add_child(Node::new_string(argument.to_owned()));
+            year_fraction.add_child(Node::new_string(argument.to_owned()));
         }
-        assert_assignment(script, "x", coverage);
+        assert_assignment(script, "x", year_fraction);
     }
 
     #[test]

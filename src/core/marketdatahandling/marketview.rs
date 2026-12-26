@@ -905,7 +905,7 @@ mod tests {
         let original = estr_pillars(&base);
         assert!(original.iter().all(Recorded::is_recorded));
 
-        // A spread shock leaves ESTR prices unchanged. Registering the copy
+        // This spread shock leaves the ESTR zero rates unchanged. Registering the copy
         // must give it independent inputs without altering the original.
         let scenario = Scenario::new(vec![Shock::new(
             "OTHER:SPREAD",

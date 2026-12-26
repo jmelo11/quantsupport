@@ -503,7 +503,8 @@ mod tests {
         Ok(())
     }
 
-    /// Flat 4% equity financing, 1% dividend yield and 2% EUR collateral rate.
+    /// Flat, continuously compounded rates of 4% for equity financing, 1% for
+    /// dividend yield and 2% for discounting EUR cashflows under USD collateral.
     fn equity_and_fx_market() -> Result<(PricingContext, MarketIndex)> {
         let mut source = Fixture::context()?;
         let today = source.evaluation_date();
@@ -601,7 +602,7 @@ mod tests {
         Ok(())
     }
 
-    /// The NDF has fixed before the horizon but still awaits cash settlement.
+    /// The NDF fixing is known at the valuation horizon. Cash settlement is still due.
     fn check_ndf_settlements(today: Date, future: &PricingContext) -> Result<()> {
         let horizon = future.evaluation_date();
         let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);

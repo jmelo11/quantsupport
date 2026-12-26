@@ -61,17 +61,19 @@ impl Discountable for CurrencyDiscountable {
 /// Prices European currency options with the Garman–Kohlhagen formula.
 ///
 /// For EUR/USD, quote spot and strike in USD per EUR and give the notional
-/// in EUR. The forward is `spot * EUR discount / USD discount`. Multiply the
-/// Black option value on this forward by the USD discount, EUR notional and
-/// trade sign to obtain the value in USD.
+/// in EUR. Let `D_EUR` and `D_USD` be the discount factors to expiry.
+/// The forward rate is `spot * D_EUR / D_USD`. Multiply the undiscounted
+/// Black payoff per EUR by `D_USD`, the EUR notional and the trade sign to
+/// obtain the signed present value in USD.
 ///
 /// The [discount policy](DiscountPolicy) selects both currency curves.
 /// When the market specifies another reporting currency, the pricer converts
 /// the result at spot and includes the conversion in the sensitivities.
 ///
-/// Time to expiry uses the option day count from the base curve's reference
-/// date. Supply positive forward and strike values and Black volatilities.
-/// At expiry or zero volatility the payoff is the discounted intrinsic value.
+/// The option's day-count convention gives the year fraction from the
+/// base currency curve's reference date to expiry. Use a positive forward
+/// and strike with lognormal volatility. At zero volatility the price is
+/// the discounted intrinsic value of the option on the forward.
 pub struct FxEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }

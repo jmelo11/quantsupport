@@ -400,7 +400,7 @@ impl SensitivityMap {
     /// the order in which they first appeared.
     ///
     /// # Errors
-    /// Returns an error when a label or derivative has no matching coordinate.
+    /// Returns an error if the number of risk labels differs from the number of sensitivities.
     pub fn aggregate(self) -> Result<Self> {
         if self.instrument_key.len() != self.exposure.len() {
             return Err(QSError::InvalidValueErr(format!(
@@ -651,7 +651,7 @@ mod tests {
     use crate::prelude::{DayCounter, MarketIndex, QSError};
 
     #[test]
-    fn aggregation_rejects_missing_coordinates_and_keeps_real_zeroes() -> Result<()> {
+    fn aggregation_rejects_mismatched_lengths_and_retains_zero_net_sensitivities() -> Result<()> {
         let map = |values: &[f64]| {
             SensitivityMap::default()
                 .with_instrument_keys(&["B".into(), "A".into(), "B".into()])

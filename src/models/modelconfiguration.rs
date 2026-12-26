@@ -3,7 +3,7 @@
 //! The [model configuration](crate::models::modelconfiguration::ModelConfiguration) selects the stochastic
 //! process and specifies which parameters are fixed or calibrated.
 //! The [simulation settings](crate::models::modelconfiguration::SimulationConfiguration) add the path count,
-//! random seed, horizon and time step used by
+//! random seed, horizon, observation frequency and day-count convention used by
 //! [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)
 //! during [pricing context initialization](crate::core::pricingcontext::PricingContext::initialize).
 //!

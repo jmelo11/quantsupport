@@ -1,8 +1,8 @@
 //! Collateral and funding terms for each netting agreement.
 //!
-//! The [Credit Support Annex (CSA) terms](crate::xva::csa::CsaTerms) identify the curve that
-//! determines interest on posted collateral and the credit and funding
-//! parameters used to calculate CVA and FVA. They can be loaded from JSON.
+//! The [Credit Support Annex (CSA) terms](crate::xva::csa::CsaTerms) specify
+//! the collateral currency, remuneration index and margin rules. The same
+//! JSON configuration holds the credit and funding assumptions for CVA and FVA.
 
 use serde::{Deserialize, Serialize};
 

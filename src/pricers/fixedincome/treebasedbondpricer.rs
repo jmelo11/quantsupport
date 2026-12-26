@@ -30,8 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Prices issuer-call bonds on a recombining trinomial tree.
 ///
 /// The option-adjusted spread is an annual decimal added to the short rate.
-/// A spread of `0.0075` represents 75 basis points. A quoted price is per
-/// bond unit, while the returned value includes trade size and side.
+/// A spread of `0.0075` represents 75 basis points. Prices are normally
+/// quoted per 100 of outstanding principal. The present value includes
+/// position size and direction.
 #[derive(Default)]
 pub struct TreeBasedBondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,

@@ -3,14 +3,15 @@
 //! An [exact shock](crate::quotes::scenario::Shock::exact) matches one complete
 //! identifier. A [family shock](crate::quotes::scenario::Shock::new) matches
 //! every identifier containing all the requested underscore-separated terms.
-//! Both ignore ASCII case. Family matching ignores order and repetition, so
-//! a repeated `3M` can also match an identifier with `3M` and `6M`.
+//! Both ignore ASCII case. Family matching ignores order and repetition.
+//! For example, a `3M_3M` selector also matches a caplet with a three-month
+//! index tenor and a six-month option expiry.
 //! For example, `EURIBOR12m` selects its deposit and swap quotes, while
 //! `OTHER:FUNDINGSPREAD` selects all quotes on that spread curve.
 //!
 //! An absolute shock uses the quote's units. For a decimal rate, `0.01`
-//! adds 100 basis points. For a future it adds 0.01 price points. A relative
-//! shock of `0.01` increases the current value by 1%. If several shocks
+//! adds 100 basis points. For a futures price it adds 0.01 points. A relative
+//! shock of `0.01` multiplies the current quote by `1.01`. If several shocks
 //! match a quote, the scenario applies all of them in the specified order.
 //!
 //! ```
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_shocks_isolate_repeated_tenors_and_compose_in_order() {
+    fn exact_shocks_distinguish_caplet_expiries_and_apply_in_order() {
         let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
         let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
         let short_shock = Shock::exact(short.to_ascii_lowercase(), 0.01, ScenarioType::Absolute);

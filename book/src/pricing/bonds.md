@@ -36,8 +36,11 @@ call is not taken into account.
 Every bond trade has exactly one `BondPricingAnchor`. Pricers take no quote
 when you create them, so you can reuse one pricer for many trades.
 
-- `CleanPrice(value)` is a price per bond units, excluding accrued interest.
-- `DirtyPrice(value)` is a price per bond units, including accrued interest.
+The price is quoted for the amount of outstanding principal specified by
+`units`, usually 100.
+
+- `CleanPrice(value)` excludes accrued interest.
+- `DirtyPrice(value)` includes accrued interest.
 - `ZSpread(value)` is a continuously compounded spread for a straight bond.
 - `OAS(value)` is an option-adjusted spread for a bond with issuer calls.
 

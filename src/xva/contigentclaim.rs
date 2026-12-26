@@ -454,10 +454,10 @@ impl ContingentClaim {
 
     /// Evaluates a unit payoff and applies its payment terms.
     ///
-    /// Supply a discount of one for an undiscounted payment. An unindexed,
-    /// single-currency claim may omit FX to value in its payment currency.
-    /// Indexed claims require the requested FX response, including identity.
-    /// `PayoffOps` defines the actual payoff.
+    /// Supply a discount factor of one for an undiscounted payment. Only a
+    /// single-currency claim without a simulation response index may omit
+    /// the FX rate. Once preprocessing assigns a response index, supply the
+    /// FX rate explicitly, even when it is one.
     ///
     /// # Errors
     /// Returns an error for missing observations, failed payoff evaluation,

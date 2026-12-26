@@ -46,8 +46,8 @@ const AUTO_SMOOTHING_MIN_WIDTH: f64 = 1.0e-8;
 /// Single-path evaluator that smooths conditional branch transitions.
 ///
 /// By default, continuous comparisons use a width of 2% of the larger absolute
-/// operand, floored at 1e-8. Each path fixes that width before differentiating.
-/// Revaluation with a fresh automatic width therefore measures a different risk.
+/// operand, floored at 1e-8. Pathwise derivatives hold the smoothing width
+/// fixed. Recomputing it after a market bump can change the sensitivity.
 /// Use [`Self::with_eps`] or a literal `fif` width for fixed-width comparisons
 /// between a base valuation and independently bumped markets.
 pub struct FuzzyEvaluator<'a> {
@@ -146,8 +146,8 @@ impl<'a> FuzzyEvaluator<'a> {
         self
     }
 
-    /// Records every executed payment's date, currency, and amounts,
-    /// weighted by the smoothed branch probability.
+    /// Records the date and currency of each payment. The branch's smoothing
+    /// weight scales both the undiscounted amount and its discounted value.
     #[must_use]
     pub const fn with_cashflow_capture(mut self) -> Self {
         self.capture_cashflows = true;

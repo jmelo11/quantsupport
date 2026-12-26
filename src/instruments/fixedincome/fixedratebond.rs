@@ -55,7 +55,7 @@ where
         }
     }
 
-    /// Returns the units of the bond.
+    /// Returns the amount of face value to which a price quote applies, usually 100.
     #[must_use]
     pub const fn units(&self) -> f64 {
         self.units
@@ -123,7 +123,7 @@ where
     ///
     /// Use the original face amount already represented by the leg. The bond
     /// pricer and claim converter validate this amount against all redemptions.
-    /// The position side supplies the sign, and quote units typically stay at 100.
+    /// The trade side determines the sign. Prices are usually quoted per 100 of principal.
     #[must_use]
     pub const fn new(
         instrument: FixedRateBond<T>,
@@ -143,8 +143,8 @@ where
         }
     }
 
-    /// The leg is already face-sized. Include past amortizations when
-    /// checking original principal, independently of settlement.
+    /// Check the original principal against all scheduled redemptions,
+    /// including repayments made before settlement.
     pub(crate) fn validate_notional(&self) -> Result<()> {
         let mut redemptions = CompensatedSum::default();
         for cashflow in self.instrument.leg().cashflows() {

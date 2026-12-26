@@ -24,7 +24,8 @@ use super::claimpreprocessor::ClaimPreprocessor;
 ///     and stored as a `partial_fixing` so only the remaining period
 ///     needs simulation.
 ///
-/// Reprocessing discards prior history and preserves caller-supplied fixings.
+/// Each run recomputes fixings derived from historical observations.
+/// Caller-supplied fixings take precedence.
 /// Missing term fixings leave the rate unresolved.
 /// Overnight compounding uses only stored observations in `[start, end)`;
 /// absent dates are not validated or filled, and an empty range on an existing

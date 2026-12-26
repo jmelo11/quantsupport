@@ -364,7 +364,8 @@ pub(super) trait NumericVisitor: NodeConstVisitor<Output = Result<()>> {
     }
 }
 
-/// Convert the payment once, before the evaluator applies any branch weight.
+/// Discounts the payment, converts currencies when required, then divides
+/// by the numeraire before the evaluator applies the branch weight.
 pub(super) fn payment_value(
     data: &PaysData,
     amount: NumericType,

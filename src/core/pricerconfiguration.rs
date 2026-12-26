@@ -7,7 +7,8 @@
 //!
 //! Each [model definition](crate::models::modelconfiguration::ModelConfiguration) names the
 //! [market index](crate::indices::marketindex::MarketIndex) it describes. The callable bond below uses a
-//! Hull–White model for SOFR with a fixed annual volatility of 1%.
+//! Hull–White model for SOFR with constant short-rate volatility of 100 basis points
+//! per square-root year (`sigma = 0.01`).
 //!
 //! # Callable-bond JSON example
 //!
