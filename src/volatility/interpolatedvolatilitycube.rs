@@ -4,8 +4,7 @@ use crate::{
     core::{elements::volatilitycubelement::ADVolatilityCubeElement, pillars::Pillars},
     indices::marketindex::MarketIndex,
     math::interpolation::{
-        extrapolation::ExtrapolationPolicy,
-        trilinear::{TrilinearInterpolator, TrilinearPoint},
+        bilinear::BilinearValue, extrapolation::ExtrapolationPolicy, PreparedGrid,
     },
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
@@ -14,12 +13,11 @@ use crate::{
         volatilityindexing::{F64Key, SmileType, VolatilityType},
     },
 };
-use std::collections::BTreeMap;
-use std::{cell::RefCell, rc::Rc};
-
-use crate::math::interpolation::bilinear::BilinearValue;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::OnceLock};
 
 type CubeMap<T> = BTreeMap<Period, BTreeMap<Period, BTreeMap<F64Key, T>>>;
+
+type CubeGrid = PreparedGrid<(Period, Period, F64Key), 3>;
 
 /// Concrete implementation of [`VolatilityCube`] backed by trilinear interpolation.
 ///
@@ -37,6 +35,7 @@ pub struct InterpolatedVolatilityCube<T: Scalar> {
     reference_date: Date,
     market_index: MarketIndex,
     points: CubeMap<T>,
+    grid: OnceLock<Option<CubeGrid>>,
     labels: Option<Vec<String>>,
     calibration_instrument_ids: Option<Vec<String>>,
     volatility_type: VolatilityType,
@@ -58,12 +57,36 @@ impl<T: Scalar> InterpolatedVolatilityCube<T> {
             reference_date,
             market_index,
             points,
+            grid: OnceLock::new(),
             labels: None,
             calibration_instrument_ids: None,
             volatility_type,
             smile_type,
             extrapolation_policy: ExtrapolationPolicy::Reject,
         }
+    }
+
+    /// Coordinates and primal values stay fixed when AD inputs are registered.
+    fn prepare_grid(&self) -> Option<CubeGrid> {
+        let mut nodes = Vec::new();
+        for (expiry, tenors) in &self.points {
+            for (tenor, smile) in tenors {
+                for (strike, value) in smile {
+                    if !value.value().is_finite() {
+                        return None;
+                    }
+                    nodes.push((
+                        [
+                            expiry.period_in_year(),
+                            tenor.period_in_year(),
+                            strike.value(),
+                        ],
+                        (*expiry, *tenor, strike.clone()),
+                    ));
+                }
+            }
+        }
+        PreparedGrid::new(nodes)
     }
 
     /// Sets the policy for queries outside expiry, tenor, or smile slices.
@@ -110,29 +133,15 @@ impl<T: Scalar> InterpolatedVolatilityCube<T> {
 
 impl<T: BilinearValue> VolatilityCube<T> for InterpolatedVolatilityCube<T> {
     fn volatility_from_period(&self, expiry: Period, maturity: Period, key: f64) -> Result<T> {
-        let points: Vec<TrilinearPoint<T>> = self
-            .points
-            .iter()
-            .flat_map(|(exp, tenor_map)| {
-                tenor_map.iter().flat_map(move |(tenor, smile)| {
-                    smile.iter().map(move |(axis, value)| TrilinearPoint {
-                        x: exp.period_in_year(),
-                        y: tenor.period_in_year(),
-                        z: axis.value(),
-                        value: *value,
-                    })
-                })
-            })
-            .collect();
-
-        TrilinearInterpolator::interpolate_with_extrapolation(
-            expiry.period_in_year(),
-            maturity.period_in_year(),
-            key,
-            points,
-            self.extrapolation_policy,
-        )
-        .ok_or_else(|| {
+        let grid = self.grid.get_or_init(|| self.prepare_grid());
+        let volatility = grid.as_ref().and_then(|grid| {
+            grid.interpolate(
+                [expiry.period_in_year(), maturity.period_in_year(), key],
+                self.extrapolation_policy,
+                |(expiry, tenor, strike)| self.points.get(expiry)?.get(tenor)?.get(strike).copied(),
+            )
+        });
+        volatility.ok_or_else(|| {
             QSError::InterpolationErr(format!(
                 "Could not trilinearly interpolate volatility for expiry {expiry}, maturity {maturity} and key {key} on {}",
                 self.market_index,

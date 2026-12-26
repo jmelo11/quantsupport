@@ -4,8 +4,7 @@ use crate::{
     core::{elements::volatilitysurfaceelement::ADVolatilitySurfaceElement, pillars::Pillars},
     indices::marketindex::MarketIndex,
     math::interpolation::{
-        bilinear::{BilinearInterpolator, BilinearPoint, BilinearValue},
-        extrapolation::ExtrapolationPolicy,
+        bilinear::BilinearValue, extrapolation::ExtrapolationPolicy, PreparedGrid,
     },
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
@@ -14,10 +13,11 @@ use crate::{
         volatilitysurface::VolatilitySurface,
     },
 };
-use std::collections::BTreeMap;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::OnceLock};
 
 type SurfaceMap<T> = BTreeMap<Period, BTreeMap<F64Key, T>>;
+
+type SurfaceGrid = PreparedGrid<(Period, F64Key), 2>;
 
 /// Represents an interpolated volatility surface.
 ///
@@ -36,6 +36,7 @@ pub struct InterpolatedVolatilitySurface<T: Scalar> {
     reference_date: Date,
     market_index: MarketIndex,
     points: SurfaceMap<T>,
+    grid: OnceLock<Option<SurfaceGrid>>,
     labels: Option<Vec<String>>,
     calibration_instrument_ids: Option<Vec<String>>,
     volatility_type: VolatilityType,
@@ -57,12 +58,30 @@ impl<T: Scalar> InterpolatedVolatilitySurface<T> {
             reference_date,
             market_index,
             points,
+            grid: OnceLock::new(),
             labels: None,
             calibration_instrument_ids: None,
             volatility_type,
             smile_type,
             extrapolation_policy: ExtrapolationPolicy::Reject,
         }
+    }
+
+    /// Coordinates and primal values stay fixed when AD inputs are registered.
+    fn prepare_grid(&self) -> Option<SurfaceGrid> {
+        let mut nodes = Vec::new();
+        for (expiry, smile) in &self.points {
+            for (strike, value) in smile {
+                if !value.value().is_finite() {
+                    return None;
+                }
+                nodes.push((
+                    [expiry.period_in_year(), strike.value()],
+                    (*expiry, strike.clone()),
+                ));
+            }
+        }
+        PreparedGrid::new(nodes)
     }
 
     /// Sets the policy for queries outside expiry or smile slices.
@@ -109,21 +128,15 @@ impl<T: Scalar> InterpolatedVolatilitySurface<T> {
 
 impl<T: BilinearValue> VolatilitySurface<T> for InterpolatedVolatilitySurface<T> {
     fn volatility_from_period(&self, expiry: Period, key: f64) -> Result<T> {
-        let points = self
-            .points
-            .iter()
-            .flat_map(|(tenor, smile)| {
-                smile.iter().map(move |(axis, value)| BilinearPoint {
-                    x: tenor.period_in_year(),
-                    y: axis.value(),
-                    value: *value,
-                })
-            })
-            .collect::<Vec<_>>();
-
-        BilinearInterpolator::interpolate_with_extrapolation(
-            expiry.period_in_year(), key, points, self.extrapolation_policy,
-        ).ok_or_else(|| {
+        let grid = self.grid.get_or_init(|| self.prepare_grid());
+        let volatility = grid.as_ref().and_then(|grid| {
+            grid.interpolate(
+                [expiry.period_in_year(), key],
+                self.extrapolation_policy,
+                |(expiry, strike)| self.points.get(expiry)?.get(strike).copied(),
+            )
+        });
+        volatility.ok_or_else(|| {
             QSError::InterpolationErr(format!(
                 "Could not bilinearly interpolate volatility for expiry {expiry} and key {key} on {}",
                 self.market_index
@@ -341,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn prepared_surface_rejects_sparse_gaps_and_applies_flat_policy_per_smile() {
+        let six_months = Period::new(6, TimeUnit::Months);
+        let nine_months = Period::new(9, TimeUnit::Months);
+        let one_year = Period::new(1, TimeUnit::Years);
+        let surface = InterpolatedVolatilitySurface::new(
+            Date::new(2025, 1, 1),
+            MarketIndex::SOFR,
+            BTreeMap::from([
+                (six_months, BTreeMap::from([(F64Key::new(90.0), 0.20)])),
+                (one_year, BTreeMap::from([(F64Key::new(110.0), 0.30)])),
+            ]),
+            VolatilityType::Black,
+            SmileType::Strike,
+        );
+        assert!(surface.volatility_from_period(nine_months, 100.0).is_err());
+        let knot = surface
+            .volatility_from_period(six_months, 90.0)
+            .expect("exact knot");
+        assert!((knot - 0.20).abs() < 1e-12);
+        let surface = surface.with_extrapolation_policy(ExtrapolationPolicy::Flat);
+        let midpoint = surface
+            .volatility_from_period(nine_months, 100.0)
+            .expect("flat smiles");
+        assert!((midpoint - 0.25).abs() < 1e-12);
+        assert!(surface
+            .volatility_from_period(nine_months, f64::NAN)
+            .is_err());
+    }
+
+    #[test]
     fn sparse_surface_preserves_quote_weights_after_input_registration() {
         Recording::start();
         let mut surface = InterpolatedVolatilitySurface::new(
@@ -372,6 +415,13 @@ mod tests {
             "1Y_high".into(),
         ])
         .with_extrapolation_policy(ExtrapolationPolicy::Flat);
+        // Warm the grid with constants, then bind fresh inputs in a new recording.
+        let warmup = surface
+            .volatility_from_period(Period::new(9, TimeUnit::Months), 100.0)
+            .expect("warm grid");
+        assert!((warmup.value() - 0.25).abs() < 1e-12);
+        Recording::stop();
+        Recording::start();
         surface.register_pillars();
         for (expiry, key, expected_value, expected_weights) in [
             (

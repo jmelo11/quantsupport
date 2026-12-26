@@ -4,7 +4,10 @@ use crate::{
     ad::Recorded,
     core::elements::volatilitysurfaceelement::VolatilitySurfaceElement,
     indices::marketindex::MarketIndex,
-    quotes::{quote::Level, quoteselector::QuoteSelector},
+    quotes::{
+        quote::{Level, QuoteInstrument},
+        quoteselector::QuoteSelector,
+    },
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
@@ -36,6 +39,7 @@ impl VolatilitySurfaceBuilder {
     /// # Errors
     /// Returns an error when a quote is missing, belongs to another market
     /// index, lacks an expiry or strike, or duplicates an expiry-strike node.
+    /// A caplet surface must have one underlying index tenor across all expiries.
     /// Empty quote lists and invalid node coordinates or volatilities are rejected.
     /// A second configuration for the same market index also produces an
     /// error.
@@ -92,6 +96,7 @@ impl VolatilitySurfaceBuilder {
                 spec.market_index(),
             )));
         }
+        let mut caplet_tenor = None;
         let mut coordinates = BTreeSet::new();
         let mut points: BTreeMap<Period, BTreeMap<F64Key, Recorded>> = BTreeMap::new();
         let mut node_labels: BTreeMap<Period, BTreeMap<F64Key, String>> = BTreeMap::new();
@@ -110,6 +115,20 @@ impl VolatilitySurfaceBuilder {
                     details.market_index(),
                     spec.market_index()
                 )));
+            }
+
+            // A surface has only expiry and strike axes. Never interpolate
+            // across the underlying rate tenor as if it were the same coupon.
+            if matches!(details.instrument(), QuoteInstrument::CapletFloorlet) {
+                let tenor = details.index_tenor().ok_or_else(|| {
+                    QSError::InvalidValueErr(format!("Caplet quote {qid} missing index tenor"))
+                })?;
+                let expected = *caplet_tenor.get_or_insert(tenor);
+                if tenor != expected {
+                    return Err(QSError::InvalidValueErr(format!(
+                        "Caplet quote {qid} has index tenor {tenor}, expected {expected}"
+                    )));
+                }
             }
 
             let expiry = details.option_expiry().ok_or_else(|| {
@@ -221,6 +240,32 @@ mod tests {
                 assert!((query?.value() - 0.20).abs() < 1e-12);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn caplet_surface_rejects_cross_tenor_interpolation_in_either_order() -> Result<()> {
+        let three_month = (
+            "CapletFloorlet_USD_SOFR_3M_1Y_Absolute_0.035_Straddle_Black",
+            0.20,
+        );
+        let six_month = (
+            "CapletFloorlet_USD_SOFR_6M_1Y_Absolute_0.045_Straddle_Black",
+            0.30,
+        );
+        for nodes in [[three_month, six_month], [six_month, three_month]] {
+            let error = build(&nodes, ExtrapolationPolicy::Reject).err().unwrap();
+            assert!(error.to_string().contains("index tenor"));
+        }
+        let later_expiry = (
+            "CapletFloorlet_USD_SOFR_3M_2Y_Absolute_0.035_Straddle_Black",
+            0.22,
+        );
+        let surface = build(&[three_month, later_expiry], ExtrapolationPolicy::Reject)?;
+        let value = surface[&MarketIndex::SOFR]
+            .surface()
+            .volatility_from_period(Period::new(1, TimeUnit::Years), 0.035)?;
+        assert!((value.value() - 0.20).abs() < 1e-12);
         Ok(())
     }
 

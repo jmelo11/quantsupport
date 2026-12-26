@@ -10,6 +10,7 @@ pub mod linear;
 pub mod loglinear;
 /// Interpolates values on a rectangular grid with a caller-selected number of dimensions.
 mod multilinear;
+pub(crate) use multilinear::PreparedGrid;
 
 /// Provides the bilinear interpolation implementation.
 pub mod bilinear;
