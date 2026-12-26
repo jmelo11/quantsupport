@@ -64,20 +64,38 @@ into a piecewise-constant sigma schedule and keeps a quality record for each
 instrument. Limits on the source range and the calibration Jacobian are
 described in [Volatility markets](../curves/volatility.md).
 
-The stored-path Hull–White generator uses an **Euler** step:
+The stored-path generator starts at \\(x_0=0\\). Over each observation
+interval \\([s,t]\\) it samples the exact conditional Gaussian distribution
+under the risk-neutral measure using one independent standard normal
+\\(Z\\):
 
 \\[
-x_{i+1}=x_i-a x_i\Delta_i+
-\sigma(t_{i+1})\sqrt{\Delta_i}Z_i.
+x_t=e^{-a(t-s)}x_s+\sqrt{Q(s,t)}Z,\qquad
+Q(s,t)=\int_s^t \sigma(u)^2e^{-2a(t-u)}\\,du.
 \\]
 
-It updates a variance estimate and adds a shift derived from the curve. This
-differs from the exact transitions used to value callable bonds. Refine the
-grid to measure discretization bias, and add paths to measure sampling error.
+The generator splits the variance integral at every volatility change.
+For example, if volatility changes at six months, the first six-month
+observation uses only the first volatility. An observation at nine months
+with no intervening dates uses both the first six months and the next three.
 
-Several low-level Hull–White formulas divide by the mean reversion. They do
-not support zero mean reversion. LGM, described below, does support zero
-lambda.
+To fit the initial curve, add the initial instantaneous forward rate and
+the covariance of the Gaussian state with its time integral:
+
+\\[
+r_t=f(0,t)+x_t+\int_0^t
+\sigma(u)^2 e^{-a(t-u)} B(u,t)\\,du.
+\\]
+
+For constant volatility, the covariance reduces to
+\\(\sigma^2 B(0,t)^2/2\\). The generator estimates the forward from the
+discount factors at \\(t\\) and \\(t+1/365\\). The curve must cover that
+interval. Numerical integration of simulated short rates to form discount
+factors still depends on the observation grid.
+
+Path generation supports the limit \\(B(s,t)=t-s\\) at zero mean reversion.
+Several analytical Hull–White formulas and the calibrator require positive
+mean reversion.
 
 ## LGM rates and numeraire
 
