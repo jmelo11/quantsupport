@@ -63,7 +63,9 @@ fn native_context() -> PricingContext {
     let configuration = PricerConfiguration::new(
         InstrumentType::SteppedCouponBond,
         PricerImplementation::TreeBased {
-            time_grid: TimeGridConfiguration::new(96, 4096, DayCounter::Actual365),
+            // With zero volatility there is one state per date. A daily grid
+            // puts the call and coupon dates on exact nodes, including leap years.
+            time_grid: TimeGridConfiguration::new(365, 4096, DayCounter::Actual365),
         },
         vec![PricingModelConfiguration::new(
             MarketIndex::SOFR,
@@ -82,13 +84,19 @@ fn native_context() -> PricingContext {
         .with_base_index(MarketIndex::SOFR)
 }
 
-fn scripted_events() -> std::result::Result<EventStream, QSError> {
+/// The first payment amortizes 20 of the original 100 principal. The issuer
+/// can redeem the outstanding 80 at 70% after the 2027 coupon, for 56.
+/// With deterministic rates the 2029 forward coupon is known at the call date.
+/// RateIndex annualizes the simple forward using the model's Actual/365
+/// convention. Convert it to Actual/360 before applying the SOFR spread and cap.
+fn scripted_events() -> Result<EventStream> {
     EventStream::try_from(vec![
         CodedEvent::new(
             Date::new(2025, 1, 1),
             r#"
                 bond = 0;
                 alive = 1;
+                act365_to_act360 = 360.0 / 365.0;
                 bond pays 4.0 on "2026-01-01";
                 bond pays 20.0 on "2026-01-01";
             "#
@@ -97,27 +105,27 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
         CodedEvent::new(
             Date::new(2026, 1, 1),
             r#"
-                a2 = cvg("2026-01-01", "2027-01-01", "Actual360");
-                r2 = max(min(RateIndex("SOFR", "2026-01-01", "2027-01-01") + 0.005, 0.06), 0.0);
-                bond pays 80.0 * r2 * a2 on "2027-01-01";
+                accrual_2027 = cvg("2026-01-01", "2027-01-01", "Actual360");
+                rate_2027 = max(min(RateIndex("SOFR", "2026-01-01", "2027-01-01") * act365_to_act360 + 0.005, 0.06), 0.0);
+                bond pays 80.0 * rate_2027 * accrual_2027 on "2027-01-01";
             "#
             .into(),
         ),
         CodedEvent::new(
             Date::new(2027, 1, 1),
             r#"
-                a3 = cvg("2027-01-01", "2028-01-01", "Actual360");
-                a4 = cvg("2028-01-01", "2029-01-01", "Actual360");
-                r3 = max(min(RateIndex("SOFR", "2027-01-01", "2028-01-01") + 0.005, 0.06), 0.0);
-                r4 = max(min(RateIndex("SOFR", "2028-01-01", "2029-01-01") + 0.005, 0.06), 0.0);
-                c3 = 80.0 * r3 * a3;
-                c4 = 80.0 * r4 * a4;
-                continuation = c3 * Df("2028-01-01") + (c4 + 80.0) * Df("2029-01-01");
+                accrual_2028 = cvg("2027-01-01", "2028-01-01", "Actual360");
+                accrual_2029 = cvg("2028-01-01", "2029-01-01", "Actual360");
+                rate_2028 = max(min(RateIndex("SOFR", "2027-01-01", "2028-01-01") * act365_to_act360 + 0.005, 0.06), 0.0);
+                forward_2029 = max(min(RateIndex("SOFR", "2028-01-01", "2029-01-01") * act365_to_act360 + 0.005, 0.06), 0.0);
+                coupon_2028 = 80.0 * rate_2028 * accrual_2028;
+                projected_coupon_2029 = 80.0 * forward_2029 * accrual_2029;
+                continuation = coupon_2028 * Df("2028-01-01") + (projected_coupon_2029 + 80.0) * Df("2029-01-01");
                 if continuation > 56.0 {
                     bond pays 56.0;
                     alive = 0;
                 } else {
-                    bond pays c3 on "2028-01-01";
+                    bond pays coupon_2028 on "2028-01-01";
                 }
             "#
             .into(),
@@ -126,9 +134,9 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
             Date::new(2028, 1, 1),
             r#"
                 if alive > 0.5 {
-                    a4_due = cvg("2028-01-01", "2029-01-01", "Actual360");
-                    r4_due = max(min(RateIndex("SOFR", "2028-01-01", "2029-01-01") + 0.005, 0.06), 0.0);
-                    bond pays 80.0 * r4_due * a4_due + 80.0 on "2029-01-01";
+                    accrual_2029 = cvg("2028-01-01", "2029-01-01", "Actual360");
+                    reset_2029 = max(min(RateIndex("SOFR", "2028-01-01", "2029-01-01") * act365_to_act360 + 0.005, 0.06), 0.0);
+                    bond pays 80.0 * reset_2029 * accrual_2029 + 80.0 on "2029-01-01";
                 }
             "#
             .into(),
@@ -136,16 +144,20 @@ fn scripted_events() -> std::result::Result<EventStream, QSError> {
     ])
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn native_value() -> Result<f64> {
     let mut pricer = TreeBasedBondPricer::new();
     pricer.set_discount_policy(Box::new(
         FixedIncomeDiscountPolicy::new(false)
             .with_discount_curve_index(Currency::USD, MarketIndex::SOFR),
     ));
-    let native = pricer
+    pricer
         .evaluate(&native_trade()?, &[Request::Value], &native_context())?
         .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("native bond value".into()))?;
+        .ok_or_else(|| QSError::ValueNotSetErr("native bond value".into()))
+}
+
+fn scripted_value() -> Result<f64> {
+    let _scope = RecordingScope::new();
 
     let mut scripted_curve = curve();
     Recording::start();
@@ -172,16 +184,36 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     .ok_or_else(|| QSError::ValueNotSetErr("scripted bond value".into()))?;
     Recording::stop();
 
-    let difference = (native - scripted).abs();
-    println!("Native tree PV:  {native:.10}");
-    println!("Scripted PV:     {scripted:.10}");
-    println!("Absolute error:  {difference:.3e}");
-    const TOLERANCE: f64 = 5.0e-2;
-    if difference > TOLERANCE {
-        return Err(format!(
-            "native and scripted stepped-bond PVs differ by {difference}, tolerance is {TOLERANCE}"
-        )
-        .into());
-    }
+    Ok(scripted)
+}
+
+fn main() -> Result<()> {
+    let native = native_value()?;
+    let scripted = scripted_value()?;
+    let difference =
+        scripting_examples::checked_difference("Callable bond PV", native, scripted, 1e-8)?;
+    println!("Native tree PV (USD)  {native:.10}");
+    println!("Scripted PV (USD)     {scripted:.10}");
+    println!("Absolute error (USD)  {difference:.3e}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_exercise_pays_the_coupon_before_redemption() -> Result<()> {
+        // The first two accruals are 365 days. The floating fixing lies
+        // inside the floor and cap. The issuer redeems at 70% of USD 80.
+        let first_payment = 4.0 + 20.0;
+        let second_coupon = 80.0 * (0.03_f64.exp_m1() + 0.005 * 365.0 / 360.0);
+        let redemption = 0.70 * 80.0;
+        let expected =
+            first_payment * (-0.03_f64).exp() + (second_coupon + redemption) * (-0.06_f64).exp();
+        for value in [native_value()?, scripted_value()?] {
+            scripting_examples::checked_difference("Called bond PV", expected, value, 1e-8)?;
+        }
+        Ok(())
+    }
 }

@@ -59,7 +59,7 @@ fn swap_trade(date: Date) -> Result<OvernightIndexSwapTrade<Recorded>> {
 ///
 /// # Errors
 /// Propagates construction, pricing and risk-basis transformation errors.
-fn main() -> Result<()> {
+fn report_risk() -> Result<[f64; 3]> {
     let context = pricing_context()?;
     let trade = swap_trade(context.evaluation_date())?;
     let mut pricer = DiscountedCashflowPricer::<
@@ -107,6 +107,16 @@ fn main() -> Result<()> {
         projected_price - native_price,
         zero_price - native_price
     );
+    Ok([native_price, projected_price, zero_price])
+}
+
+fn main() -> Result<()> {
+    let [original, projected, zero] = report_risk()?;
+    if !original.is_finite() || projected != original || zero != original {
+        return Err(QSError::InvalidValueErr(
+            "Changing the risk basis changed the swap NPV".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -144,35 +154,9 @@ mod tests {
     /// Checks that both reporting transformations preserve the example swap's exact value.
     #[test]
     fn both_risk_bases_preserve_the_original_swap_price() -> Result<()> {
-        let context = pricing_context()?;
-        let trade = swap_trade(context.evaluation_date())?;
-        let mut pricer = DiscountedCashflowPricer::<
-            OvernightIndexSwap<Recorded>,
-            OvernightIndexSwapTrade<Recorded>,
-        >::new();
-        pricer.set_discount_policy(Box::new(context.csa_policy()));
-        let requests = [Request::Value, Request::Sensitivities];
-        let native = pricer.evaluate(&trade, &requests, &context)?;
-        let price = native
-            .price()
-            .ok_or_else(|| QSError::ValueNotSetErr("Original swap price".into()))?;
-        let instruments = ["OIS_EUR_ESTR_1Y", "OIS_EUR_ESTR_2Y"]
-            .iter()
-            .map(|label| label.parse())
-            .collect::<Result<Vec<_>>>()?;
-        let projected = context.reproject_risk(&instruments)?;
-        let zero = context.with_zero_rate_risk(&[ZeroRateRisk::new(
-            MarketIndex::ESTR,
-            RateDefinition::new(
-                DayCounter::Actual365,
-                Compounding::Continuous,
-                Frequency::Annual,
-            ),
-        )])?;
-        for view in [projected, zero] {
-            let result = pricer.evaluate(&trade, &requests, &view)?;
-            assert_eq!(result.price(), Some(price));
-        }
+        let [original, projected, zero] = report_risk()?;
+        assert_eq!(projected, original);
+        assert_eq!(zero, original);
         Ok(())
     }
 }

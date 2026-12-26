@@ -1,6 +1,6 @@
 //! Shared setup for the native and scripted swap examples.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use quantsupport::{prelude::*, time::calendars::nullcalendar::NullCalendar};
 
@@ -149,4 +149,74 @@ pub fn pricing_context(curve: &DiscountTermStructure<Recorded>) -> PricingContex
         .with_constructed_elements(elements)
         .with_base_currency(Currency::USD)
         .with_base_index(MarketIndex::SOFR)
+}
+
+/// Check an absolute tolerance in the same units as the reported values.
+///
+/// # Errors
+/// Returns an error for a nonfinite value, an invalid tolerance or a discrepancy
+/// above the tolerance. A NaN must never pass a numerical comparison.
+pub fn checked_difference(
+    label: &str,
+    expected: f64,
+    observed: f64,
+    tolerance: f64,
+) -> Result<f64> {
+    let difference = (expected - observed).abs();
+    if !difference.is_finite()
+        || !tolerance.is_finite()
+        || tolerance < 0.0
+        || difference > tolerance
+    {
+        return Err(QSError::InvalidValueErr(format!(
+            "{label} expected {expected}, observed {observed}, absolute tolerance {tolerance}"
+        )));
+    }
+    Ok(difference)
+}
+
+/// Match risks by label before comparing their values in USD per unit change.
+///
+/// # Errors
+/// Returns an error when a risk is missing or the values disagree.
+pub fn compare_sensitivities(
+    native: &BTreeMap<String, f64>,
+    scripted: &BTreeMap<String, f64>,
+    tolerance: f64,
+) -> Result<()> {
+    if native.is_empty() || native.keys().ne(scripted.keys()) {
+        return Err(QSError::InvalidValueErr(
+            "Missing or mismatched risk factors".into(),
+        ));
+    }
+    println!(
+        "  {:<24} {:>18} {:>18} {:>12}",
+        "Risk factor", "Native", "Scripted", "Abs. error"
+    );
+    for (label, &native_value) in native {
+        let scripted_value = scripted[label];
+        let error = checked_difference(label, native_value, scripted_value, tolerance)?;
+        println!("  {label:<24} {native_value:>18.8} {scripted_value:>18.8} {error:>12.3e}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_accepts_the_tolerance_boundary_and_rejects_nonfinite_values() {
+        assert_eq!(checked_difference("PV", 1.0, 1.5, 0.5).ok(), Some(0.5));
+        assert!(checked_difference("PV", 1.0, 1.6, 0.5).is_err());
+        assert!(checked_difference("PV", f64::NAN, 1.0, 0.5).is_err());
+        assert!(checked_difference("PV", 1.0, f64::INFINITY, 0.5).is_err());
+    }
+
+    #[test]
+    fn equal_risk_amounts_on_different_pillars_are_not_equivalent() {
+        let native = BTreeMap::from([("SOFR.3M".into(), 1.0)]);
+        let scripted = BTreeMap::from([("SOFR.6M".into(), 1.0)]);
+        assert!(compare_sensitivities(&native, &scripted, 0.0).is_err());
+    }
 }

@@ -1,194 +1,175 @@
+//! Price four swaps under a common USD collateral agreement.
 mod curves;
 mod output;
 mod pricing;
 
 use quantsupport::prelude::*;
 
-use curves::{build_curves, load_curve_specs, load_quotes};
-use output::{extract_curve_nodes, CurveOutput, OutputResults, ProductOutput};
+use curves::{load_market, CLP_PER_USD};
+use output::{extract_curve_nodes, OutputResults, ProductOutput};
 use pricing::price_product;
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data_dir = manifest_dir.join("data");
-    println!(
-        "Loading market data and curve specs from {}",
-        data_dir.display()
-    );
-    // ── 1. Load market data and curve specs ───────────────────────────
-    let quote_store = load_quotes(&data_dir.join("quotes.json"))?;
-    let rd = quote_store.reference_date();
-    let curve_specs = load_curve_specs(&data_dir.join("curve_specs.json"))?;
+struct SwapTerms {
+    identifier: &'static str,
+    label: &'static str,
+    index: MarketIndex,
+    currency: Currency,
+    notional: f64,
+    fixed_rate: f64,
+}
 
-    println!("Reference date : {rd}");
-    println!("Curve specs    : {}\n", curve_specs.len());
-
-    // ── 2. Bootstrap curves and build pricing context ─────────────────
-    let env = build_curves(&quote_store, curve_specs)?;
-
-    let start = rd + Period::from_str("2D")?; // T+2 settlement
-    let maturity = start + Period::from_str("5Y")?;
-    let notional = 10_000_000.0;
-    let dc = DayCounter::Actual360;
-
-    let rate_def = RateDefinition::new(
+/// Receive a semiannual fixed coupon and pay the floating index quarterly.
+fn price_swap(
+    context: &PricingContext,
+    start: Date,
+    maturity: Date,
+    terms: SwapTerms,
+) -> Result<ProductOutput> {
+    let rate_definition = RateDefinition::new(
         DayCounter::Actual360,
         Compounding::Simple,
-        Frequency::Annual,
+        Frequency::Semiannual,
     );
+    let swap = MakeSwap::<Recorded>::default()
+        .with_identifier(terms.identifier.into())
+        .with_start_date(start)
+        .with_maturity_date(maturity)
+        .with_fixed_rate(terms.fixed_rate)
+        .with_notional(terms.notional)
+        .with_rate_definition(rate_definition)
+        .with_currency(terms.currency)
+        .with_market_index(terms.index)
+        .with_side(Side::LongReceive)
+        .with_fixed_leg_frequency(Frequency::Semiannual)
+        .with_floating_leg_frequency(Frequency::Quarterly)
+        .build()?;
+    let trade = SwapTrade::new(swap, start, terms.notional, Side::LongReceive);
+    price_product::<Swap<Recorded>, _>(terms.label, &trade, context)
+}
 
-    let mut products: Vec<ProductOutput> = Vec::new();
+/// Set equal USD and CLP principal values at spot, then exchange quarterly coupons.
+fn price_cross_currency_swap(
+    context: &PricingContext,
+    start: Date,
+    maturity: Date,
+) -> Result<ProductOutput> {
+    let usd_notional = 10_000_000.0;
+    let clp_notional = usd_notional * CLP_PER_USD;
 
-    // ── 3a. SOFR swap: receive fixed 3.78% vs pay SOFR quarterly ─────
-    {
-        let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("USD_SOFR_IRS_5Y".to_string())
-            .with_start_date(start)
-            .with_maturity_date(maturity)
-            .with_fixed_rate(0.0378)
-            .with_notional(notional)
-            .with_rate_definition(rate_def)
-            .with_currency(Currency::USD)
-            .with_market_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()?;
+    let swap = MakeFloatFloatCrossCurrencySwap::<Recorded>::default()
+        .with_identifier("XCCY_CLP_ICP_SOFR_USD_5Y".to_string())
+        .with_start_date(start)
+        .with_maturity_date(maturity)
+        .with_domestic_notional(clp_notional)
+        .with_foreign_notional(usd_notional)
+        .with_domestic_spread(0.0050)
+        .with_domestic_currency(Currency::CLP)
+        .with_foreign_currency(Currency::USD)
+        .with_domestic_market_index(MarketIndex::ICP)
+        .with_foreign_market_index(MarketIndex::SOFR)
+        .with_side(Side::LongReceive)
+        .with_domestic_leg_frequency(Frequency::Quarterly)
+        .with_foreign_leg_frequency(Frequency::Quarterly)
+        .build()?;
 
-        let trade = SwapTrade::new(swap, start, notional, Side::LongReceive);
-        let output = price_product::<Swap<Recorded>, SwapTrade<Recorded>>(
-            "SOFR OIS 5Y Swap",
-            &trade,
-            &env.context,
-            MarketIndex::SOFR,
-            Currency::USD,
-            &env.curve_lookup,
-        )?;
-        products.push(output);
+    let trade = FloatFloatCrossCurrencySwapTrade::new(
+        swap,
+        start,
+        clp_notional,
+        usd_notional,
+        Side::LongReceive,
+    );
+    price_product::<FloatFloatCrossCurrencySwap<Recorded>, FloatFloatCrossCurrencySwapTrade<Recorded>>(
+        "Cross-Currency Swap CLP/USD 5Y (receive CLP ICP + 50 bp, pay USD SOFR)",
+        &trade,
+        context,
+    )
+}
+
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let context = load_market(&data_dir)?;
+    let reference_date = context.evaluation_date();
+    println!("Reference date: {reference_date}");
+    let start = reference_date + Period::from_str("2D")?; // Two calendar days for this fixture.
+    let maturity = start + Period::from_str("5Y")?;
+    let swaps = [
+        SwapTerms {
+            identifier: "USD_SOFR_IRS_5Y",
+            label: "SOFR OIS 5Y Swap",
+            index: MarketIndex::SOFR,
+            currency: Currency::USD,
+            notional: 10_000_000.0,
+            fixed_rate: 0.0378,
+        },
+        SwapTerms {
+            identifier: "USD_TermSOFR3m_IRS_5Y",
+            label: "TermSOFR3m 5Y Swap",
+            index: MarketIndex::TermSOFR3m,
+            currency: Currency::USD,
+            notional: 10_000_000.0,
+            fixed_rate: 0.04,
+        },
+        SwapTerms {
+            identifier: "CLP_ICP_OIS_5Y",
+            label: "CLP ICP OIS 5Y Swap (USD collateral)",
+            index: MarketIndex::ICP,
+            currency: Currency::CLP,
+            notional: 5_000_000_000.0,
+            fixed_rate: 0.044,
+        },
+    ];
+    let mut products = Vec::new();
+    for terms in swaps {
+        products.push(price_swap(&context, start, maturity, terms)?);
     }
+    products.push(price_cross_currency_swap(&context, start, maturity)?);
 
-    // ── 3b. TermSOFR3m swap: receive fixed 4.00% vs pay TermSOFR3m quarterly
-    {
-        let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("USD_TermSOFR3m_IRS_5Y".to_string())
-            .with_start_date(start)
-            .with_maturity_date(maturity)
-            .with_fixed_rate(0.04)
-            .with_notional(notional)
-            .with_rate_definition(rate_def)
-            .with_currency(Currency::USD)
-            .with_market_index(MarketIndex::TermSOFR3m)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()?;
-
-        let trade = SwapTrade::new(swap, start, notional, Side::LongReceive);
-        let output = price_product::<Swap<Recorded>, SwapTrade<Recorded>>(
-            "TermSOFR3m 5Y Swap",
-            &trade,
-            &env.context,
-            MarketIndex::SOFR,
-            Currency::USD,
-            &env.curve_lookup,
-        )?;
-        products.push(output);
+    let mut curves = Vec::new();
+    for (index, element) in context.constructed_elements().discount_curves() {
+        curves.push(extract_curve_nodes(&index.to_string(), element)?);
     }
-
-    // ── 3c. CLP ICP OIS swap: receive fixed 4.40% vs pay ICP quarterly ──
-    {
-        let clp_notional = 5_000_000_000.0;
-        let clp_rate_def = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Semiannual,
-        );
-
-        let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("CLP_ICP_OIS_5Y".to_string())
-            .with_start_date(start)
-            .with_maturity_date(maturity)
-            .with_fixed_rate(0.0440)
-            .with_notional(clp_notional)
-            .with_rate_definition(clp_rate_def)
-            .with_currency(Currency::CLP)
-            .with_market_index(MarketIndex::ICP)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()?;
-
-        let trade = SwapTrade::new(swap, start, clp_notional, Side::LongReceive);
-        let output = price_product::<Swap<Recorded>, SwapTrade<Recorded>>(
-            "CLP ICP OIS 5Y Swap (USD collateral)",
-            &trade,
-            &env.context,
-            MarketIndex::SOFR,
-            Currency::USD,
-            &env.curve_lookup,
-        )?;
-        products.push(output);
-    }
-
-    // ── 3d. Cross-currency swap: receive CLP ICP vs pay USD SOFR ──
-    {
-        let usd_notional = 10_000_000.0;
-        let clp_notional_xccy = usd_notional * 935.0;
-
-        let xccy = MakeFloatFloatCrossCurrencySwap::<Recorded>::default()
-            .with_identifier("XCCY_CLP_ICP_SOFR_USD_5Y".to_string())
-            .with_start_date(start)
-            .with_maturity_date(maturity)
-            .with_domestic_notional(clp_notional_xccy)
-            .with_foreign_notional(usd_notional)
-            .with_domestic_spread(0.0050)
-            .with_domestic_currency(Currency::CLP)
-            .with_foreign_currency(Currency::USD)
-            .with_domestic_market_index(MarketIndex::ICP)
-            .with_foreign_market_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive)
-            .with_domestic_leg_frequency(Frequency::Quarterly)
-            .with_foreign_leg_frequency(Frequency::Quarterly)
-            .build()?;
-
-        let trade = FloatFloatCrossCurrencySwapTrade::new(
-            xccy,
-            start,
-            clp_notional_xccy,
-            usd_notional,
-            Side::LongReceive,
-        );
-        let output = price_product::<
-            FloatFloatCrossCurrencySwap<Recorded>,
-            FloatFloatCrossCurrencySwapTrade<Recorded>,
-        >(
-            "Cross-Currency Swap CLP/USD 5Y (receive CLP ICP, pay USD SOFR)",
-            &trade,
-            &env.context,
-            MarketIndex::SOFR,
-            Currency::USD,
-            &env.curve_lookup,
-        )?;
-        products.push(output);
-    }
-
-    // ── 4. Extract curve nodes ─────────────────────────────────────
-    let mut curve_outputs: Vec<CurveOutput> = Vec::new();
-    for (index, elem) in &env.curve_lookup {
-        let name = format!("{index}");
-        curve_outputs.push(extract_curve_nodes(&name, elem, rd, dc));
-    }
-    curve_outputs.sort_by(|a, b| a.name.cmp(&b.name));
-
-    // ── 5. Write JSON results ──────────────────────────────────────
+    curves.sort_by(|left, right| left.name.cmp(&right.name));
     let results = OutputResults {
-        reference_date: rd.to_string(),
-        curves: curve_outputs,
+        reference_date: reference_date.to_string(),
+        curves,
         products,
     };
+    output::write_results(&results, &data_dir.join("qs_results.json"))
+}
 
-    let output_path = data_dir.join("qs_results.json");
-    output::write_results(&results, &output_path)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    Ok(())
+    /// The two floating legs pay quarterly with a 50 bp spread on the CLP receipts.
+    #[test]
+    fn cross_currency_cashflows_include_resolved_fixings_and_signed_coupon_amounts(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let context = load_market(&data_dir)?;
+        let start = context.evaluation_date() + Period::from_str("2D")?;
+        let maturity = start + Period::from_str("5Y")?;
+        let swap = price_cross_currency_swap(&context, start, maturity)?;
+        for (currency, direction, spread) in [("CLP", 1.0, 0.005), ("USD", -1.0, 0.0)] {
+            let coupons = swap.cashflows.iter().filter(|row| {
+                row.currency == currency && row.cashflow_type == "FloatingRateCoupon"
+            });
+            let mut count = 0;
+            for coupon in coupons {
+                let fixing = coupon.rate.ok_or("Missing floating rate")?;
+                assert_eq!(coupon.spread, Some(spread));
+                let expected =
+                    direction * coupon.notional * (fixing + spread) * coupon.year_fraction;
+                assert!(
+                    (coupon.amount - expected).abs() < 0.01,
+                    "{currency} coupon on {}",
+                    coupon.payment_date
+                );
+                count += 1;
+            }
+            assert_eq!(count, 20, "{currency} quarterly payments");
+        }
+        Ok(())
+    }
 }

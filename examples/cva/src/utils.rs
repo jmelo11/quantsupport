@@ -33,16 +33,19 @@ impl VolSpecs {
     }
 }
 
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path)
+        .map_err(|error| QSError::NotFoundErr(format!("{}: {error}", path.display())))?;
+    serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| QSError::InvalidValueErr(format!("{}: {error}", path.display())))
+}
+
 /// Loads and validates the market quotes for the CVA example.
 ///
 /// # Errors
 /// Propagates file, JSON and quote-validation errors.
 pub fn load_quotes(path: &Path) -> Result<QuoteStore> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let records: QuoteStoreRecords =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
+    let records: QuoteStoreRecords = read_json(path)?;
     QuoteStore::try_from(records)
 }
 
@@ -52,11 +55,7 @@ pub fn load_quotes(path: &Path) -> Result<QuoteStore> {
 /// # Errors
 /// Propagates file, JSON and configuration errors.
 pub fn load_curve_specs(path: &Path) -> Result<Vec<CurveConfiguration>> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonCurveSpecs =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
+    let json: JsonCurveSpecs = read_json(path)?;
     json.curve_specs
         .into_iter()
         .map(|mut spec| {
@@ -73,11 +72,7 @@ pub fn load_curve_specs(path: &Path) -> Result<Vec<CurveConfiguration>> {
 /// # Errors
 /// Propagates file and JSON configuration errors.
 pub fn load_credit_curve_specs(path: &Path) -> Result<Vec<CreditCurveConfiguration>> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonCreditCurveSpecs =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
+    let json: JsonCreditCurveSpecs = read_json(path)?;
     Ok(json.credit_curve_specs)
 }
 
@@ -86,10 +81,7 @@ pub fn load_credit_curve_specs(path: &Path) -> Result<Vec<CreditCurveConfigurati
 /// # Errors
 /// Propagates file and JSON configuration errors.
 pub fn load_vol_specs(path: &Path) -> Result<VolSpecs> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))
+    read_json(path)
 }
 
 #[cfg(test)]

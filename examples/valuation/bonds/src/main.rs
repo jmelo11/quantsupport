@@ -83,18 +83,52 @@ fn context(pricer: PricerImplementation) -> PricingContext {
         .with_base_index(MarketIndex::SOFR)
 }
 
+/// Both engines use a supplied OAS. Check the reported spread before comparing PVs.
+fn report_engine(name: &str, results: &EvaluationResults) -> Result<f64> {
+    let value = results
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} bond value")))?;
+    let spread = results
+        .oas()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} OAS")))?;
+    if !spread.is_finite() || (spread - OAS).abs() > 1e-12 {
+        return Err(QSError::InvalidValueErr(format!(
+            "{name} OAS {spread} differs from {OAS}"
+        )));
+    }
+    println!("{name}: PV {value:.8} USD, OAS {:.2} bp", spread * 10_000.0);
+    let risk = results
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
+    for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
+        println!("  {pillar}: dV/dq {derivative:.4} USD per quote unit");
+    }
+    Ok(value)
+}
+
 /// Compares tree and Fourier bond values, OAS, and sensitivities on a shared market.
 ///
 /// # Errors
 /// Propagates construction/pricing errors, missing results, and engine differences
 /// outside the example's numerical tolerance.
 fn main() -> Result<()> {
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let (steps_per_year, fourier_points) = match arguments.as_slice() {
+        [] => (12, 128),
+        [flag] if flag == "--fine" => (96, 512),
+        _ => {
+            return Err(QSError::InvalidValueErr(
+                "Usage: valuation-bonds [--fine]".into(),
+            ))
+        }
+    };
+    println!("Grid: {steps_per_year} time steps per year, {fourier_points} Fourier points");
     let trade = trade()?;
-    let time_grid = TimeGridConfiguration::new(96, 4096, DayCounter::Actual365);
+    let time_grid = TimeGridConfiguration::new(steps_per_year, 4096, DayCounter::Actual365);
     let tree_context = context(PricerImplementation::TreeBased { time_grid });
     let fourier_context = context(PricerImplementation::BackwardFourierEvolution {
         time_grid,
-        fourier_grid: FourierGridConfiguration::new(512, 10.0),
+        fourier_grid: FourierGridConfiguration::new(fourier_points, 10.0),
     });
     let requests = [Request::Value, Request::OAS, Request::Sensitivities];
     let policy = || -> Box<dyn DiscountPolicy> {
@@ -109,26 +143,13 @@ fn main() -> Result<()> {
     fourier_pricer.set_discount_policy(policy());
     let tree = tree_pricer.evaluate(&trade, &requests, &tree_context)?;
     let fourier = fourier_pricer.evaluate(&trade, &requests, &fourier_context)?;
-    let tree_value = tree
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("tree bond value".into()))?;
-    let fourier_value = fourier
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Fourier bond value".into()))?;
+    let tree_value = report_engine("Tree", &tree)?;
+    let fourier_value = report_engine("Backward Fourier", &fourier)?;
     let difference = (tree_value - fourier_value).abs();
-
-    println!("Tree PV:             {tree_value:.8}");
-    println!("Backward Fourier PV: {fourier_value:.8}");
-    println!("Absolute difference: {difference:.3e}");
-    println!("OAS:                 {:.4}%", OAS * 100.0);
-    println!(
-        "Tree sensitivities:  {:?}",
-        tree.sensitivities()
-            .ok_or_else(|| QSError::ValueNotSetErr("tree sensitivities".into()))?
-    );
-
-    const TOLERANCE: f64 = 1_500.0;
-    if difference > TOLERANCE {
+    println!("Absolute difference: {difference:.4} USD");
+    // Numerical agreement threshold for these grids, expressed as 15 bp of face value.
+    const TOLERANCE: f64 = FACE * 0.0015;
+    if !difference.is_finite() || difference > TOLERANCE {
         return Err(QSError::InvalidValueErr(format!(
             "tree and backward-Fourier prices differ by {difference}, tolerance is {TOLERANCE}"
         )));

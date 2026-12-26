@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -42,7 +41,7 @@ pub struct ProductOutput {
 pub struct SensitivityEntry {
     pub pillar: String,
     pub exposure: f64,
-    pub dv01: f64,
+    pub dv01: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +52,7 @@ pub struct CashflowEntry {
     pub cashflow_type: String,
     pub notional: f64,
     pub rate: Option<f64>,
+    pub spread: Option<f64>,
     pub year_fraction: f64,
     pub amount: f64,
     pub currency: String,
@@ -60,155 +60,69 @@ pub struct CashflowEntry {
     pub discount_factor: f64,
 }
 
-// ---------------------------------------------------------------------------
-// Helpers to extract cashflow details from legs
-// ---------------------------------------------------------------------------
-
+/// Use the pricer's resolved fixings and signed payments, including principal exchanges.
 pub fn extract_cashflows(
     legs: &[Leg<Recorded>],
-    curve_lookup: &HashMap<MarketIndex, DiscountCurveElement>,
-    csa_index: MarketIndex,
-    csa_currency: Currency,
-) -> Vec<CashflowEntry> {
-    let policy = SingleCurveCSADiscountPolicy::new(csa_index, csa_currency);
+    table: &CashflowsTable,
+    context: &PricingContext,
+) -> Result<Vec<CashflowEntry>> {
+    let policy = context.csa_policy();
+    let curves = context.constructed_elements().discount_curves();
     let mut entries = Vec::new();
-
-    for leg in legs {
-        let side_str = match leg.side() {
-            Side::LongReceive => "Receive",
-            Side::PayShort => "Pay",
-        };
-        let disc_index = policy.accept(leg).ok();
-
-        for cf in leg.cashflows() {
-            let entry = match cf {
-                CashflowType::FixedRateCoupon(c) => {
-                    let yf = c
-                        .rate()
-                        .day_counter()
-                        .year_fraction(c.accrual_start_date(), c.accrual_end_date());
-                    let df = disc_index
-                        .as_ref()
-                        .and_then(|idx| curve_lookup.get(idx))
-                        .and_then(|elem| elem.curve().discount_factor(c.payment_date()).ok())
-                        .map_or(f64::NAN, |v| v.value());
-                    CashflowEntry {
-                        payment_date: c.payment_date().to_string(),
-                        accrual_start: c.accrual_start_date().to_string(),
-                        accrual_end: c.accrual_end_date().to_string(),
-                        cashflow_type: "FixedRateCoupon".into(),
-                        notional: c.notional(),
-                        rate: Some(c.rate().rate().value()),
-                        year_fraction: yf,
-                        amount: c.amount().map_or(f64::NAN, |a| a.value()),
-                        currency: format!("{}", leg.currency()),
-                        side: side_str.into(),
-                        discount_factor: df,
-                    }
-                }
-                CashflowType::FloatingRateCoupon(c) => {
-                    let yf = c
-                        .day_counter()
-                        .year_fraction(c.accrual_start_date(), c.accrual_end_date());
-                    let df = disc_index
-                        .as_ref()
-                        .and_then(|idx| curve_lookup.get(idx))
-                        .and_then(|elem| elem.curve().discount_factor(c.payment_date()).ok())
-                        .map_or(f64::NAN, |v| v.value());
-                    CashflowEntry {
-                        payment_date: c.payment_date().to_string(),
-                        accrual_start: c.accrual_start_date().to_string(),
-                        accrual_end: c.accrual_end_date().to_string(),
-                        cashflow_type: "FloatingRateCoupon".into(),
-                        notional: LinearCoupon::<Recorded>::notional(c),
-                        rate: c.fixing().map(|f| f.value()),
-                        year_fraction: yf,
-                        amount: c.amount().map_or(f64::NAN, |a| a.value()),
-                        currency: format!("{}", leg.currency()),
-                        side: side_str.into(),
-                        discount_factor: df,
-                    }
-                }
-                CashflowType::Redemption(c) => {
-                    let df = disc_index
-                        .as_ref()
-                        .and_then(|idx| curve_lookup.get(idx))
-                        .and_then(|elem| elem.curve().discount_factor(c.payment_date()).ok())
-                        .map_or(f64::NAN, |v| v.value());
-                    CashflowEntry {
-                        payment_date: c.payment_date().to_string(),
-                        accrual_start: String::new(),
-                        accrual_end: String::new(),
-                        cashflow_type: "Redemption".into(),
-                        notional: c.amount().unwrap_or(0.0),
-                        rate: None,
-                        year_fraction: 0.0,
-                        amount: c.amount().unwrap_or(0.0),
-                        currency: format!("{}", leg.currency()),
-                        side: side_str.into(),
-                        discount_factor: df,
-                    }
-                }
-                CashflowType::Disbursement(c) => {
-                    let df = disc_index
-                        .as_ref()
-                        .and_then(|idx| curve_lookup.get(idx))
-                        .and_then(|elem| elem.curve().discount_factor(c.payment_date()).ok())
-                        .map_or(f64::NAN, |v| v.value());
-                    CashflowEntry {
-                        payment_date: c.payment_date().to_string(),
-                        accrual_start: String::new(),
-                        accrual_end: String::new(),
-                        cashflow_type: "Disbursement".into(),
-                        notional: c.amount().unwrap_or(0.0),
-                        rate: None,
-                        year_fraction: 0.0,
-                        amount: c.amount().unwrap_or(0.0),
-                        currency: format!("{}", leg.currency()),
-                        side: side_str.into(),
-                        discount_factor: df,
-                    }
-                }
-                _ => continue,
-            };
-            entries.push(entry);
-        }
+    for row in table.rows() {
+        let leg = legs
+            .get(row.leg_index)
+            .ok_or_else(|| QSError::InvalidValueErr("Unknown cashflow leg".into()))?;
+        let index = policy.accept(leg)?;
+        let element = curves
+            .get(&index)
+            .ok_or_else(|| QSError::NotFoundErr(format!("Discount curve for {index}")))?;
+        let discount_factor = element.curve().discount_factor(row.payment_date)?.value();
+        let coupon = row.coupon_details;
+        entries.push(CashflowEntry {
+            payment_date: row.payment_date.to_string(),
+            accrual_start: coupon
+                .map_or_else(String::new, |terms| terms.accrual_start().to_string()),
+            accrual_end: coupon.map_or_else(String::new, |terms| terms.accrual_end().to_string()),
+            cashflow_type: row.kind.to_string(),
+            notional: coupon.map_or(row.amount.abs(), |terms| terms.notional().abs()),
+            rate: row.fixing.or_else(|| coupon.and_then(CouponDetails::rate)),
+            spread: coupon.and_then(CouponDetails::spread),
+            year_fraction: row.accrual_period,
+            amount: row.amount,
+            currency: row.currency.to_string(),
+            side: match leg.side() {
+                Side::LongReceive => "Receive",
+                Side::PayShort => "Pay",
+            }
+            .into(),
+            discount_factor,
+        });
     }
-    entries
+    Ok(entries)
 }
 
-// ---------------------------------------------------------------------------
-// Curve node extraction
-// ---------------------------------------------------------------------------
-
-pub fn extract_curve_nodes(
-    name: &str,
-    elem: &DiscountCurveElement,
-    rd: Date,
-    dc: DayCounter,
-) -> CurveOutput {
-    let curve = elem.curve();
-    let nodes = curve.nodes().unwrap_or_default();
-    let node_vec: Vec<CurveNode> = nodes
+pub fn extract_curve_nodes(name: &str, element: &DiscountCurveElement) -> Result<CurveOutput> {
+    let curve = element.curve();
+    let day_counter = curve
+        .day_counter()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("Day counter for {name}")))?;
+    let nodes = curve
+        .nodes()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("Nodes for {name}")))?;
+    let nodes = nodes
         .into_iter()
-        .map(|(date, df)| {
-            let yf = dc.year_fraction(rd, date);
-            CurveNode {
-                date: date.to_string(),
-                year_fraction: yf,
-                discount_factor: df.value(),
-            }
+        .map(|(date, discount_factor)| CurveNode {
+            date: date.to_string(),
+            year_fraction: day_counter.year_fraction(curve.reference_date(), date),
+            discount_factor: discount_factor.value(),
         })
         .collect();
-    CurveOutput {
+    Ok(CurveOutput {
         name: name.to_string(),
-        nodes: node_vec,
-    }
+        nodes,
+    })
 }
-
-// ---------------------------------------------------------------------------
-// Write results to JSON file
-// ---------------------------------------------------------------------------
 
 pub fn write_results(
     output: &OutputResults,

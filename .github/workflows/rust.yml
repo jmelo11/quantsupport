@@ -46,9 +46,12 @@ jobs:
         RAYON_NUM_THREADS: '2'
       run: cargo +stable test --locked -p quantsupport --verbose
     - name: Run example regression tests
+      env:
+        RUST_FONTCONFIG_DLOPEN: "1"
+        RAYON_NUM_THREADS: "2"
+        RUST_TEST_THREADS: "2"
       run: >-
         cargo +stable test --locked
-        -p valuation-loans -p valuation-caps -p sensitivity
-        --bin valuation-loans --bin valuation-caps --bin risk-reprojection
+        --workspace --exclude quantsupport --exclude benchmarks
     - name: Verify crate packaging
       run: cargo +stable publish -p quantsupport --dry-run

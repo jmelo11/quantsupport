@@ -7,8 +7,9 @@ cargo run -p cva
 cargo test -p cva
 ```
 
-The portfolio contains a five-year USD IRS and a five-year CLP/USD
-cross-currency swap, each with a USD-equivalent notional of 10 million.
+The five-year USD interest rate swap receives 3.78% fixed and pays SOFR on
+USD 10 million. The five-year cross-currency swap receives SOFR on USD 10 million
+and pays ICP plus 20 bp on CLP 9 billion at an initial spot of 900 CLP per USD.
 Both trades share one USD-collateralized netting set.
 
 ## Credit and Funding
@@ -47,8 +48,10 @@ Variation margin is enabled with counterparty and own thresholds of
 USD 100,000 and a minimum transfer amount of USD 10,000. These represent
 1% and 0.1% of each trade's USD-equivalent notional. Margin calls occur on
 each monthly simulation date. CVA/FVA aggregates use margin-adjusted
-exposures; printed raw cube profiles remain pre-margin and can exceed the
-thresholds. This example does not model initial margin, a margin period of
+exposures. The table shows pre-margin exposure for the entire netting set.
+At each date, EPE averages positive NPV amounts and ENE averages signed
+negative amounts, including zero on the opposite side in each average.
+Their sum is the mean NPV. This example does not model initial margin, a margin period of
 risk, or settlement lag.
 
 ## Calibration

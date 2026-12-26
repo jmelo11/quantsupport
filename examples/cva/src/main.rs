@@ -4,9 +4,12 @@ use std::{collections::HashMap, error::Error, path::Path, result::Result as StdR
 
 use quantsupport::prelude::*;
 
-use utils::{load_credit_curve_specs, load_curve_specs, load_quotes, load_vol_specs};
+use utils::{load_credit_curve_specs, load_curve_specs, load_quotes, load_vol_specs, read_json};
 
 type ExampleResult<T> = StdResult<T, Box<dyn Error>>;
+
+const CLP_PER_USD: f64 = 900.0;
+const USD_NOTIONAL: f64 = 10_000_000.0;
 
 fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     let quote_store = load_quotes(&data_dir.join("quotes.json"))?;
@@ -18,7 +21,7 @@ fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     // OIS-vs-TermSOFR basis swaps.
     let curve_specs: Vec<_> = curve_specs
         .into_iter()
-        .filter(|s| *s.market_index() != MarketIndex::ESTR)
+        .filter(|spec| *spec.market_index() != MarketIndex::ESTR)
         .collect();
 
     // Volatility inputs: a SOFR caplet surface and an ICP swaption cube. The
@@ -26,9 +29,13 @@ fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     let (volatility_surfaces, volatility_cubes) =
         load_vol_specs(&data_dir.join("vol_specs.json"))?.into_configurations();
 
-    // FX spot: 1 CLP = 1/900 USD  (i.e. 900 CLP per 1 USD)
+    // FxStore quotes one unit of the base currency (CLP) in USD.
     let mut fx_store = FxStore::new();
-    fx_store.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(1.0 / 900.0));
+    fx_store.add_fx_rate(
+        Currency::CLP,
+        Currency::USD,
+        Recorded::from(1.0 / CLP_PER_USD),
+    );
 
     let mut context = PricingContext::new()
         .with_quote_store(quote_store)
@@ -44,13 +51,13 @@ fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     Ok(context)
 }
 
-fn interest_rate_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+fn interest_rate_swap(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
     let swap = MakeSwap::<f64>::default()
         .with_identifier("USD_IRS_5Y".to_string())
-        .with_start_date(ref_date)
-        .with_maturity_date(ref_date.advance(5, TimeUnit::Years)?)
+        .with_start_date(reference_date)
+        .with_maturity_date(reference_date.advance(5, TimeUnit::Years)?)
         .with_fixed_rate(0.0378)
-        .with_notional(10_000_000.0)
+        .with_notional(USD_NOTIONAL)
         .with_rate_definition(RateDefinition::new(
             DayCounter::Actual360,
             Compounding::Simple,
@@ -62,19 +69,18 @@ fn interest_rate_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
         .with_fixed_leg_frequency(Frequency::Quarterly)
         .with_floating_leg_frequency(Frequency::Semiannual)
         .build()?;
-    let irs_trade = SwapTrade::new(swap, ref_date, 10_000_000.0, Side::LongReceive);
+    let irs_trade = SwapTrade::new(swap, reference_date, USD_NOTIONAL, Side::LongReceive);
     Ok(irs_trade.into_contingent_claims()?)
 }
 
-fn cross_currency_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
-    // Cross-currency float/float swap: receive CLP/ICP, pay USD/SOFR
-    let fx_clpusd = 900.0_f64; // 900 CLP per 1 USD
-    let xccy = MakeFloatFloatCrossCurrencySwap::<f64>::default()
+fn cross_currency_swap(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+    // Receive USD SOFR and pay CLP ICP plus 20 bp on the equivalent CLP notional.
+    let swap = MakeFloatFloatCrossCurrencySwap::<f64>::default()
         .with_identifier("CLPUSD_XCCY_5Y".to_string())
-        .with_start_date(ref_date)
-        .with_maturity_date(ref_date.advance(5, TimeUnit::Years)?)
-        .with_domestic_notional(10_000_000.0)
-        .with_foreign_notional(10_000_000.0 * fx_clpusd)
+        .with_start_date(reference_date)
+        .with_maturity_date(reference_date.advance(5, TimeUnit::Years)?)
+        .with_domestic_notional(USD_NOTIONAL)
+        .with_foreign_notional(USD_NOTIONAL * CLP_PER_USD)
         .with_domestic_spread(0.0)
         .with_foreign_spread(0.002)
         .with_domestic_currency(Currency::USD)
@@ -86,15 +92,14 @@ fn cross_currency_swap(ref_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
         .with_foreign_leg_frequency(Frequency::Semiannual)
         .build()?;
 
-    Ok(xccy.legs().into_contingent_claims("CLPUSD_XCCY_5Y")?)
+    Ok(swap.legs().into_contingent_claims("CLPUSD_XCCY_5Y")?)
 }
 
-fn portfolio(data_dir: &Path, ref_date: Date) -> ExampleResult<HashMap<String, NettingSet>> {
+fn portfolio(data_dir: &Path, reference_date: Date) -> ExampleResult<HashMap<String, NettingSet>> {
     // Both trades share one CSA and the same funding spread overlay.
-    let mut claims = interest_rate_swap(ref_date)?;
-    claims.extend(cross_currency_swap(ref_date)?);
-    let csa: CsaTerms =
-        serde_json::from_reader(std::fs::File::open(data_dir.join("csa_terms.json"))?)?;
+    let mut claims = interest_rate_swap(reference_date)?;
+    claims.extend(cross_currency_swap(reference_date)?);
+    let csa: CsaTerms = read_json(&data_dir.join("csa_terms.json"))?;
     println!(
         "CSA: variation margin = {}, thresholds = {}/{}, MTA = {} {}.",
         csa.variation_margin,
@@ -111,9 +116,7 @@ fn portfolio(data_dir: &Path, ref_date: Date) -> ExampleResult<HashMap<String, N
 
 fn simulation_config(data_dir: &Path) -> ExampleResult<XvaEngineConfig> {
     // The collateral curve uses ICP's factor with its own FX-implied term structure.
-    Ok(serde_json::from_reader(std::fs::File::open(
-        data_dir.join("xva_config.json"),
-    )?)?)
+    Ok(read_json(&data_dir.join("xva_config.json"))?)
 }
 
 // Diagnostic controls for the Windows smoke test. Default runs retain the
@@ -148,7 +151,7 @@ fn main() -> ExampleResult<()> {
 }
 
 fn print_adjustments(result: &ExposureResult) {
-    println!("\nXVA Values:");
+    println!("\nValuation adjustments (USD):");
     if let Some(ref xva_values) = result.xva_values {
         for adjustment in xva_values {
             println!(
@@ -162,7 +165,7 @@ fn print_adjustments(result: &ExposureResult) {
 fn print_sensitivities(result: &ExposureResult, cs01: &[CdsSpreadSensitivity]) {
     println!("\nModel input sensitivities (USD per unit):");
     if let Some(ref sensitivities) = result.sensitivities {
-        let mut sorted = sensitivities.clone();
+        let mut sorted: Vec<_> = sensitivities.iter().collect();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
         let is_credit_or_funding = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
         for (label, value) in &sorted {
@@ -189,17 +192,18 @@ fn print_sensitivities(result: &ExposureResult, cs01: &[CdsSpreadSensitivity]) {
 }
 
 fn print_profiles(cubes: &[NpvCube]) {
-    println!("\nRaw exposure profile (pre-margin, from cube):");
+    println!("\nRaw exposure profile (USD, before variation margin):");
     for cube in cubes {
-        let epe = cube.epe();
-        let ene = cube.ene();
-        let ee = cube.ee();
-        println!("  Trade: {}", cube.trade_id);
-        println!("  {:<8} {:>14} {:>14} {:>14}", "Date", "EPE", "ENE", "EE");
+        let (epe, ene, mean_npv) = cube.exposure_profiles();
+        println!("  Netting set: {}", cube.trade_id);
+        println!(
+            "  {:<8} {:>14} {:>14} {:>14}",
+            "Date", "EPE", "ENE", "Mean NPV"
+        );
         for (index, date) in cube.dates.iter().enumerate().take(12) {
             println!(
                 "  {:<8} {:>14.2} {:>14.2} {:>14.2}",
-                date, epe[index], ene[index], ee[index]
+                date, epe[index], ene[index], mean_npv[index]
             );
         }
         if cube.dates.len() > 12 {

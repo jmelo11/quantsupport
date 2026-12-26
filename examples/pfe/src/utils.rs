@@ -2,22 +2,13 @@ use quantsupport::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
-use std::str::FromStr;
-// ---------------------------------------------------------------------------
-// JSON helpers
-// ---------------------------------------------------------------------------
+use std::path::Path;
 
-#[derive(serde::Deserialize)]
-struct QuoteRecord {
-    identifier: String,
-    mid: f64,
-}
-
-#[derive(serde::Deserialize)]
-struct JsonQuotes {
-    reference_date: Date,
-    quotes: Vec<QuoteRecord>,
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path)
+        .map_err(|error| QSError::NotFoundErr(format!("{}: {error}", path.display())))?;
+    serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| QSError::InvalidValueErr(format!("{}: {error}", path.display())))
 }
 
 #[derive(serde::Deserialize)]
@@ -26,66 +17,32 @@ struct JsonCurveSpecs {
 }
 
 #[derive(serde::Deserialize)]
-pub struct VolSpecs {
-    pub volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
+struct VolSpecs {
+    volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
 }
 
-pub fn load_quotes(path: &PathBuf) -> Result<QuoteStore> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonQuotes =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
+pub fn market(data_dir: &Path) -> Result<(QuoteStore, ConstructedElementStore)> {
+    let quotes = QuoteStore::try_from(read_json::<QuoteStoreRecords>(
+        &data_dir.join("quotes.json"),
+    )?)?;
+    let curves: JsonCurveSpecs = read_json(&data_dir.join("curve_specs.json"))?;
+    let volatilities: VolSpecs = read_json(&data_dir.join("vol_specs.json"))?;
+    let mut store = ConstructedElementStore::default();
 
-    let mut store = QuoteStore::new(json.reference_date);
-    for rec in json.quotes {
-        let details = QuoteDetails::from_str(&rec.identifier)?;
-        let levels = QuoteLevels::with_mid(rec.mid);
-        store.add_quote(Quote::new(details, levels));
+    // Each overnight curve discounts its own calibration instruments.
+    for specification in curves.curve_specs {
+        let index = specification.market_index().clone();
+        let currency = index.rate_index_details()?.currency();
+        let policy = BootstrapDiscountPolicy::new(index, currency);
+        let bootstrapper = MultiCurveBootstrapper::new(vec![specification], policy);
+        store
+            .discount_curves_mut()
+            .extend(bootstrapper.bootstrap(&quotes, Level::Mid)?);
     }
-    Ok(store)
-}
-
-pub fn load_curve_specs(path: &PathBuf) -> Result<Vec<CurveConfiguration>> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonCurveSpecs =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
-    Ok(json.curve_specs)
-}
-
-/// Loads the volatility markets used by model calibration.
-pub fn load_vol_specs(path: &PathBuf) -> Result<VolSpecs> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))
-}
-
-/// Loads historical fixings from a JSON file into a [`FixingStore`].
-///
-/// Expected format:
-/// ```json
-/// { "SOFR": [{"date": "2025-05-12", "rate": 0.043}, ...], ... }
-/// ```
-pub fn load_fixings(
-    path: &PathBuf,
-) -> std::result::Result<FixingStore, Box<dyn std::error::Error>> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: HashMap<String, Vec<FixingRecord>> =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
-
-    let mut store = FixingStore::default();
-    for (index_name, records) in json {
-        let market_index = parse_market_index(&index_name)?;
-        for rec in records {
-            store.add_fixing(&market_index, rec.date, rec.rate);
-        }
-    }
-    Ok(store)
+    let surfaces = VolatilitySurfaceBuilder::new(volatilities.volatility_surfaces)
+        .build(&quotes, Level::Mid)?;
+    store.volatility_surfaces_mut().extend(surfaces);
+    Ok((quotes, store))
 }
 
 #[derive(serde::Deserialize)]
@@ -94,30 +51,27 @@ struct FixingRecord {
     rate: f64,
 }
 
-fn parse_market_index(name: &str) -> std::result::Result<MarketIndex, Box<dyn std::error::Error>> {
-    match name {
-        "SOFR" => Ok(MarketIndex::SOFR),
-        "ESTR" => Ok(MarketIndex::ESTR),
-        "SONIA" => Ok(MarketIndex::SONIA),
-        "ICP" => Ok(MarketIndex::ICP),
-        other => Err(format!("Unknown market index: {other}").into()),
+pub fn load_fixings(path: &Path) -> Result<FixingStore> {
+    let history: HashMap<MarketIndex, Vec<FixingRecord>> = read_json(path)?;
+    let mut store = FixingStore::default();
+    for (index, fixings) in history {
+        for fixing in fixings {
+            store.add_fixing(&index, fixing.date, fixing.rate);
+        }
     }
+    Ok(store)
 }
-
-// ---------------------------------------------------------------------------
-// Model configuration
-// ---------------------------------------------------------------------------
 
 /// A rate model entry in `models.json`.
 #[derive(serde::Deserialize)]
-pub struct RateModelSpec {
+struct RateModelSpec {
     pub market_index: MarketIndex,
     pub model: ModelConfiguration,
 }
 
 /// An FX model entry in `models.json`.
 #[derive(serde::Deserialize)]
-pub struct FxModelSpec {
+struct FxModelSpec {
     pub currency: Currency,
     pub parameter_source: LognormalParameterSource,
     pub spot: f64,
@@ -129,8 +83,8 @@ pub struct FxModelSpec {
 pub struct LgmMarketConfig {
     pub n_paths: usize,
     pub seed: u64,
-    pub rate_models: Vec<RateModelSpec>,
-    pub fx_models: Vec<FxModelSpec>,
+    rate_models: Vec<RateModelSpec>,
+    fx_models: Vec<FxModelSpec>,
 }
 
 impl LgmMarketConfig {
@@ -142,7 +96,7 @@ impl LgmMarketConfig {
         let spec = self
             .rate_models
             .iter()
-            .find(|s| s.market_index == *index)
+            .find(|spec| spec.market_index == *index)
             .ok_or_else(|| format!("No rate model configured for {index}"))?;
         Ok(&spec.model)
     }
@@ -155,7 +109,7 @@ impl LgmMarketConfig {
         let spec = self
             .fx_models
             .iter()
-            .find(|s| s.currency == currency)
+            .find(|spec| spec.currency == currency)
             .ok_or_else(|| format!("No FX model configured for {currency}"))?;
         let ParameterSource::Fixed(parameters) = &spec.parameter_source else {
             return Err("The PFE FX model requires fixed lognormal parameters".into());
@@ -163,69 +117,4 @@ impl LgmMarketConfig {
         parameters.validate()?;
         Ok((parameters.volatility, spec.spot, spec.rho))
     }
-}
-
-/// Loads the LGM market-model configuration from a JSON file.
-pub fn load_model_config(path: &PathBuf) -> Result<LgmMarketConfig> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))
-}
-
-// ---------------------------------------------------------------------------
-// Bootstrapping
-// ---------------------------------------------------------------------------
-
-pub fn bootstrap_curves(
-    quote_store: &QuoteStore,
-    curve_specs: Vec<CurveConfiguration>,
-) -> std::result::Result<HashMap<MarketIndex, DiscountCurveElement>, Box<dyn std::error::Error>> {
-    let mut all_curves = HashMap::new();
-
-    // Bootstrap each curve independently with its own self-discounting policy,
-    // so that e.g. ESTR is bootstrapped with EUR discount, not USD.
-    for spec in curve_specs {
-        let idx = spec.market_index().clone();
-        let ccy = idx
-            .rate_index_details()
-            .map_err(|e| format!("Cannot resolve currency for {idx}: {e}"))?
-            .currency();
-        let policy = BootstrapDiscountPolicy::new(idx.clone(), ccy);
-        let bootstrapper = MultiCurveBootstrapper::new(vec![spec], policy);
-        let curves = bootstrapper.bootstrap(quote_store, Level::Mid)?;
-        all_curves.extend(curves);
-    }
-
-    Ok(all_curves)
-}
-
-/// Extract an f64 discount term structure from a bootstrapped `Recorded` curve.
-///
-/// Samples discount factors on a fine grid and builds a `DiscountTermStructure<f64>`.
-pub fn extract_f64_curve(
-    curve_elem: &DiscountCurveElement,
-    ref_date: Date,
-    max_years: u32,
-) -> std::result::Result<DiscountTermStructure<f64>, Box<dyn std::error::Error>> {
-    let curve = curve_elem.curve();
-    let dc = DayCounter::Actual365;
-
-    // Sample every 3 months up to max_years
-    let n_points = (max_years * 4) as usize;
-    let mut dates = Vec::with_capacity(n_points + 1);
-    let mut dfs = Vec::with_capacity(n_points + 1);
-
-    dates.push(ref_date);
-    dfs.push(1.0_f64);
-
-    for i in 1..=n_points {
-        let d = ref_date.advance(3 * i as i32, TimeUnit::Months)?;
-        let df = curve.discount_factor(d)?;
-        dates.push(d);
-        dfs.push(df.value());
-    }
-
-    let ts = DiscountTermStructure::<f64>::new(dates, dfs, dc, Interpolator::LogLinear, true)?;
-    Ok(ts)
 }

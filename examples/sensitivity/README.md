@@ -33,6 +33,20 @@ curve and interpolation.
 cargo run -p sensitivity
 ```
 
-The original example loads `data/quotes.json` and `data/curve_specs.json`, prices
+The example loads `data/quotes.json` and `data/curve_specs.json`, prices
 SOFR, Term SOFR, ICP and cross-currency swaps, and writes curve nodes, cashflows
 and sensitivities to `data/qs_results.json`.
+
+Each swap starts two calendar days after the quote date. All four use USD
+collateral. For each trade the example discounts the signed payments and
+converts CLP to USD at 935 CLP per USD. It checks that their sum matches the
+pricer's NPV within one US cent. In the JSON, positive amounts are receipts,
+negative amounts are payments and `side` describes the leg. An initial
+principal exchange has the opposite sign to that leg's coupons. For floating
+payments, `rate` is the resolved index fixing and `spread` is the contractual
+margin, both expressed as annual decimals.
+
+`exposure` is the USD derivative per unit of the quoted input. For decimal
+rates and spreads, `dv01` is the signed first-order P&L from raising that
+quote by 0.0001. Spot FX and forward points have different units, so their
+`dv01` is null and the parallel rate total excludes them.

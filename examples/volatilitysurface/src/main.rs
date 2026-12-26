@@ -4,17 +4,14 @@ use quantsupport::prelude::*;
 use std::path::PathBuf;
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    // 1. Load quotes from JSON.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest_dir.join("data/quotes.json");
     let quote_store = utils::load_quotes(&path)?;
 
-    // 2. Collect all quote identifiers for the surface configuration.
     let quote_ids: Vec<String> = quote_store.quotes().keys().cloned().collect();
 
     println!("Loaded {} caplet vol quotes", quote_ids.len());
 
-    // 3. Build a VolatilitySurfaceConfiguration for SOFR caplet Black vols.
     let config = VolatilitySurfaceConfiguration::new(
         MarketIndex::SOFR,
         VolatilityType::Black,
@@ -22,16 +19,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         quote_ids,
     );
 
-    // 4. Use the builder to construct the surface.
     let builder = VolatilitySurfaceBuilder::new(vec![config]);
     let surfaces = builder.build(&quote_store, Level::Mid)?;
     let element = surfaces
         .get(&MarketIndex::SOFR)
-        .expect("SOFR surface should exist");
+        .ok_or_else(|| QSError::NotFoundErr("SOFR Black caplet surface".into()))?;
 
-    let surface_ref = element.surface();
+    let surface = element.surface();
 
-    // 5. Query a few interior points and print.
+    verify_quotes(&*surface, &quote_store)?;
+    println!("Reproduced all mid-market Black volatilities within 1e-12.");
+
     println!("\n{:<12} {:>8} {:>12}", "Expiry", "Strike", "Black Vol");
     println!("{:-<12} {:->8} {:->12}", "", "", "");
 
@@ -48,12 +46,40 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     ];
 
     for (expiry, strike) in &queries {
-        let vol = surface_ref.volatility_from_period(*expiry, *strike)?;
-        println!("{:<12} {:>8.4} {:>12.6}", expiry, strike, vol.value());
+        let volatility = surface.volatility_from_period(*expiry, *strike)?.value();
+        println!(
+            "{:<12} {:>7.2}% {:>11.4}%",
+            expiry,
+            strike * 100.0,
+            volatility * 100.0
+        );
     }
 
-    println!("\nVolatility type: {:?}", surface_ref.volatility_type());
-    println!("Smile type:      {:?}", surface_ref.smile_type());
+    println!("\nVolatility type: {:?}", surface.volatility_type());
+    println!("Smile type:      {:?}", surface.smile_type());
 
+    Ok(())
+}
+
+/// Each input identifies an option expiry and absolute strike for the same 3M tenor.
+fn verify_quotes(surface: &dyn VolatilitySurface<Recorded>, store: &QuoteStore) -> Result<()> {
+    for (identifier, quote) in store.quotes() {
+        let expiry = quote
+            .details()
+            .option_expiry()
+            .ok_or_else(|| QSError::ValueNotSetErr(format!("Expiry for {identifier}")))?;
+        let Some(Strike::Absolute(strike)) = quote.details().strike() else {
+            return Err(QSError::InvalidValueErr(format!(
+                "Expected absolute strike for {identifier}"
+            )));
+        };
+        let expected = quote.levels().value(Level::Mid)?;
+        let actual = surface.volatility_from_period(expiry, strike)?.value();
+        if !actual.is_finite() || (actual - expected).abs() > 1e-12 {
+            return Err(QSError::InvalidValueErr(format!(
+                "Black volatility at {expiry}, strike {strike}: {actual}, expected {expected}"
+            )));
+        }
+    }
     Ok(())
 }

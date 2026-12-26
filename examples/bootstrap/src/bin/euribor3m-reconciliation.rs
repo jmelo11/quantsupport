@@ -1,3 +1,7 @@
+//! Compare EURIBOR 3M curve conventions on a common normalization date.
+//! The rounded target factors are diagnostic inputs. The annual cash-flow
+//! recursion below is the independent pass/fail reference.
+
 use quantsupport::prelude::*;
 
 const TENORS: [&str; 4] = ["3M", "6M", "9M", "1Y"];
@@ -13,14 +17,7 @@ fn maturities() -> [Date; 4] {
     ]
 }
 
-fn reconcile(
-    reference: Date,
-    lag: i32,
-    fixed_frequency: &str,
-    fixed_day_counter: DayCounter,
-    single_curve: bool,
-) -> Result<[f64; 4]> {
-    let mut quotes = QuoteStore::new(reference);
+fn estr_quotes(quotes: &mut QuoteStore, lag: i32) -> Result<Vec<String>> {
     let mut estr_ids = Vec::new();
     for (tenor, rate) in [
         ("1W", 0.02453),
@@ -35,6 +32,15 @@ fn reconcile(
         quotes.add_quote(Quote::new(identifier.parse()?, QuoteLevels::with_mid(rate)));
         estr_ids.push(identifier);
     }
+    Ok(estr_ids)
+}
+
+fn euribor_quotes(
+    quotes: &mut QuoteStore,
+    lag: i32,
+    fixed_frequency: &str,
+    fixed_day_counter: DayCounter,
+) -> Result<Vec<String>> {
     let mut euribor_ids = Vec::new();
     // Use the reported 3M par quote, which equals the supplied 2.598% fixing.
     // Its ACT/360 case provides the matching money-market accrual anchor.
@@ -45,30 +51,49 @@ fn reconcile(
         quotes.add_quote(Quote::new(identifier.parse()?, QuoteLevels::with_mid(rate)));
         euribor_ids.push(identifier);
     }
-    let config = |index, ids| {
-        CurveConfiguration::new(
-            index,
-            DayCounter::Actual360,
-            Interpolator::LogLinear,
-            true,
-            ids,
-        )
-    };
-    let mut specs = vec![config(MarketIndex::EURIBOR3m, euribor_ids)];
-    let csa = if single_curve {
+    Ok(euribor_ids)
+}
+
+fn curve_spec(index: MarketIndex, identifiers: Vec<String>) -> CurveConfiguration {
+    CurveConfiguration::new(
+        index,
+        DayCounter::Actual360,
+        Interpolator::LogLinear,
+        true,
+        identifiers,
+    )
+}
+
+fn reconcile(
+    reference: Date,
+    lag: i32,
+    fixed_frequency: &str,
+    fixed_day_counter: DayCounter,
+    single_curve: bool,
+) -> Result<[f64; 4]> {
+    let mut quotes = QuoteStore::new(reference);
+    let euribor_ids = euribor_quotes(&mut quotes, lag, fixed_frequency, fixed_day_counter)?;
+    let mut specs = vec![curve_spec(MarketIndex::EURIBOR3m, euribor_ids)];
+    let discount_index = if single_curve {
         MarketIndex::EURIBOR3m
     } else {
+        let estr_ids = estr_quotes(&mut quotes, lag)?;
+        specs.push(curve_spec(MarketIndex::ESTR, estr_ids));
         MarketIndex::ESTR
     };
-    if !single_curve {
-        specs.push(config(MarketIndex::ESTR, estr_ids));
-    }
-    let curves =
-        MultiCurveBootstrapper::new(specs, BootstrapDiscountPolicy::new(csa, Currency::EUR))
-            .bootstrap(&quotes, Level::Mid)?;
-    let curve = curves[&MarketIndex::EURIBOR3m].curve();
-    let start = Date::new(2026, 10, 2);
-    let start_df = curve.discount_factor(start)?.value();
+    let curves = MultiCurveBootstrapper::new(
+        specs,
+        BootstrapDiscountPolicy::new(discount_index, Currency::EUR),
+    )
+    .bootstrap(&quotes, Level::Mid)?;
+    let curve = curves
+        .get(&MarketIndex::EURIBOR3m)
+        .ok_or_else(|| QSError::NotFoundErr("EURIBOR 3M curve".into()))?
+        .curve();
+    // Keep the base date fixed even when a longer settlement lag moves
+    // the swap effective date. This isolates the effect of the convention.
+    let base_date = Date::new(2026, 10, 2);
+    let base_discount = curve.discount_factor(base_date)?.value();
     let effective = MarketIndex::EURIBOR3m
         .rate_index_details()?
         .calendar()
@@ -79,15 +104,20 @@ fn reconcile(
             false,
         )?;
     println!(
-        "\nreference={reference} effective={effective} lag={lag} fixed={fixed_frequency}/{fixed_day_counter:?} single_curve={single_curve} start_df={start_df:.10}"
+        "\nreference={reference} effective={effective} lag={lag} fixed={fixed_frequency}/{fixed_day_counter:?} single_curve={single_curve} base={base_date} discount={base_discount:.10}"
     );
     let mut factors = [0.0; 4];
-    for (i, (date, target)) in maturities().into_iter().zip(TARGETS).enumerate() {
+    for (index, (date, target)) in maturities().into_iter().zip(TARGETS).enumerate() {
         let absolute = curve.discount_factor(date)?.value();
-        let normalized = absolute / start_df;
-        factors[i] = normalized;
+        let normalized = absolute / base_discount;
+        if !normalized.is_finite() || normalized <= 0.0 {
+            return Err(QSError::InvalidValueErr(format!(
+                "Invalid normalized discount factor {normalized} at {date}"
+            )));
+        }
+        factors[index] = normalized;
         println!(
-            "{date}: target={target:.9} df={absolute:.9} spot_df={normalized:.9} error={:.9}",
+            "{date}: target={target:.9} df={absolute:.9} normalized_df={normalized:.9} error={:.9}",
             normalized - target
         );
     }
@@ -105,7 +135,7 @@ fn check_annual_factors(factors: [f64; 4], fixed_day_counter: DayCounter) -> Res
     let mut target_floating_pv = 0.0;
     let mut max_error: f64 = 0.0;
     println!("\nIndependent annual {fixed_day_counter:?} cashflow check:");
-    for (i, (date, ois_rate)) in maturities()
+    for (index, (date, ois_rate)) in maturities()
         .into_iter()
         .zip([0.02499, 0.02620, 0.02741, 0.02839])
         .enumerate()
@@ -113,17 +143,17 @@ fn check_annual_factors(factors: [f64; 4], fixed_day_counter: DayCounter) -> Res
         let ois_accrual = DayCounter::Actual360.year_fraction(start, date);
         let discount = 1.0 / (1.0 + ois_rate * ois_accrual);
         let accrual = fixed_day_counter.year_fraction(start, date);
-        let expected = previous / (1.0 + PAR_RATES[i] * accrual - floating_pv / discount);
-        max_error = max_error.max((factors[i] - expected).abs());
+        let expected = previous / (1.0 + PAR_RATES[index] * accrual - floating_pv / discount);
+        max_error = max_error.max((factors[index] - expected).abs());
         floating_pv += (previous / expected - 1.0) * discount;
         previous = expected;
-        target_floating_pv += (previous_target / TARGETS[i] - 1.0) * discount;
+        target_floating_pv += (previous_target / TARGETS[index] - 1.0) * discount;
         let implied_par = target_floating_pv / (accrual * discount);
-        previous_target = TARGETS[i];
+        previous_target = TARGETS[index];
         println!(
             "{date}: analytic_df={expected:.12} target_implied_par={:.8}% quote_gap={:.6} bp",
             implied_par * 100.0,
-            (implied_par - PAR_RATES[i]) * 10_000.0
+            (implied_par - PAR_RATES[index]) * 10_000.0
         );
     }
     if max_error > 1e-10 {

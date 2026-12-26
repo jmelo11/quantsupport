@@ -365,7 +365,13 @@ cargo test -p quantsupport
 
 ## Runnable examples
 
-Each example is a workspace package. Some read market data from local JSON files.
+Run the commands below from the repository root. Several packages provide
+more than one binary. The examples use illustrative markets and check the
+results against the stated pricing identities or tolerances.
+
+Run the regression tests for all example packages with
+`cargo test --workspace --exclude quantsupport --exclude benchmarks`.
+The two chart examples require system fonts and fontconfig on Linux.
 
 | Example | Demonstrates | Run |
 | --- | --- | --- |
@@ -373,12 +379,13 @@ Each example is a workspace package. Some read market data from local JSON files
 | [`valuation/bonds`](examples/valuation/bonds) | Callable mixed stepped-coupon bond priced by tree and backward Fourier evolution | `cargo run -p valuation-bonds` |
 | [`valuation/caps`](examples/valuation/caps) | Black caplet and cap-strip valuation with curve and volatility quote risk | `cargo run -p valuation-caps` |
 | [`valuation/loans`](examples/valuation/loans) | Fixed contractual principal, reset requests, prepayment functions, fair-rate modes, credit and quote risk | `cargo run -p valuation-loans` |
-| [`bootstrap`](examples/bootstrap) | JSON quote loading, USD/CLP multi-curve bootstrapping, and a corporate bond curve | `cargo run -p bootstrap` |
+| [`bootstrap`](examples/bootstrap) | JSON quote loading, USD/CLP multi-curve bootstrapping, and a corporate bond curve | `cargo run -p bootstrap --bin bootstrap` |
+| [EURIBOR 3M reconciliation](examples/bootstrap/src/bin/euribor3m-reconciliation.rs) | Compare bootstrapped discount factors with the analytical solution | `cargo run -p bootstrap --bin euribor3m-reconciliation` |
 | [`sensitivity`](examples/sensitivity) | Multi-curve pricing of SOFR, Term SOFR, ICP, and cross-currency swaps with pillar DV01 | `cargo run -p sensitivity` |
 | [`risk reprojection`](examples/sensitivity/src/bin/risk-reprojection.rs) | The same OIS priced with deposit, OIS and post-bootstrap zero-rate risk bases | `cargo run -p sensitivity --bin risk-reprojection` |
 | [`volatilitysurface`](examples/volatilitysurface) | Building and querying an interpolated SOFR caplet Black-volatility surface | `cargo run -p volatilitysurface` |
-| [`hullwhite`](examples/hullwhite) | Curve construction, caplet-vol calibration, Hull-White pricing, simulation, and plots | `cargo run -p hullwhite` |
-| [`pfe`](examples/pfe) | Multi-currency LGM exposure simulation for swaps, FX products, and cross-currency swaps | `cargo run -p pfe` |
+| [`hullwhite`](examples/hullwhite) | ATM caplet repricing, calibrated Hull–White paths and analytical moment checks | `cargo run -p hullwhite` |
+| [`pfe`](examples/pfe) | 95% potential future exposure for swaps and an FX forward, plus FX option exercise frequency | `cargo run -p pfe` |
 | [`cva`](examples/cva) | High-level netting-set XVA with CSA, credit/funding inputs, CVA/FVA values, exposure profiles, and AAD sensitivities | `cargo run -p cva` |
 | [`scripting`](examples/scripting) | Scripted swap vs native swap: NPV and pillar sensitivities through `ScriptEngine` | `cargo run -p scripting-examples --bin valuation` |
 | [`scripting`](examples/scripting) | Scripted product as XVA contingent claims: EPE and CVA/FVA sensitivities vs native swap | `cargo run -p scripting-examples --bin xva` |

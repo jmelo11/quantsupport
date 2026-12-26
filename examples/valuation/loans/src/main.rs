@@ -118,36 +118,55 @@ fn reprice_fair_loan(
     evaluate_loan_receipt_present_value(pricer, &par, context)
 }
 
-/// Runs loan construction, fixing, prepayment, credit, fair-rate, and risk examples.
-///
-/// # Errors
-/// Propagates contract, market-data, and valuation errors.
-fn main() -> ExampleResult<()> {
-    let reference = Date::new(2026, 2, 24);
-    let fixed_builder = default_loan_terms(reference, "FIXED")?;
-    let floating_builder = default_loan_terms(reference, "FLOATING")?
+/// Builds the floating mortgage with the same initial all-in rate as the walkthrough.
+fn floating_mortgage_terms(reference: Date) -> Result<MakeLoan<Recorded>> {
+    Ok(default_loan_terms(reference, "FLOATING")?
         .with_coupons(vec![CashflowType::floating(
             MarketIndex::EURIBOR12m,
             0.01,
             None,
             None,
         )])
-        .with_initial_amortization_rate(0.05); // Initial all-in rate sets a fixed principal schedule.
-    let fixed = fixed_builder.clone().build()?;
-    let floating = floating_builder.clone().build()?;
-    let mixed = default_loan_terms(reference, "MIXED")?
-        .with_coupons({
-            let mut coupons = vec![CashflowType::fixed(0.04); 60];
-            coupons.push(CashflowType::floating(
-                MarketIndex::EURIBOR12m,
-                0.01,
-                None,
-                None,
-            ));
-            coupons
-        })
-        .build()?;
+        .with_initial_amortization_rate(0.05))
+}
 
+/// Use the same fixed, floating, mixed, credit and refinancing contracts for values and cashflow checks.
+fn example_mortgages(reference: Date) -> Result<[Loan<Recorded>; 5]> {
+    let fixed = default_loan_terms(reference, "FIXED")?;
+    let mut mixed_coupons = vec![CashflowType::fixed(0.04); 60];
+    mixed_coupons.push(CashflowType::floating(
+        MarketIndex::EURIBOR12m,
+        0.01,
+        None,
+        None,
+    ));
+    Ok([
+        fixed.clone().build()?,
+        floating_mortgage_terms(reference)?.build()?,
+        fixed
+            .clone()
+            .with_identifier("MIXED".into())
+            .with_coupons(mixed_coupons)
+            .build()?,
+        fixed
+            .clone()
+            .with_identifier("CREDIT".into())
+            .with_credit_curve_index(MarketIndex::Credit("BORROWER".into()))
+            .with_recovery_fraction(0.4)
+            .build()?,
+        fixed
+            .with_identifier("REFINANCING".into())
+            .with_prepayment_configuration(PrepaymentModelConfiguration::Refinancing {
+                base_cpr: 0.02,
+                incentive_multiplier: 4.0,
+                maximum_cpr: 0.4,
+            })
+            .build()?,
+    ])
+}
+
+fn mortgage_market(reference: Date) -> ExampleResult<PricingContext> {
+    let floating = floating_mortgage_terms(reference)?.build()?;
     // Each monthly floating coupon carries its contractual annual reset request.
     // Reset frequency comes from index metadata, separately from compounding.
     let mut seen = HashSet::new();
@@ -165,91 +184,72 @@ fn main() -> ExampleResult<()> {
             }
         }
     }
-    let context = build_initialized_loan_market(fixings)?;
-    let pricer = estr_loan_pricer();
-    for loan in [fixed, floating.clone(), mixed] {
-        let trade = LoanTrade::new(loan, reference, Side::LongReceive);
-        let result = pricer.evaluate(
-            &trade,
-            &[
-                Request::Value,
-                Request::Cashflows(true),
-                Request::Sensitivities,
-            ],
-            &context,
-        )?;
-        println!(
-            "{} receipt PV: EUR {:.2}",
-            trade.instrument().identifier(),
-            result.price().unwrap_or_default()
-        );
-    }
+    build_initialized_loan_market(fixings)
+}
 
-    // Project expected receipts with a constant annual prepayment rate of 25%.
-    let prepaying = fixed_builder
-        .clone()
-        .with_identifier("CPR".into())
-        .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.25))
-        .build()?;
-    let result = pricer.evaluate(
-        &LoanTrade::new(prepaying, reference, Side::LongReceive),
-        &[Request::Value, Request::Cashflows(true)],
-        &context,
-    )?;
+fn prepaid_principal(result: &EvaluationResults) -> Result<f64> {
     let table = result
         .cashflows()
         .ok_or_else(|| QSError::ValueNotSetErr("CPR receipts".into()))?;
-    let prepaid: f64 = table
-        .amounts()
-        .iter()
-        .zip(table.leg_indices())
-        .filter(|(_, leg)| **leg == 1)
-        .map(|(amount, _)| amount)
-        .sum();
-    println!(
-        "25% CPR: PV EUR {:.2}, projected prepaid principal EUR {prepaid:.2}",
-        result.price().unwrap_or_default()
-    );
+    // The prepayment leg has index one. Leg zero contains scheduled payments.
+    Ok(table
+        .rows()
+        .filter(|row| row.leg_index == 1)
+        .map(|row| row.amount)
+        .sum())
+}
 
-    // Fair-rate calculation can preserve the original schedule or recompute it.
-    for rebuild in [false, true] {
-        let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
-        for (builder, original_rate, floating) in [
-            (fixed_builder.clone(), 0.06, false),
-            (floating_builder.clone(), 0.05, true),
-        ] {
-            let trade = LoanTrade::new(builder.clone().build()?, reference, Side::LongReceive);
-            let fair = pricer
-                .evaluate(&trade, &[Request::FairRate(0)], &context)?
-                .fair_rate()
-                .ok_or_else(|| QSError::ValueNotSetErr("Fair rate".into()))?;
-            let amortization_rate = if rebuild {
-                if floating {
-                    0.04 + fair
-                } else {
-                    fair
-                }
-            } else {
-                original_rate
-            };
-            let pv = reprice_fair_loan(
-                builder,
-                &pricer,
-                &context,
-                fair,
-                amortization_rate,
-                floating,
-            )?;
-            println!(
-                "{} rebuild_amortization_for_fair_rate={rebuild}: fair coupon/spread {:.6}%, repriced PV EUR {pv:.2}",
-                trade.instrument().identifier(),
-                fair * 100.0
-            );
+fn report_prepayment(context: &PricingContext) -> Result<()> {
+    let reference = context.evaluation_date();
+    let prepaying = default_loan_terms(reference, "CPR")?
+        .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.25))
+        .build()?;
+    let result = estr_loan_pricer().evaluate(
+        &LoanTrade::new(prepaying, reference, Side::LongReceive),
+        &[Request::Value, Request::Cashflows(true)],
+        context,
+    )?;
+    let prepaid = prepaid_principal(&result)?;
+    let value = result
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr("CPR receipt PV".into()))?;
+    println!("25% CPR: PV EUR {value:.2}, projected prepaid principal EUR {prepaid:.2}");
+    Ok(())
+}
+
+fn fair_rate_check(context: &PricingContext, floating: bool, rebuild: bool) -> Result<(f64, f64)> {
+    let reference = context.evaluation_date();
+    let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
+    let (builder, original_rate) = if floating {
+        (floating_mortgage_terms(reference)?, 0.05)
+    } else {
+        (default_loan_terms(reference, "FIXED")?, 0.06)
+    };
+    let trade = LoanTrade::new(builder.clone().build()?, reference, Side::LongReceive);
+    let fair = pricer
+        .evaluate(&trade, &[Request::FairRate(0)], context)?
+        .fair_rate()
+        .ok_or_else(|| QSError::ValueNotSetErr("Fair rate".into()))?;
+    let amortization_rate = if rebuild {
+        if floating {
+            0.04 + fair
+        } else {
+            fair
         }
-    }
+    } else {
+        original_rate
+    };
+    let pv = reprice_fair_loan(builder, &pricer, context, fair, amortization_rate, floating)?;
+    Ok((fair, pv))
+}
 
-    let trade = LoanTrade::new(floating, reference, Side::LongReceive);
-    let risk = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
+/// Check the largest quote derivative with two independent market revaluations.
+fn quote_risk_check(
+    context: &PricingContext,
+    trade: &LoanTrade<Recorded>,
+) -> Result<(String, f64, f64)> {
+    let pricer = estr_loan_pricer();
+    let risk = pricer.evaluate(trade, &[Request::Sensitivities], context)?;
     let risk = risk
         .sensitivities()
         .ok_or_else(|| QSError::ValueNotSetErr("Risk".into()))?;
@@ -262,47 +262,15 @@ fn main() -> ExampleResult<()> {
     let bump = 1e-5;
     let up_scenario = Scenario::new(vec![Shock::new(pillar, bump, ScenarioType::Absolute)]);
     let down_scenario = Scenario::new(vec![Shock::new(pillar, -bump, ScenarioType::Absolute)]);
-    let up = up_scenario.apply(&context)?;
-    let down = down_scenario.apply(&context)?;
-    let fd = (evaluate_loan_receipt_present_value(&pricer, &trade, &up)?
-        - evaluate_loan_receipt_present_value(&pricer, &trade, &down)?)
+    let up = up_scenario.apply(context)?;
+    let down = down_scenario.apply(context)?;
+    let finite_difference = (evaluate_loan_receipt_present_value(&pricer, trade, &up)?
+        - evaluate_loan_receipt_present_value(&pricer, trade, &down)?)
         / (2.0 * bump);
-    println!("{pillar}: AAD {derivative:.4}, central difference {fd:.4}");
+    Ok((pillar.clone(), *derivative, finite_difference))
+}
 
-    let credit = fixed_builder
-        .clone()
-        .with_identifier("CREDIT".into())
-        .with_credit_curve_index(MarketIndex::Credit("BORROWER".into()))
-        .with_recovery_fraction(0.4)
-        .build()?;
-    let result = pricer.evaluate(
-        &LoanTrade::new(credit, reference, Side::LongReceive),
-        &[Request::Value, Request::Cashflows(true)],
-        &context,
-    )?;
-    println!(
-        "Credit receipt PV: EUR {:.2}",
-        result.price().unwrap_or_default()
-    );
-    let refinancing = fixed_builder
-        .with_identifier("REFINANCING".into())
-        .with_prepayment_configuration(PrepaymentModelConfiguration::Refinancing {
-            base_cpr: 0.02,
-            incentive_multiplier: 4.0,
-            maximum_cpr: 0.4,
-        })
-        .build()?;
-    let result = estr_loan_pricer()
-        .with_refinancing_benchmark_index(MarketIndex::EURIBOR12m)
-        .evaluate(
-            &LoanTrade::new(refinancing, reference, Side::LongReceive),
-            &[Request::Value, Request::Cashflows(true)],
-            &context,
-        )?;
-    println!(
-        "Refinancing-sensitive receipt PV: EUR {:.2}",
-        result.price().unwrap_or_default()
-    );
+fn funding_market(context: PricingContext) -> Result<(PricingContext, LoanPricer)> {
     // Treasury discounts the mortgage using EURIBOR plus its term funding spread.
     let spread_index = MarketIndex::Other("FUNDINGSPREAD".into());
     let funding_index = MarketIndex::Other("COSTOFFUNDS".into());
@@ -337,66 +305,87 @@ fn main() -> ExampleResult<()> {
         FixedIncomeDiscountPolicy::new(false)
             .with_discount_curve_index(Currency::EUR, funding_index),
     ));
+    Ok((funding_context, funding_pricer))
+}
+
+fn funding_stress(context: PricingContext, trade: &LoanTrade<Recorded>) -> Result<()> {
+    let (funding_context, funding_pricer) = funding_market(context)?;
     let base = funding_pricer.evaluate(
-        &trade,
+        trade,
         &[Request::Value, Request::Sensitivities],
         &funding_context,
     )?;
-    println!(
-        "Floating mortgage, cost-of-funds value: EUR {:.2}",
-        base.price().unwrap_or_default()
-    );
-    if let Some(risk) = base.sensitivities() {
-        for (pillar, exposure) in risk
-            .instrument_keys()
-            .iter()
-            .zip(risk.exposure())
-            .filter(|(pillar, _)| pillar.contains("_FUNDINGSPREAD_"))
-        {
-            println!("  {pillar}: EUR {:.2} per +1 bp", exposure * 0.0001);
-        }
+    let base_value = base
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr("Funding PV".into()))?;
+    println!("Floating mortgage, cost-of-funds value: EUR {base_value:.2}");
+    let risk = base
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr("Funding risk".into()))?;
+    let mut spread_risk = risk
+        .instrument_keys()
+        .iter()
+        .zip(risk.exposure())
+        .filter(|(pillar, _)| pillar.starts_with("ZeroRate_EUR_OTHER:FUNDINGSPREAD_"))
+        .peekable();
+    if spread_risk.peek().is_none() {
+        return Err(QSError::ValueNotSetErr(
+            "Funding spread sensitivities".into(),
+        ));
+    }
+    for (pillar, exposure) in spread_risk {
+        println!("  {pillar}: EUR {:.2} per +1 bp", exposure * 0.0001);
     }
     let scenario = Scenario::new(vec![
         Shock::new("EURIBOR12m", 0.01, ScenarioType::Absolute),
         Shock::new("OTHER:FUNDINGSPREAD", 0.005, ScenarioType::Absolute),
     ]);
     let stressed_market = scenario.apply(&funding_context)?;
-    let stressed = funding_pricer.evaluate(&trade, &[Request::Value], &stressed_market)?;
+    let stressed_value =
+        evaluate_loan_receipt_present_value(&funding_pricer, trade, &stressed_market)?;
     println!(
-        "EURIBOR +100 bp and funding +50 bp: value EUR {:.2}, change EUR {:.2}",
-        stressed.price().unwrap_or_default(),
-        stressed.price().unwrap_or_default() - base.price().unwrap_or_default()
+        "EURIBOR +100 bp and funding +50 bp: value EUR {stressed_value:.2}, change EUR {:.2}",
+        stressed_value - base_value
     );
+    Ok(())
+}
+
+fn main() -> ExampleResult<()> {
+    let reference = Date::new(2026, 2, 24);
+    let context = mortgage_market(reference)?;
+    let pricer = estr_loan_pricer().with_refinancing_benchmark_index(MarketIndex::EURIBOR12m);
+    for loan in example_mortgages(reference)? {
+        let trade = LoanTrade::new(loan, reference, Side::LongReceive);
+        let value = evaluate_loan_receipt_present_value(&pricer, &trade, &context)?;
+        println!(
+            "{} receipt PV: EUR {value:.2}",
+            trade.instrument().identifier()
+        );
+    }
+    report_prepayment(&context)?;
+    for rebuild in [false, true] {
+        for (floating, quote) in [(false, "fixed coupon"), (true, "EURIBOR spread")] {
+            let (fair, value) = fair_rate_check(&context, floating, rebuild)?;
+            println!(
+                "Fair {quote} {:.6}%, rebuild amortization = {rebuild}, repriced PV EUR {value:.2}",
+                fair * 100.0
+            );
+        }
+    }
+    let trade = LoanTrade::new(
+        floating_mortgage_terms(reference)?.build()?,
+        reference,
+        Side::LongReceive,
+    );
+    let (pillar, derivative, finite_difference) = quote_risk_check(&context, &trade)?;
+    println!("{pillar}: AAD {derivative:.4}, central difference {finite_difference:.4}");
+    funding_stress(context, &trade)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Builds the floating mortgage with the same initial all-in rate as the walkthrough.
-    fn floating_mortgage_terms(reference: Date) -> Result<MakeLoan<Recorded>> {
-        Ok(default_loan_terms(reference, "FLOATING")?
-            .with_coupons(vec![CashflowType::floating(
-                MarketIndex::EURIBOR12m,
-                0.01,
-                None,
-                None,
-            )])
-            .with_initial_amortization_rate(0.05))
-    }
-
-    /// Initializes the shared market with the mortgage's historical EURIBOR fixing.
-    fn mortgage_market(reference: Date) -> ExampleResult<PricingContext> {
-        let floating = floating_mortgage_terms(reference)?.build()?;
-        let mut fixings = FixingStore::default();
-        for observation in floating.coupon_rate_observations().iter().flatten() {
-            if observation.fixing_date() < reference {
-                fixings.add_fixing(&observation.market_index(), observation.fixing_date(), 0.04);
-            }
-        }
-        build_initialized_loan_market(fixings)
-    }
 
     /// Checks that the reported expected receipts discounted on ESTR reproduce the price.
     fn assert_discounted_receipts_match_value(
@@ -470,16 +459,7 @@ mod tests {
             &context,
         )?;
         assert_discounted_receipts_match_value(&result, &context)?;
-        let table = result
-            .cashflows()
-            .ok_or_else(|| QSError::ValueNotSetErr("CPR receipts".into()))?;
-        let prepaid: f64 = table
-            .amounts()
-            .iter()
-            .zip(table.leg_indices())
-            .filter(|(_, leg)| **leg == 1)
-            .map(|(amount, _)| amount)
-            .sum();
+        let prepaid = prepaid_principal(&result)?;
         assert!(prepaid > 0.0);
         Ok(())
     }
@@ -488,31 +468,7 @@ mod tests {
     #[test]
     fn mortgage_values_reconcile_to_discounted_expected_receipts() -> ExampleResult<()> {
         let reference = Date::new(2026, 2, 24);
-        let fixed = default_loan_terms(reference, "FIXED")?;
-        let mut mixed_coupons = vec![CashflowType::fixed(0.04); 60];
-        mixed_coupons.push(CashflowType::floating(
-            MarketIndex::EURIBOR12m,
-            0.01,
-            None,
-            None,
-        ));
-        let loans = [
-            fixed.clone().build()?,
-            floating_mortgage_terms(reference)?.build()?,
-            fixed.clone().with_coupons(mixed_coupons).build()?,
-            fixed
-                .clone()
-                .with_credit_curve_index(MarketIndex::Credit("BORROWER".into()))
-                .with_recovery_fraction(0.4)
-                .build()?,
-            fixed
-                .with_prepayment_configuration(PrepaymentModelConfiguration::Refinancing {
-                    base_cpr: 0.02,
-                    incentive_multiplier: 4.0,
-                    maximum_cpr: 0.4,
-                })
-                .build()?,
-        ];
+        let loans = example_mortgages(reference)?;
         let context = mortgage_market(reference)?;
         let pricer = estr_loan_pricer().with_refinancing_benchmark_index(MarketIndex::EURIBOR12m);
         for loan in loans {
@@ -532,33 +488,8 @@ mod tests {
         let reference = Date::new(2026, 2, 24);
         let context = mortgage_market(reference)?;
         for rebuild in [false, true] {
-            let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
-            for (builder, original_rate, floating) in [
-                (default_loan_terms(reference, "FIXED")?, 0.06, false),
-                (floating_mortgage_terms(reference)?, 0.05, true),
-            ] {
-                let trade = LoanTrade::new(builder.clone().build()?, reference, Side::LongReceive);
-                let fair = pricer
-                    .evaluate(&trade, &[Request::FairRate(0)], &context)?
-                    .fair_rate()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Fair rate".into()))?;
-                let amortization_rate = if rebuild {
-                    if floating {
-                        0.04 + fair
-                    } else {
-                        fair
-                    }
-                } else {
-                    original_rate
-                };
-                let pv = reprice_fair_loan(
-                    builder,
-                    &pricer,
-                    &context,
-                    fair,
-                    amortization_rate,
-                    floating,
-                )?;
+            for floating in [false, true] {
+                let (fair, pv) = fair_rate_check(&context, floating, rebuild)?;
                 assert!(
                     (pv - 250_000.0).abs() < 1e-5,
                     "floating={floating}, rebuild={rebuild}, fair={fair:.14}, PV={pv:.12}"
@@ -578,25 +509,7 @@ mod tests {
             reference,
             Side::LongReceive,
         );
-        let pricer = estr_loan_pricer();
-        let result = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
-        let risk = result
-            .sensitivities()
-            .ok_or_else(|| QSError::ValueNotSetErr("Risk".into()))?;
-        let (pillar, derivative) = risk
-            .instrument_keys()
-            .iter()
-            .zip(risk.exposure())
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-            .ok_or_else(|| QSError::ValueNotSetErr("Risk pillar".into()))?;
-        let bump = 1e-5;
-        let up_scenario = Scenario::new(vec![Shock::new(pillar, bump, ScenarioType::Absolute)]);
-        let down_scenario = Scenario::new(vec![Shock::new(pillar, -bump, ScenarioType::Absolute)]);
-        let up = up_scenario.apply(&context)?;
-        let down = down_scenario.apply(&context)?;
-        let finite_difference = (evaluate_loan_receipt_present_value(&pricer, &trade, &up)?
-            - evaluate_loan_receipt_present_value(&pricer, &trade, &down)?)
-            / (2.0 * bump);
+        let (pillar, derivative, finite_difference) = quote_risk_check(&context, &trade)?;
         assert!(
             (finite_difference - derivative).abs() < 0.1 + derivative.abs() * 1e-3,
             "{pillar}: AD {derivative}, central difference {finite_difference}"
