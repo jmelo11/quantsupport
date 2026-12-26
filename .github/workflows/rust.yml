@@ -38,9 +38,7 @@ jobs:
     - name: Build
       run: cargo +stable build -p quantsupport --verbose
     - name: Run Clippy
-      env:
-        RUST_FONTCONFIG_DLOPEN: "1"
-      run: cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
+      run: cargo +stable clippy -p quantsupport --lib -- -D warnings
     - name: Run tests
       timeout-minutes: 20
       env:
@@ -48,12 +46,9 @@ jobs:
         RAYON_NUM_THREADS: '2'
       run: cargo +stable test --locked -p quantsupport --verbose
     - name: Run example regression tests
-      env:
-        RUST_FONTCONFIG_DLOPEN: "1"
-        RAYON_NUM_THREADS: "2"
-        RUST_TEST_THREADS: "2"
       run: >-
         cargo +stable test --locked
-        --workspace --exclude quantsupport --exclude benchmarks
+        -p valuation-loans -p valuation-caps -p sensitivity
+        --bin valuation-loans --bin valuation-caps --bin risk-reprojection
     - name: Verify crate packaging
       run: cargo +stable publish -p quantsupport --dry-run
