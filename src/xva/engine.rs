@@ -57,6 +57,7 @@ use crate::{
             marketmodel::MarketModel,
             preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
         },
+        volatilityrisk::VolatilityRisk,
     },
 };
 
@@ -68,7 +69,10 @@ use crate::{
 ///
 /// Parameters are either `Fixed { sigma }` or `Calibrated` against a
 /// volatility surface (caplets) or cube (swaptions) constructed in the
-/// pricing context.
+/// pricing context. Calibrated XVA requires a grid with labelled, differentiable
+/// quotes and support for an independent copy. The standard builders provide both.
+/// A strike between nodes distributes risk according to interpolation weights.
+/// The derivative holds curves and the calibration strike rule fixed.
 ///
 /// FX-implied collateral curves such as `Collateral(CLP, USD)` set
 /// [`Self::driver`] to reuse another curve's stochastic factor.
@@ -854,12 +858,13 @@ impl XvaEngine {
         let jacobian = volatility.ift_sensitivities().ok_or_else(|| {
             QSError::UnexpectedErr("Missing Hull-White volatility sensitivities".into())
         })?;
-        let quotes = quality
-            .records
-            .into_iter()
-            .map(|record| (record.identifier, record.market_vol))
-            .collect();
-        let risk = VolatilityRisk::new(volatility.len(), quotes, jacobian.clone())?;
+        let risk = VolatilityRisk::from_calibration(
+            store,
+            calibration.source(),
+            &quality.records,
+            volatility.len(),
+            jacobian,
+        )?;
         Ok((volatility.iter().copied().collect(), Some(risk)))
     }
 
@@ -1103,33 +1108,6 @@ impl CreditCurveSnapshot {
 
 type SigmaResolution = (Vec<(f64, f64)>, Option<VolatilityRisk>);
 
-/// The Jacobian has one row per volatility interval and one column per market input.
-#[derive(Clone)]
-struct VolatilityRisk {
-    quotes: Vec<(String, f64)>,
-    jacobian: Vec<Vec<f64>>,
-}
-
-impl VolatilityRisk {
-    fn new(intervals: usize, quotes: Vec<(String, f64)>, jacobian: Vec<Vec<f64>>) -> Result<Self> {
-        if quotes.is_empty()
-            || jacobian.len() != intervals
-            || jacobian.iter().any(|row| row.len() != quotes.len())
-        {
-            return Err(QSError::InvalidValueErr(
-                "XVA needs one volatility sensitivity row per interval and one column per quote"
-                    .into(),
-            ));
-        }
-        if jacobian.iter().flatten().any(|value| !value.is_finite()) {
-            return Err(QSError::InvalidValueErr(
-                "Non-finite XVA volatility sensitivity".into(),
-            ));
-        }
-        Ok(Self { quotes, jacobian })
-    }
-}
-
 /// Resolved LGM mean reversion and piecewise-constant short-rate volatilities.
 #[derive(Clone)]
 struct LgmResolvedParams {
@@ -1141,33 +1119,15 @@ struct LgmResolvedParams {
 }
 
 impl LgmResolvedParams {
-    /// Each quote enters the recording once. Its change is zero at calibration,
-    /// so adding the first-order response preserves the fitted volatility.
+    /// Fixed volatilities remain constants. Calibrated models share one input per quote.
     fn recorded_schedule(&self, all_leaves: &mut Vec<(String, Recorded)>) -> Vec<(f64, Recorded)> {
         let mut schedule: Vec<_> = self
             .sigma_schedule
             .iter()
             .map(|&(start, sigma)| (start, Recorded::scalar(sigma)))
             .collect();
-        let Some(risk) = &self.volatility_risk else {
-            return schedule;
-        };
-        let changes: Vec<_> = risk
-            .quotes
-            .iter()
-            .map(|(label, value)| {
-                let quote = Recorded::new(*value);
-                all_leaves.push((label.clone(), quote));
-                quote - Recorded::scalar(*value)
-            })
-            .collect();
-
-        for ((_, sigma), row) in schedule.iter_mut().zip(&risk.jacobian) {
-            for (&change, &slope) in changes.iter().zip(row) {
-                if slope != 0.0 {
-                    *sigma += change * slope;
-                }
-            }
+        if let Some(risk) = &self.volatility_risk {
+            risk.record(&mut schedule, all_leaves);
         }
         schedule
     }
@@ -1751,50 +1711,101 @@ mod preparation_tests {
     /// for the second interval, even when the second quote stays fixed.
     #[test]
     fn interval_risk_matches_recalibrating_each_caplet_quote() -> crate::TestResult {
-        use crate::ad::recording::{Recording, RecordingScope};
-
         let labels = ["6M", "1Y", "18M"].map(|expiry| {
             format!("CapletFloorlet_USD_SOFR_3M_{expiry}_Absolute_0.035_Straddle_Black")
         });
-        let calibrate = |volatilities: [f64; 3]| -> crate::TestResult<LgmResolvedParams> {
-            let (_, _, context) = fixture(false, 0.94)?;
-            let mut quotes = QuoteStore::new(context.quote_store().reference_date());
-            for (label, volatility) in labels.iter().zip(volatilities) {
-                quotes.add_quote(Quote::new(
-                    label.parse()?,
-                    QuoteLevels::with_mid(volatility),
-                ));
-            }
-            let surface = VolatilitySurfaceConfiguration::new(
-                MarketIndex::SOFR,
-                VolatilityType::Black,
-                SmileType::Strike,
-                labels.to_vec(),
-            );
-            let mut store = context.constructed_elements().clone();
-            *store.volatility_surfaces_mut() =
-                VolatilitySurfaceBuilder::new(vec![surface]).build(&quotes, Level::Mid)?;
-            let calibration = ModelCalibrationConfiguration::new(CalibrationSource::Surface {
+        check_interval_risk(
+            &CalibrationSource::Surface {
                 market_index: MarketIndex::SOFR,
-            });
-            let config = LgmModelConfig {
-                market_index: MarketIndex::SOFR,
-                lambda: Some(0.1),
-                driver: None,
-                parameter_source: Some(ParameterSource::Calibrated(calibration)),
-            };
-            let (_, parameters) =
-                XvaEngine::snapshot_model_curve(&store, &quotes, Level::Mid, &config)?;
-            Ok(parameters)
-        };
+            },
+            &labels,
+            [0.21, 0.26, 0.25],
+        )
+    }
 
-        let market = [0.21, 0.26, 0.25];
-        let base = calibrate(market)?;
+    /// The 3.5% calibration strike lies a quarter of the way from 3% to 5%.
+    /// Both quotes must receive risk, including the previous expiry's effect.
+    #[test]
+    fn interpolated_swaption_risk_matches_recalibrating_each_cube_node() -> crate::TestResult {
+        let labels = [
+            ("6M", "0.03"),
+            ("6M", "0.05"),
+            ("1Y", "0.03"),
+            ("1Y", "0.05"),
+        ]
+        .map(|(expiry, strike)| format!("Swaption_USD_SOFR_{expiry}_1Y_Absolute_{strike}_Black"));
+        check_interval_risk(
+            &CalibrationSource::Cube {
+                market_index: MarketIndex::SOFR,
+            },
+            &labels,
+            [0.20, 0.24, 0.25, 0.29],
+        )
+    }
+
+    fn calibrate_rate_model(
+        source: &CalibrationSource,
+        labels: &[String],
+        volatilities: &[f64],
+    ) -> crate::TestResult<LgmResolvedParams> {
+        let (_, _, context) = fixture(false, 0.94)?;
+        let mut quotes = QuoteStore::new(context.quote_store().reference_date());
+        for (label, &volatility) in labels.iter().zip(volatilities) {
+            quotes.add_quote(Quote::new(
+                label.parse()?,
+                QuoteLevels::with_mid(volatility),
+            ));
+        }
+        let mut store = context.constructed_elements().clone();
+        match source {
+            CalibrationSource::Surface { market_index } => {
+                let surface = VolatilitySurfaceConfiguration::new(
+                    market_index.clone(),
+                    VolatilityType::Black,
+                    SmileType::Strike,
+                    labels.to_vec(),
+                );
+                *store.volatility_surfaces_mut() =
+                    VolatilitySurfaceBuilder::new(vec![surface]).build(&quotes, Level::Mid)?;
+            }
+            CalibrationSource::Cube { market_index } => {
+                let cube = VolatilityCubeConfiguration::new(
+                    market_index.clone(),
+                    VolatilityType::Black,
+                    SmileType::Strike,
+                    labels.to_vec(),
+                );
+                *store.volatility_cubes_mut() =
+                    VolatilityCubeBuilder::new(vec![cube]).build(&quotes, Level::Mid)?;
+            }
+        }
+        let calibration =
+            ModelCalibrationConfiguration::new(source.clone()).with_strike(Strike::Absolute(0.035));
+        let config = LgmModelConfig {
+            market_index: MarketIndex::SOFR,
+            lambda: Some(0.1),
+            driver: None,
+            parameter_source: Some(ParameterSource::Calibrated(calibration)),
+        };
+        let (_, parameters) =
+            XvaEngine::snapshot_model_curve(&store, &quotes, Level::Mid, &config)?;
+        Ok(parameters)
+    }
+
+    fn check_interval_risk<const N: usize>(
+        source: &CalibrationSource,
+        labels: &[String; N],
+        market: [f64; N],
+    ) -> crate::TestResult {
+        use crate::ad::recording::{Recording, RecordingScope};
+
+        let calibrate = |volatilities: &[f64]| calibrate_rate_model(source, labels, volatilities);
+        let base = calibrate(&market)?;
         let _scope = RecordingScope::new();
         Recording::start();
         let mut quotes = Vec::new();
         let schedule = base.recorded_schedule(&mut quotes);
-        assert_eq!(schedule.len(), 3);
+        assert!(schedule.len() >= 2);
         assert_eq!(quotes.len(), labels.len());
         for ((time, sigma), expected) in schedule.iter().zip(&base.sigma_schedule) {
             assert_eq!((*time, sigma.value()), *expected);
@@ -1804,18 +1815,20 @@ mod preparation_tests {
         let risk = Recorded::jacobian(&inputs, &outputs)?;
         Recording::stop();
 
+        // Quote vols are decimals. A 0.1 bp move is large enough to resolve
+        // changes in the solver output without changing the selected basket.
         let bump = 1e-5;
-        for (column, (label, _)) in quotes.iter().enumerate() {
-            let pillar = labels
+        for (pillar, label) in labels.iter().enumerate() {
+            let column = quotes
                 .iter()
-                .position(|id| id == label)
-                .ok_or("unexpected quote")?;
+                .position(|(id, _)| id == label)
+                .ok_or("missing quote")?;
             let mut up = market;
             let mut down = market;
             up[pillar] += bump;
             down[pillar] -= bump;
-            let higher = calibrate(up)?;
-            let lower = calibrate(down)?;
+            let higher = calibrate(&up)?;
+            let lower = calibrate(&down)?;
             for (interval, derivatives) in risk.iter().enumerate() {
                 let difference = (higher.sigma_schedule[interval].1
                     - lower.sigma_schedule[interval].1)

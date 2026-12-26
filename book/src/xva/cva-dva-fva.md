@@ -72,8 +72,16 @@ The engine returns one list of labelled derivatives for the whole run.
   market quotes.
 - Fixed model lambda and the configured correlations are not reported as risk
   factors.
-- Calibrated Gaussian sigma includes the volatility Jacobian, but not
-  refitting caused by curve or strike moves.
+- For a calibrated Gaussian model, volatility risk is reported against the
+  original surface or cube quotes. Each quote can affect two adjacent
+  intervals because the second interval starts with variance accumulated
+  in the first. A 3.5% strike between 3% and 5% puts 75% of the interpolated
+  volatility change on the lower strike and 25% on the upper strike under
+  linear interpolation. The calculation holds curves and strikes fixed.
+  To check a derivative, bump a single decimal quote up and down, recalibrate
+  the full schedule and revalue on the same simulated draws. Divide the
+  difference in total adjustments by twice the bump. For Black volatility,
+  multiply that derivative by 0.01 to express it per volatility percentage point.
 - The system discount factors \\(D_k\\) are held fixed. A quote scenario that
   recomputes them can therefore differ from the reported derivative.
 

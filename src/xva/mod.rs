@@ -44,3 +44,5 @@ pub mod makecontigentclaim;
 pub mod nettingset;
 /// Preprocesses claims, simulates market observations and evaluates exposure paths.
 pub mod visitors;
+/// Maps calibrated interval volatilities to the quotes that drive them.
+mod volatilityrisk;
