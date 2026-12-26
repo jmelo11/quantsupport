@@ -173,11 +173,13 @@ fn mortgage_market(reference: Date) -> ExampleResult<PricingContext> {
     let mut fixings = FixingStore::default();
     for observation in floating.coupon_rate_observations().iter().flatten() {
         if seen.insert(observation.fixing_date()) {
+            let (Some(start), Some(end)) = (observation.start_date(), observation.end_date())
+            else {
+                return Err("Missing start or end date for the EURIBOR 12M reset".into());
+            };
             println!(
-                "EURIBOR12m fixing {}: {:?} to {:?}",
-                observation.fixing_date(),
-                observation.start_date(),
-                observation.end_date()
+                "EURIBOR 12M fixing {}  |  Index period {start} to {end}",
+                observation.fixing_date()
             );
             if observation.fixing_date() < reference {
                 fixings.add_fixing(&observation.market_index(), observation.fixing_date(), 0.04);
@@ -425,14 +427,16 @@ mod tests {
 
     /// Checks that monthly floating payments share thirty annual EURIBOR reset dates.
     #[test]
-    fn floating_mortgage_has_thirty_distinct_annual_fixings() -> Result<()> {
+    fn floating_mortgage_has_thirty_distinct_annual_fixings() -> ExampleResult<()> {
         let floating = floating_mortgage_terms(Date::new(2026, 2, 24))?.build()?;
-        let dates: HashSet<_> = floating
-            .coupon_rate_observations()
-            .iter()
-            .flatten()
-            .map(ForwardRateRequest::fixing_date)
-            .collect();
+        let mut dates = HashSet::new();
+        for observation in floating.coupon_rate_observations().iter().flatten() {
+            let fixing = observation.fixing_date();
+            let start = observation.start_date().ok_or("Missing reset start")?;
+            let end = observation.end_date().ok_or("Missing reset end")?;
+            assert!(fixing <= start && start < end);
+            dates.insert(fixing);
+        }
         assert_eq!(dates.len(), 30);
         Ok(())
     }
