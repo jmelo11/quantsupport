@@ -244,9 +244,14 @@ impl FxForwardTrade {
     /// - Pay quote-currency notional (= base notional × forward price) at delivery.
     ///
     /// # Errors
-    /// Returns an error if the forward price is not set.
+    /// Returns an error for an NDF or if the forward price is not set.
     pub fn into_contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
         let fwd = self.instrument();
+        if fwd.is_ndf() {
+            return Err(crate::utils::errors::QSError::NotImplementedErr(
+                "NDF exposure requires a single net payment based on the fixing and settlement currency".into(),
+            ));
+        }
         let trade_id = fwd.identifier();
         let delivery = fwd.delivery_date();
         let fwd_price = fwd

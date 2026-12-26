@@ -1,5 +1,5 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
@@ -43,9 +43,9 @@ impl PricerState for EquityOptionState {
 /// It calculates the option price and sensitivities based on the spot price,
 /// volatility surface, discount curve, and dividend curve obtained from the market data.
 /// Spot is observed on the evaluation date, and option time runs from that date
-/// to expiry. A missing dividend curve means zero dividends. The surface key
-/// is `strike.resolve(0.0)`, whereas the payoff strike is resolved using the
-/// computed forward; these differ for ATM/relative strikes.
+/// to expiry. A missing dividend curve means zero dividends. Resolve the
+/// strike against the equity forward for both the payoff and strike smile.
+/// Delta holds this resolved strike fixed within each evaluation.
 ///
 /// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
 /// for payment discounting instead of the instrument's `market_index` curve.
@@ -55,6 +55,29 @@ pub struct BlackEuropeanOptionPricer {
 }
 
 impl BlackEuropeanOptionPricer {
+    fn unit_payoff(
+        kind: EuroOptionType,
+        forward: Recorded,
+        strike: f64,
+        volatility: Recorded,
+        years: f64,
+    ) -> Result<Recorded> {
+        if years <= 0.0 || volatility.value().abs() < f64::EPSILON {
+            let intrinsic: Recorded = match kind {
+                EuroOptionType::Call => forward - strike,
+                EuroOptionType::Put => Recorded::from(strike) - forward,
+            };
+            return Ok(intrinsic.max(Recorded::zero()));
+        }
+        BrownianMotion::<Recorded>::closed_form_price(
+            forward,
+            strike,
+            volatility,
+            years,
+            matches!(kind, EuroOptionType::Call),
+        )
+    }
+
     /// Creates a new [`BlackEuropeanOptionPricer`].
     #[must_use]
     pub fn new() -> Self {
@@ -104,48 +127,41 @@ impl HandleValue<EquityEuropeanOptionTrade, EquityOptionState> for BlackEuropean
 
         state.register_pillars()?;
 
-        let strike = option.strike();
-        let vol = if tau <= 0.0 {
-            Recorded::zero()
+        let financing_discount = state
+            .get_discount_curve_element(&index)?
+            .curve()
+            .discount_factor(expiry)?;
+        let payment_discount = if discount_index == index {
+            financing_discount
         } else {
             state
-                .get_volatility_surface_element(&index)?
-                .surface()
-                .volatility_from_date(expiry, strike.resolve(0.0))?
+                .get_discount_curve_element(&discount_index)?
+                .curve()
+                .discount_factor(expiry)?
         };
-
-        // this should discount the underyling currency curve
-        let df_r = state
-            .get_discount_curve_element(&discount_index)?
-            .curve()
-            .discount_factor(option.expiry_date())?;
-
-        let df_q = if let Ok(curve) = state.get_dividend_curve_element(&index) {
-            curve.curve().discount_factor(option.expiry_date())?
+        let dividend_discount = if let Ok(curve) = state.get_dividend_curve_element(&index) {
+            curve.curve().discount_factor(expiry)?
         } else {
             Recorded::one()
         };
-
-        let fwd: Recorded = spot_ad * df_q / df_r;
-
-        let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-            let strike = strike.resolve(fwd.value());
-            let payoff: Recorded = match option.option_type() {
-                EuroOptionType::Call => fwd - strike,
-                EuroOptionType::Put => Recorded::from(strike) - fwd,
-            };
-            payoff.max(Recorded::zero())
+        let forward: Recorded = spot_ad * dividend_discount / financing_discount;
+        let strike = option.strike().resolve(forward.value());
+        let volatility = if tau <= 0.0 {
+            Recorded::zero()
         } else {
-            BrownianMotion::<Recorded>::closed_form_price(
-                fwd,
-                strike.resolve(fwd.value()),
-                vol,
-                tau,
-                matches!(option.option_type(), EuroOptionType::Call),
-            )?
+            use crate::volatility::volatilityindexing::{SmileType, VolatilityType};
+            let surface = state.get_volatility_surface_element(&index)?.surface();
+            if surface.smile_type() != SmileType::Strike
+                || surface.volatility_type() != VolatilityType::Black
+            {
+                return Err(QSError::InvalidValueErr(
+                    "Black equity options require a Black strike surface".into(),
+                ));
+            }
+            surface.volatility_from_date(expiry, strike)?
         };
-
-        let value: Recorded = df_r * undiscounted * trade.notional();
+        let payoff = Self::unit_payoff(*option.option_type(), forward, strike, volatility, tau)?;
+        let value: Recorded = payment_discount * payoff * trade.notional() * trade.side().sign();
         let source = Discountable::currency(option);
         let value = if let Some(target) = state
             .get_market_data_reponse()
@@ -176,12 +192,11 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, EquityOptionState>
             let _ = self.handle_value(trade, state)?;
             state.value.ok_or_else(|| {
                 QSError::UnexpectedErr(
-                    "State does not contain price, altough it was requested.".into(),
+                    "State does not contain price, although it was requested.".into(),
                 )
             })?
         };
 
-        // the mark is not being set on the value during pricing
         value.differentiate_accumulating()?;
         let option = trade.instrument();
         let index = option.market_index();
@@ -214,14 +229,18 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, EquityOptionState>
             exposures.push(pillar.derivative()?.value());
         }
 
-        for (label, pillar) in state
-            .get_discount_curve_element(discount_index)?
-            .curve()
-            .pillars()
-            .unwrap_or_default()
+        for curve_index in
+            std::iter::once(index).chain((discount_index != index).then_some(discount_index))
         {
-            ids.push(label);
-            exposures.push(pillar.derivative()?.value());
+            for (label, pillar) in state
+                .get_discount_curve_element(curve_index)?
+                .curve()
+                .pillars()
+                .unwrap_or_default()
+            {
+                ids.push(label);
+                exposures.push(pillar.derivative()?.value());
+            }
         }
 
         if let Ok(curve) = state.get_dividend_curve_element(index) {
@@ -252,6 +271,7 @@ impl Pricer for BlackEuropeanOptionPricer {
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
+        let _capture = RecordingScope::new();
         let eval_date = ctx.evaluation_date();
         let option = trade.instrument();
         let identifier = option.identifier();
@@ -276,18 +296,11 @@ impl Pricer for BlackEuropeanOptionPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
-            match request {
-                Request::Value => {
-                    let price = self.handle_value(trade, &mut state)?;
-                    results = results.with_price(price);
-                }
-                Request::Sensitivities => {
-                    let sensitivities = self.handle_sensitivities(trade, &mut state)?;
-                    results = results.with_sensitivities(sensitivities);
-                }
-                _ => {}
-            }
+        if requests.contains(&Request::Value) {
+            results = results.with_price(self.handle_value(trade, &mut state)?);
+        }
+        if requests.contains(&Request::Sensitivities) {
+            results = results.with_sensitivities(self.handle_sensitivities(trade, &mut state)?);
         }
 
         Ok(results)
@@ -517,6 +530,154 @@ mod tests {
         fn evaluation_date(&self) -> Date {
             self.evaluation_date
         }
+    }
+
+    #[test]
+    fn put_call_parity_includes_financing_and_distinct_collateral_risk() -> Result<()> {
+        use crate::{
+            core::collateral::SingleCurveCSADiscountPolicy,
+            currencies::currency::Currency,
+            instruments::equity::equityforward::{EquityForward, EquityForwardTrade},
+            pricers::equity::equityforwardpricer::EquityForwardPricer,
+        };
+        let today = Date::new(2026, 1, 15);
+        let expiry = Date::new(2027, 1, 15);
+        let index = MarketIndex::Equity("SPX".into());
+        let (mut market_data, _, _, _) =
+            setup_markup_for_equity_option_test(today, expiry, &index, 100.0, 0.05, 0.02)?;
+        let payment =
+            FlatForwardTermStructure::new(today, Recorded::new(0.06), RateDefinition::default())
+                .with_pillar_label("payment".into());
+        market_data
+            .constructed_elements_mut()
+            .discount_curves_mut()
+            .insert(
+                MarketIndex::SOFR,
+                DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(payment))),
+            );
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data,
+        };
+        let policy = || {
+            Box::new(SingleCurveCSADiscountPolicy::new(
+                MarketIndex::SOFR,
+                Currency::USD,
+            ))
+        };
+        let measures = [Request::Value, Request::Sensitivities];
+        let mut options = BlackEuropeanOptionPricer::new();
+        options.set_discount_policy(policy());
+        let price = |kind| {
+            let option = EquityEuropeanOption::new(
+                index.clone(),
+                expiry,
+                Strike::Absolute(100.0),
+                kind,
+                "option".into(),
+            );
+            options.evaluate(
+                &EquityEuropeanOptionTrade::new(option, 1.0, today, Side::LongReceive),
+                &measures,
+                &provider,
+            )
+        };
+        let call = price(EuroOptionType::Call)?;
+        let put = price(EuroOptionType::Put)?;
+        let instrument = EquityForward::new(
+            "forward".into(),
+            index,
+            expiry,
+            100.0,
+            Currency::USD,
+            crate::time::daycounter::DayCounter::Actual365,
+        );
+        let mut forwards = EquityForwardPricer::new();
+        forwards.set_discount_policy(policy());
+        let forward = forwards.evaluate(
+            &EquityForwardTrade::new(instrument, today, 1.0, Side::LongReceive),
+            &measures,
+            &provider,
+        )?;
+        assert!(
+            (call.price().unwrap() - put.price().unwrap() - forward.price().unwrap()).abs() < 1e-10
+        );
+        for key in ["payment", "discount_rate", "dividend_rate"] {
+            let risk = |result: &crate::core::evaluationresults::EvaluationResults| {
+                let map = result.sensitivities().unwrap();
+                exposure_for_key(map.instrument_keys(), map.exposure(), key).unwrap()
+            };
+            assert!((risk(&call) - risk(&put) - risk(&forward)).abs() < 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strike_smile_and_position_risk_preserve_enclosing_capture() -> Result<()> {
+        use crate::ad::{Recording, RecordingScope};
+        let _scope = RecordingScope::new();
+        let today = Date::new(2026, 1, 15);
+        let expiry = Date::new(2027, 1, 15);
+        let index = MarketIndex::Equity("SPX".into());
+        let (market_data, discount, dividend, _) =
+            setup_markup_for_equity_option_test(today, expiry, &index, 100.0, 0.03, 0.01)?;
+        let forward = 100.0 * dividend.discount_factor(expiry)?.value()
+            / discount.discount_factor(expiry)?.value();
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data,
+        };
+        let price = |strike, side| {
+            let option = EquityEuropeanOption::new(
+                index.clone(),
+                expiry,
+                strike,
+                EuroOptionType::Call,
+                "call".into(),
+            );
+            let trade = EquityEuropeanOptionTrade::new(option, 1.0, today, side);
+            BlackEuropeanOptionPricer::new().evaluate(
+                &trade,
+                &[
+                    Request::Sensitivities,
+                    Request::Value,
+                    Request::Sensitivities,
+                ],
+                &provider,
+            )
+        };
+        Recording::start();
+        let mut input = Recorded::new(0.5);
+        input.register_input();
+        let square: Recorded = input * input;
+        let before = Recording::state();
+        assert!(price(Strike::Absolute(500.0), Side::LongReceive).is_err());
+        assert_eq!(Recording::state(), before);
+        for (strike, offset) in [(Strike::Atm, 0.0), (Strike::Relative(5.0), 5.0)] {
+            let long = price(strike, Side::LongReceive)?;
+            let short = price(Strike::Absolute(forward + offset), Side::PayShort)?;
+            assert!((long.price().unwrap() + short.price().unwrap()).abs() < 1e-10);
+            let buy = long.sensitivities().unwrap();
+            let sell = short.sensitivities().unwrap();
+            assert_eq!(buy.instrument_keys(), sell.instrument_keys());
+            assert!(buy
+                .exposure()
+                .iter()
+                .zip(sell.exposure())
+                .all(|(a, b)| (a + b).abs() < 1e-10));
+            for key in ["vol_6m_100", "vol_6m_110"] {
+                assert!(
+                    exposure_for_key(buy.instrument_keys(), buy.exposure(), key)
+                        .unwrap_or_default()
+                        > 0.0
+                );
+            }
+        }
+        assert_eq!(Recording::state(), before);
+        Recording::stop();
+        square.differentiate_accumulating()?;
+        assert!((input.derivative()?.value() - 1.0).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]

@@ -36,8 +36,8 @@ Sensitivities include the curves, the volatility pillars used, and the spot
 rate if it is recorded as an AD input.
 
 The [FX forward pricer](cross-currency.md#fx-forwards-the-implemented-convention)
-uses a different discount ratio. Do not expect forward–option parity between
-the two pricers.
+uses the same base-to-quote discount ratio. Use the same spot direction,
+curves and reporting currency when checking put–call parity.
 
 ## Equity carry and European valuation
 
@@ -46,18 +46,23 @@ curve \\(P_r\\), the forward is \\(F=SP_q/P_r\\). With no dividends,
 \\(P_q=1\\). The Black formula is
 
 \\[
-C=P_r(0,T)\left[F\Phi(d_1)-K\Phi(d_2)\right],\qquad
+C=P_{\rm payment}(0,T)\left[F\Phi(d_1)-K\Phi(d_2)\right],\qquad
 d_1=\frac{\log(F/K)+\tfrac12\sigma^2T}{\sigma\sqrt T},
 \quad d_2=d_1-\sigma\sqrt T.
 \\]
 
-The instrument gives the expiry, strike, index, currency, and call or put
-type. The closed-form pricer reads volatility from the index's surface at the
-resolved strike. It does not convert between delta and strike, so use a surface
-quoted by strike.
+The formula above gives the value of one long call. Supply a positive
+notional and choose the side on the trade. Both equity option pricers apply
+the sign once to value and sensitivities. Remove any external sign adjustment.
 
-`EquityForwardPricer` uses one curve to compute the forward and the discount
-policy's curve to discount the payment.
+The closed-form option and equity forward pricers use the financing curve
+\\(P_r\\) to compute the forward and the discount policy's curve
+\\(P_{\rm payment}\\) to discount the payment. These can differ under collateral.
+The option pricer needs a Black surface indexed by strike. An ATM strike
+resolves to the forward. A relative equity strike adds the supplied offset
+to the forward. The payoff and volatility lookup use that same strike,
+which stays fixed during differentiation of the current valuation.
+Use an absolute strike to keep it fixed across separate repricings.
 
 - Spot is the equity fixing on the context's evaluation date, which may differ
   from the trade date.
@@ -74,18 +79,17 @@ V=N\\,s\\,(F-K)P_{\rm payment}(0,T).
 ## Monte Carlo with stored paths
 
 `BlackMCEuropeanOptionPricer` reads a configured set of stored paths from the
-market. It takes the stored date closest to expiry and averages the payoffs.
+market. A live option requires a stored observation exactly on its expiry date.
 For a call:
 
 \\[
-\widehat V=N P_d(0,T)\frac1n\sum_p
-\max(S^p_{\text{nearest grid date}}-K,0)
+\widehat V=s N P_d(0,T)\frac1n\sum_p
+\max(S^p_T-K,0)
 \\]
 
 - For relative and ATM strikes, the forward is estimated as the average
-  simulated price on that date.
-- Because the pricer uses the nearest grid date, the choice of grid affects the
-  result, separately from sampling error.
+  simulated price at expiry.
+- A missing expiry, including one between grid dates, returns an error.
 
 The paths are generated in `f64` and are held fixed during pricing. The
 sensitivities therefore include discount-curve pillars only, with no delta or

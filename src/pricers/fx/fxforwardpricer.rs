@@ -32,8 +32,8 @@ use std::collections::HashSet;
 /// `NPV = N * (F - K) * DF_quote(T)`,
 /// where `K` is the agreed forward price and the trade side signs the result.
 /// This uses the same FX forward convention as calibration and FX options.
-/// A strike-free calibration instrument returns `N * F * DF_quote`
-/// without a side multiplier.
+/// Quotes in points can be used for calibration and fair-rate queries. For
+/// value and risk, supply the outright agreed at trade inception.
 ///
 /// NDFs use the fixing-date forward before fixing and the historical fixing
 /// afterwards. Settlement may be in either pair currency. Settled trades have zero value.
@@ -156,6 +156,9 @@ impl FxForwardState {
 
 impl HandleValue<FxForwardTrade, FxForwardState> for FxForwardPricer {
     fn handle_value(&self, trade: &FxForwardTrade, state: &mut FxForwardState) -> Result<f64> {
+        let strike = trade.instrument().forward_price().ok_or_else(|| {
+            QSError::ValueNotSetErr("FX valuation requires the contractual outright. Resolve points with the original dealing spot".into())
+        })?;
         Recording::start();
         Recording::checkpoint();
         state.register_pillars()?;
@@ -193,13 +196,7 @@ impl HandleValue<FxForwardTrade, FxForwardState> for FxForwardPricer {
 
         // NPV = notional * (F_model - K) * DF_quote * side
         let notional = Recorded::new(trade.notional());
-        let npv: Recorded = inst.forward_price().map_or_else(
-            || notional * forward * factor,
-            |k| {
-                let side = Recorded::new(trade.side().sign());
-                notional * (forward - k) * factor * side
-            },
-        );
+        let npv: Recorded = notional * (forward - strike) * factor * trade.side().sign();
         let npv = if let Some(target) = state
             .get_market_data_reponse()
             .and_then(MarketData::base_currency)
@@ -367,7 +364,7 @@ impl Pricer for FxForwardPricer {
         };
 
         let mut out = EvaluationResults::new(eval_date, identifier);
-        for req in requests {
+        for req in Request::distinct(requests) {
             match req {
                 Request::Value => out = out.with_price(self.handle_value(trade, &mut state)?),
                 Request::Sensitivities => {
@@ -584,6 +581,70 @@ mod tests {
             quote_index: quote_index(),
         }));
         pricer.evaluate(&trade, requests, &provider)
+    }
+
+    #[test]
+    fn points_alone_allow_fair_rates_but_cannot_value_a_position() -> Result<()> {
+        let trade_date = Date::new(2026, 1, 15);
+        let instrument = MakeFxForward::default()
+            .with_identifier("EURUSD-POINTS".into())
+            .with_delivery_date(Date::new(2027, 1, 15))
+            .with_forward_points(0.0)
+            .with_base_currency(BASE_CCY)
+            .with_quote_currency(QUOTE_CCY)
+            .as_deliverable()
+            .build()?;
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: trade_date,
+            market_data: setup_fx_forward_market_data(trade_date, 1.1, 0.02, 0.03)?,
+        };
+        let mut pricer = FxForwardPricer::new();
+        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
+            base_index: base_index(),
+            quote_index: quote_index(),
+        }));
+        for side in [Side::LongReceive, Side::PayShort] {
+            let trade = FxForwardTrade::new(instrument.clone(), trade_date, 1_000_000.0, side);
+            for request in [Request::Value, Request::Sensitivities] {
+                assert!(matches!(pricer.evaluate(&trade, &[request], &provider),
+                    Err(QSError::ValueNotSetErr(message)) if message.contains("outright")));
+            }
+            assert!(pricer
+                .evaluate(&trade, &[Request::FairRate(0)], &provider)?
+                .fair_rate()
+                .is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_deliverables_convert_to_physical_principals() -> Result<()> {
+        let maker = MakeFxForward::default()
+            .with_identifier("EURUSD".into())
+            .with_delivery_date(Date::new(2027, 1, 15))
+            .with_forward_price(1.1)
+            .with_base_currency(BASE_CCY)
+            .with_quote_currency(QUOTE_CCY);
+        let trade_date = Date::new(2026, 1, 15);
+        for currency in [BASE_CCY, QUOTE_CCY] {
+            let ndf = maker
+                .clone()
+                .as_ndf(Date::new(2027, 1, 13), currency)
+                .build()?;
+            let trade = FxForwardTrade::new(ndf, trade_date, 1_000_000.0, Side::PayShort);
+            assert!(matches!(
+                trade.into_contingent_claims(),
+                Err(QSError::NotImplementedErr(_))
+            ));
+        }
+        let deliverable = FxForwardTrade::new(
+            maker.as_deliverable().build()?,
+            trade_date,
+            1_000_000.0,
+            Side::PayShort,
+        );
+        assert_eq!(deliverable.into_contingent_claims()?.len(), 2);
+        Ok(())
     }
 
     /// Computes the model discount factors used for closed-form comparisons.
