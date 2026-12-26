@@ -122,6 +122,8 @@ impl DiscountCurveElement {
     }
 
     /// Returns a reference to the curve associated with the discount curve element.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
@@ -149,6 +151,10 @@ impl DiscountCurveElement {
         let (dates, dfs): (Vec<_>, Vec<f64>) =
             nodes.into_iter().map(|(d, df)| (d, df.value())).unzip();
         DiscountTermStructure::<f64>::new(dates, dfs, day_counter, Interpolator::LogLinear, true)
+    }
+
+    pub(crate) fn try_register_pillars(&self) -> Result<()> {
+        super::register_shared_pillars(&self.curve, &self.market_index, "discount curve")
     }
 
     /// Returns a mutable reference to the curve associated with the discount curve element.
@@ -182,9 +188,15 @@ impl DividendCurveElement {
     }
 
     /// Returns a reference to the curve associated with the dividend curve element.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
+    }
+
+    pub(crate) fn try_register_pillars(&self) -> Result<()> {
+        super::register_shared_pillars(&self.curve, &self.market_index, "dividend curve")
     }
 
     /// Returns a mutable reference to the curve associated with the dividend curve element.
@@ -234,9 +246,15 @@ impl CreditCurveElement {
     }
 
     /// Returns a reference to the survival curve.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
+    }
+
+    pub(crate) fn try_register_pillars(&self) -> Result<()> {
+        super::register_shared_pillars(&self.curve, &self.market_index, "credit curve")
     }
 
     /// Returns a mutable reference to the survival curve.

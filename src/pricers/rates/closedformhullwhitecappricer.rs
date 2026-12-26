@@ -279,10 +279,10 @@ impl HandleSensitivities<CapFloorTrade, HullWhiteCapState> for ClosedFormHullWhi
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 

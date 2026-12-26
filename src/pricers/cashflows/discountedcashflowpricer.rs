@@ -1,5 +1,5 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
@@ -19,12 +19,29 @@ use crate::{
         trade::Trade,
     },
     indices::marketindex::MarketIndex,
-    instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
+    instruments::cashflows::{
+        cashflow::Cashflow, cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon,
+        leg::Leg,
+    },
     rates::interestrate::InterestRate,
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::{collections::HashSet, marker::PhantomData};
+use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
+
+/// Only floating coupons have per-valuation fixing slots. Their clone creates
+/// a separate lock so the shared trade never holds another capture's projection.
+fn valuation_legs(legs: &[Leg<Recorded>]) -> Cow<'_, [Leg<Recorded>]> {
+    if legs
+        .iter()
+        .flat_map(Leg::cashflows)
+        .any(|flow| matches!(flow, CashflowType::FloatingRateCoupon(_)))
+    {
+        Cow::Owned(legs.to_vec())
+    } else {
+        Cow::Borrowed(legs)
+    }
+}
 
 /// State for cashflow discounting, holding market data and intermediate values.
 struct DCFState<'a> {
@@ -50,9 +67,10 @@ impl PricerState for DCFState<'_> {
 
 /// Discounts resolved linear cashflows with each leg's direction.
 ///
-/// Supports fixed and floating coupons, redemptions, and disbursements; embedded
-/// options and other nonlinear cashflows are rejected. Historical observations
+/// Supports fixed and floating coupons, constant amounts and principal exchanges.
+/// Embedded options and other nonlinear cashflows are rejected. Historical observations
 /// resolve started coupons, while future coupons use their forwarding curves.
+/// Resolved fixings live only in this evaluation. Request cashflows to inspect them.
 /// A discount policy can select separate collateral curves. Cross-currency
 /// collateral discounting converts leg amounts at spot into collateral currency.
 /// The context supplies the base currency for monetary values and sensitivities,
@@ -147,68 +165,27 @@ where
         let mut all_exposures = Vec::new();
         let mut seen_indices = HashSet::new();
 
-        // Forward / leg curves
-        for leg in trade.legs() {
-            if let Some(market_index) = leg.forward_index() {
-                if seen_indices.insert(market_index.clone()) {
-                    let element = state.get_discount_curve_element(market_index)?;
-
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
+        let mut collect_curve = |index: &MarketIndex| -> Result<()> {
+            if seen_indices.insert(index.clone()) {
+                let curve = state.get_discount_curve_element(index)?.curve();
+                for (label, pillar) in curve.pillars().unwrap_or_default() {
+                    all_ids.push(label);
+                    all_exposures.push(pillar.derivative()?.value());
                 }
             }
-
-            // Discount index (from Discountable trait) - captures curves used
-            // for discounting that are not already covered by forward_index
-            if let Some(disc_index) = leg.discount_index() {
-                if seen_indices.insert(disc_index.clone()) {
-                    let element = state.get_discount_curve_element(&disc_index)?;
-
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
-                }
+            Ok(())
+        };
+        for leg in state.legs {
+            if let Some(index) = leg.forward_index() {
+                collect_curve(index)?;
+            }
+            if let Some(index) = leg.discount_index() {
+                collect_curve(&index)?;
             }
         }
-
-        // CSA collateral curves (one per leg currency)
         if let Some(policy) = &self.discount_policy {
-            for leg in trade.legs() {
-                let csa_index = policy.accept(leg)?;
-                if seen_indices.insert(csa_index.clone()) {
-                    let element = state.get_discount_curve_element(&csa_index)?;
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(std::iter::IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
-                }
+            for leg in state.legs {
+                collect_curve(&policy.accept(leg)?)?;
             }
         }
 
@@ -217,11 +194,10 @@ where
             all_exposures.push(exposure);
         }
 
-        let sensitivities = SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&all_ids)
             .with_exposure(&all_exposures)
-            .aggregate();
-        Ok(sensitivities)
+            .aggregate()
     }
 }
 
@@ -366,16 +342,13 @@ where
     }
 
     /// Resolve observations independently of discounting principal advances.
-    fn resolve_coupons(
-        trade: &T,
-        state: &DCFState<'_>,
-        window: Option<(Date, Date)>,
-    ) -> Result<()> {
-        for leg in trade.legs() {
+    fn resolve_coupons(state: &DCFState<'_>, window: Option<(Date, Date)>) -> Result<()> {
+        for leg in state.legs {
             if !leg.is_linear() {
-                return Err(QSError::InvalidValueErr(
-                    "DiscountedCashflowPricer only supports linear payoffs".into(),
-                ));
+                return Err(QSError::NotImplementedErr(format!(
+                    "Nonlinear payoff in leg {}",
+                    leg.id()
+                )));
             }
             for cashflow in leg.cashflows() {
                 if !matches!(
@@ -383,11 +356,13 @@ where
                     CashflowType::FixedRateCoupon(_)
                         | CashflowType::FloatingRateCoupon(_)
                         | CashflowType::Redemption(_)
+                        | CashflowType::ConstantAmount(_)
                         | CashflowType::Disbursement(_)
                 ) {
-                    return Err(QSError::InvalidValueErr(
-                        "Unsupported cashflow for DiscountedCashflowPricer".into(),
-                    ));
+                    return Err(QSError::NotImplementedErr(format!(
+                        "Option-embedded cashflow in leg {}",
+                        leg.id()
+                    )));
                 }
                 let CashflowType::FloatingRateCoupon(coupon) = cashflow else {
                     continue;
@@ -405,62 +380,63 @@ where
                     )
                 })?;
 
-                // If the fixing date (accrual start) is before the
-                // evaluation date, use the historical fixing from the
-                // store. Otherwise project the forward rate from the
-                // curve.
-                if coupon.overnight_conventions().is_some() {
-                    let curve = state.get_discount_curve_element(forward_index)?.curve();
-                    let response = state.get_market_data_reponse().ok_or_else(|| {
-                        QSError::NotFoundErr("MarketDataResponse not available".into())
-                    })?;
-                    let rate = coupon.overnight_rate_with_fixing_policy(
-                        state.eval_date,
-                        response.anchor_fixings(),
-                        |date| curve.discount_factor(date),
-                        |date| {
-                            Ok(response.fixings().get(forward_index).and_then(|values| {
-                                (date < state.eval_date)
-                                    .then(|| values.get(&date).copied())
-                                    .flatten()
-                            }))
-                        },
-                    )?;
-                    coupon.set_fixing(rate);
-                } else if state
-                    .get_market_data_reponse()
-                    .is_none_or(MarketData::anchor_fixings)
-                    && coupon.fixing_date() < state.eval_date
-                {
-                    let realized = state
-                        .get_fixing(forward_index, coupon.fixing_date())
-                        .map(Recorded::new)?;
-                    coupon.set_fixing(realized);
-                } else {
-                    let fwd_curve = state.get_discount_curve_element(forward_index)?.curve();
-                    let rd = coupon
-                        .market_index()
-                        .rate_index_details()?
-                        .rate_definition();
-                    let growth: Recorded = fwd_curve
-                        .discount_factor(coupon.accrual_start_date())?
-                        / fwd_curve.discount_factor(coupon.accrual_end_date())?;
-                    let time = rd
-                        .day_counter()
-                        .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
-                    let fwd = InterestRate::<Recorded>::implied_rate(
-                        growth,
-                        rd.day_counter(),
-                        rd.compounding(),
-                        rd.frequency(),
-                        time,
-                    )?
-                    .rate();
-                    coupon.set_fixing(fwd);
-                }
+                coupon.set_fixing(Self::coupon_rate(coupon, forward_index, state)?);
             }
         }
         Ok(())
+    }
+
+    fn coupon_rate(
+        coupon: &FloatingRateCoupon<Recorded>,
+        forward_index: &MarketIndex,
+        state: &DCFState<'_>,
+    ) -> Result<Recorded> {
+        if coupon.overnight_conventions().is_some() {
+            let curve = state.get_discount_curve_element(forward_index)?.curve();
+            let response = state
+                .get_market_data_reponse()
+                .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available".into()))?;
+            return coupon.overnight_rate_with_fixing_policy(
+                state.eval_date,
+                response.anchor_fixings(),
+                |date| curve.discount_factor(date),
+                |date| {
+                    Ok(response.fixings().get(forward_index).and_then(|values| {
+                        (date < state.eval_date)
+                            .then(|| values.get(&date).copied())
+                            .flatten()
+                    }))
+                },
+            );
+        }
+        if state
+            .get_market_data_reponse()
+            .is_none_or(MarketData::anchor_fixings)
+            && coupon.fixing_date() < state.eval_date
+        {
+            return state
+                .get_fixing(forward_index, coupon.fixing_date())
+                .map(Recorded::new);
+        }
+
+        let forward_curve = state.get_discount_curve_element(forward_index)?.curve();
+        let convention = coupon
+            .market_index()
+            .rate_index_details()?
+            .rate_definition();
+        let growth: Recorded = forward_curve.discount_factor(coupon.accrual_start_date())?
+            / forward_curve.discount_factor(coupon.accrual_end_date())?;
+        let accrual = convention
+            .day_counter()
+            .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
+        Ok(InterestRate::<Recorded>::implied_rate(
+            growth,
+            convention.day_counter(),
+            convention.compounding(),
+            convention.frequency(),
+            accrual,
+        )?
+        .rate())
     }
 }
 
@@ -470,13 +446,12 @@ where
 {
     fn handle_accrued_amount(
         &self,
-        trade: &T,
+        _trade: &T,
         state: &mut DCFState<'_>,
         start: Date,
         end: Date,
     ) -> Result<f64> {
-        Self::resolve_coupons(trade, state, Some((start, end)))?;
-        let legs: Vec<Leg<f64>> = trade.legs().iter().cloned().map(Into::into).collect();
+        let legs: Vec<Leg<f64>> = state.legs.iter().cloned().map(Into::into).collect();
         accrued_amount(&legs, state.get_market_data_reponse(), start, end)
     }
 }
@@ -487,17 +462,7 @@ where
     T: LegsProvider<Recorded> + Trade<I>,
 {
     #[allow(clippy::too_many_lines)]
-    fn handle_value(&self, trade: &T, state: &mut DCFState<'_>) -> Result<f64> {
-        // Check that all legs are linear
-        for leg in trade.legs() {
-            if !leg.is_linear() {
-                return Err(QSError::InvalidValueErr(format!(
-                    "Leg {} is not linear. DiscountedCashflowPricer only supports linear payoffs",
-                    leg.id()
-                )));
-            }
-        }
-
+    fn handle_value(&self, _trade: &T, state: &mut DCFState<'_>) -> Result<f64> {
         Recording::start();
         Recording::checkpoint();
 
@@ -505,10 +470,10 @@ where
 
         // Put pillars on capture for sensitivity calculation
         state.register_pillars()?;
-        Self::resolve_coupons(trade, state, None)?;
+        Self::resolve_coupons(state, None)?;
 
         // Iterate through all legs
-        for leg in trade.legs() {
+        for leg in state.legs {
             let leg_discount_index = self.select_discount_index(leg, state)?;
 
             let side = leg.side().sign();
@@ -524,23 +489,16 @@ where
                     CashflowType::FloatingRateCoupon(coupon) => {
                         (coupon.amount()?, coupon.payment_date())
                     }
-                    CashflowType::OptionEmbeddedCoupon(_) => {
-                        return Err(QSError::InvalidValueErr(format!(
-                            "Option-embedded coupon found in leg {}. DiscountedCashflowPricer does not support non-linear payoffs",
-                            leg.id()
-                        )));
+                    CashflowType::Redemption(payment) | CashflowType::ConstantAmount(payment) => {
+                        (Recorded::from(payment.amount()?), payment.payment_date())
                     }
-                    CashflowType::Redemption(cf) => {
-                        // Redemption is the return of principal at maturity,
-                        // opposite in sign to the initial disbursement.
-                        (Recorded::from(cf.amount()?), cf.payment_date())
+                    CashflowType::Disbursement(payment) => {
+                        (Recorded::from(-payment.amount()?), payment.payment_date())
                     }
-                    CashflowType::Disbursement(cf) => {
-                        (Recorded::from(-cf.amount()?), cf.payment_date())
-                    }
-                    _ => {
-                        return Err(QSError::InvalidValueErr(format!(
-                            "Unsupported cashflow type in leg {}. DiscountedCashflowPricer only supports FixedRateCoupon, FloatingRateCoupon, Redemption and Disbursement cashflows.",
+                    CashflowType::OptionEmbeddedCoupon(_)
+                    | CashflowType::OptionEmbeddedCashflow(_) => {
+                        return Err(QSError::NotImplementedErr(format!(
+                            "Option-embedded cashflow in leg {}",
                             leg.id()
                         )));
                     }
@@ -575,10 +533,10 @@ where
     T: LegsProvider<Recorded> + Trade<I>,
 {
     fn handle_fair_rate(&self, trade: &T, state: &mut DCFState<'_>, target: usize) -> Result<f64> {
-        let leg = trade.legs().get(target).ok_or_else(|| {
+        let leg = state.legs.get(target).ok_or_else(|| {
             QSError::InvalidValueErr(format!(
                 "Fair-rate leg {target} is out of range for {} legs (zero-based)",
-                trade.legs().len()
+                state.legs.len()
             ))
         })?;
         let value = match state.value {
@@ -664,8 +622,8 @@ where
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        let supported: Vec<Request> = requests
-            .iter()
+        let _capture = RecordingScope::new();
+        let supported: Vec<Request> = Request::distinct(requests)
             .copied()
             .filter(|request| {
                 matches!(
@@ -706,13 +664,14 @@ where
         }
 
         let mut results = EvaluationResults::new(eval_date, identifier);
+        let legs = valuation_legs(trade.legs());
         let mut state = DCFState {
             value: None,
             md_response: Some(
                 ctx.handle_request(&md_request)?
                     .with_anchor_fixings(ctx.anchor_fixings()),
             ),
-            legs: trade.legs(),
+            legs: &legs,
             eval_date,
         };
 
@@ -730,10 +689,9 @@ where
             if wants_price {
                 results = results.with_price(price);
             }
-        }
-
-        if !needs_value && requests.iter().any(|r| matches!(r, Request::Cashflows(_))) {
-            Self::resolve_coupons(trade, &state, None)?;
+        } else {
+            // Reporting-only requests still need the same valuation-local observations.
+            Self::resolve_coupons(&state, accrual_only)?;
         }
         for request in requests {
             match request {
@@ -1838,6 +1796,72 @@ mod reporting_tests {
     }
 
     #[test]
+    fn fee_and_unsupported_payoff_have_consistent_value_and_report_semantics() -> Result<()> {
+        use crate::instruments::cashflows::{
+            optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
+        };
+        let market = context(Currency::EUR, FxStore::new());
+        let today = market.evaluation_date();
+        let maturity = Date::new(2027, 2, 24);
+        let make_trade = |payment, linear| {
+            let leg = Leg::new(
+                0,
+                vec![payment],
+                Currency::EUR,
+                Some(MarketIndex::ESTR),
+                None,
+                None,
+                None,
+                Side::PayShort,
+                linear,
+                AssetClass::FixedIncome,
+                today,
+                maturity,
+            );
+            let instrument = FixedRateDeposit::new(
+                "deposit-fee".into(),
+                1.0,
+                leg,
+                Some(MarketIndex::ESTR),
+                today,
+                maturity,
+                Currency::EUR,
+            );
+            FixedRateDepositTrade::new(instrument, today, 1.0, Side::PayShort)
+        };
+        let fee = make_trade(
+            CashflowType::ConstantAmount(SimpleCashflow::new(25.0, maturity)),
+            true,
+        );
+        let requests = [
+            Request::Value,
+            Request::Cashflows(false),
+            Request::Sensitivities,
+        ];
+        let result = pricer().evaluate(&fee, &requests, &market)?;
+        assert!((result.price().unwrap() + 25.0 * (-0.03_f64).exp()).abs() < 1e-10);
+        let report = result.cashflows().unwrap();
+        assert_eq!(report.cashflow_types(), &[CashflowKind::ConstantAmount]);
+        assert_eq!(report.amounts(), &[-25.0]);
+
+        let unsupported = make_trade(
+            CashflowType::OptionEmbeddedCashflow(OptionEmbeddedCashflow::new(
+                PayoffOps::Index,
+                MarketIndex::ESTR,
+                Recorded::from(1.0),
+            )),
+            false,
+        );
+        for request in requests {
+            assert!(matches!(
+                pricer().evaluate(&unsupported, &[request], &market),
+                Err(QSError::NotImplementedErr(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_deposit_sensitivity_requests_do_not_accumulate_adjoints() -> Result<()> {
         let context = context(Currency::EUR, FxStore::new());
         let trade = trade()?;
@@ -2261,12 +2285,8 @@ mod resolution_tests {
         prelude::*,
     };
 
-    #[test]
-    fn fixing_policy_applies_to_swap_cashflows_and_market_views() -> Result<()> {
+    fn swap_trade() -> Result<SwapTrade<Recorded>> {
         let start = reference();
-        let evaluation = Date::new(2026, 3, 10);
-        let base = market(start, 0.04, FixingStore::default())
-            .with_quote_store(QuoteStore::new(evaluation));
         let instrument = MakeSwap::<Recorded>::default()
             .with_identifier("swap".into())
             .with_start_date(start)
@@ -2278,7 +2298,105 @@ mod resolution_tests {
             .with_fixed_leg_frequency(Frequency::Annual)
             .with_floating_leg_frequency(Frequency::Annual)
             .build()?;
-        let trade = SwapTrade::new(instrument, start, 100_000.0, Side::LongReceive);
+        Ok(SwapTrade::new(
+            instrument,
+            start,
+            100_000.0,
+            Side::LongReceive,
+        ))
+    }
+
+    // The policy is queried during setup, then again between coupon resolution
+    // and reading the first amount. Synchronize only the latter phase.
+    struct SynchronizedDiscount(std::sync::Arc<std::sync::Barrier>);
+
+    impl DiscountPolicy for SynchronizedDiscount {
+        fn accept(&self, _leg: &dyn Discountable) -> Result<MarketIndex> {
+            if Recording::is_active() {
+                self.0.wait();
+            }
+            Ok(MarketIndex::ESTR)
+        }
+
+        fn discount_indices(&self) -> Vec<MarketIndex> {
+            vec![MarketIndex::ESTR]
+        }
+    }
+
+    fn price_swap(
+        trade: &SwapTrade<Recorded>,
+        projection_rate: f64,
+        barrier: std::sync::Arc<std::sync::Barrier>,
+    ) -> Result<EvaluationResults> {
+        let start = reference();
+        let context = market(start, projection_rate, FixingStore::default());
+        let mut pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
+        pricer.set_discount_policy(Box::new(SynchronizedDiscount(barrier)));
+        pricer.evaluate(
+            trade,
+            &[
+                Request::Value,
+                Request::Sensitivities,
+                Request::Cashflows(false),
+                Request::AccruedAmount(start, start + p("3M")?),
+            ],
+            &context,
+        )
+    }
+
+    #[test]
+    fn concurrent_swap_valuations_keep_projections_and_risk_local() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let trade = swap_trade()?;
+        let rates = [0.02, 0.06];
+        let barrier = Arc::new(Barrier::new(2));
+        let concurrent = std::thread::scope(|scope| {
+            let workers = rates.map(|rate| {
+                let shared_trade = &trade;
+                let sync = Arc::clone(&barrier);
+                scope.spawn(move || price_swap(shared_trade, rate, sync))
+            });
+            workers.map(|worker| worker.join().expect("valuation worker"))
+        });
+        let mut prices = Vec::new();
+        for (rate, actual) in rates.into_iter().zip(concurrent) {
+            let actual = actual?;
+            let isolated = price_swap(&swap_trade()?, rate, Arc::new(Barrier::new(1)))?;
+            assert_eq!(actual.price(), isolated.price());
+            assert_eq!(actual.accrued_amount(), isolated.accrued_amount());
+            let actual_risk = actual.sensitivities().expect("risk");
+            let isolated_risk = isolated.sensitivities().expect("risk");
+            assert!(!actual_risk.exposure().is_empty());
+            assert_eq!(
+                actual_risk.instrument_keys(),
+                isolated_risk.instrument_keys()
+            );
+            assert_eq!(actual_risk.exposure(), isolated_risk.exposure());
+            assert_eq!(
+                actual.cashflows().expect("flows").fixing(),
+                isolated.cashflows().expect("flows").fixing()
+            );
+            prices.push(actual.price().expect("PV"));
+        }
+        assert!((prices[0] - prices[1]).abs() > 1.0);
+        let mut floating_count = 0;
+        for flow in trade.legs().iter().flat_map(Leg::cashflows) {
+            if let CashflowType::FloatingRateCoupon(coupon) = flow {
+                floating_count += 1;
+                assert!(coupon.fixing().is_none());
+            }
+        }
+        assert!(floating_count > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fixing_policy_applies_to_swap_cashflows_and_market_views() -> Result<()> {
+        let start = reference();
+        let evaluation = Date::new(2026, 3, 10);
+        let base = market(start, 0.04, FixingStore::default())
+            .with_quote_store(QuoteStore::new(evaluation));
+        let trade = swap_trade()?;
         let mut pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::ESTR,

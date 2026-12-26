@@ -16,6 +16,8 @@ pub enum CashflowKind {
     FloatingRateCoupon,
     /// Coupon with an option payoff.
     OptionEmbeddedCoupon,
+    /// Fixed payment without a principal or coupon classification.
+    ConstantAmount,
     /// Principal returned at maturity or amortization.
     Redemption,
     /// Principal advanced at origination.
@@ -30,6 +32,7 @@ impl CashflowKind {
             Self::FixedRateCoupon => "FixedRateCoupon",
             Self::FloatingRateCoupon => "FloatingRateCoupon",
             Self::OptionEmbeddedCoupon => "OptionEmbeddedCoupon",
+            Self::ConstantAmount => "ConstantAmount",
             Self::Redemption => "Redemption",
             Self::Disbursement => "Disbursement",
         }
@@ -44,6 +47,7 @@ impl TryFrom<&str> for CashflowKind {
             "FixedRateCoupon" => Ok(Self::FixedRateCoupon),
             "FloatingRateCoupon" => Ok(Self::FloatingRateCoupon),
             "OptionEmbeddedCoupon" => Ok(Self::OptionEmbeddedCoupon),
+            "ConstantAmount" => Ok(Self::ConstantAmount),
             "Redemption" => Ok(Self::Redemption),
             "Disbursement" => Ok(Self::Disbursement),
             _ => Err(QSError::InvalidValueErr(format!(
@@ -363,8 +367,17 @@ impl SensitivityMap {
     /// the parent curve's own pillars and from the child curve's cross-curve
     /// pillar list.  This method merges them, preserving insertion order of
     /// the first occurrence.
-    #[must_use]
-    pub fn aggregate(self) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error when a label or derivative has no matching coordinate.
+    pub fn aggregate(self) -> Result<Self> {
+        if self.instrument_key.len() != self.exposure.len() {
+            return Err(QSError::InvalidValueErr(format!(
+                "{} risk labels for {} exposures",
+                self.instrument_key.len(),
+                self.exposure.len()
+            )));
+        }
         let mut order: Vec<String> = Vec::new();
         let mut sums: HashMap<String, f64> = HashMap::new();
 
@@ -376,10 +389,10 @@ impl SensitivityMap {
         }
 
         let exposure: Vec<f64> = order.iter().map(|k| sums[k]).collect();
-        Self {
+        Ok(Self {
             instrument_key: order,
             exposure,
-        }
+        })
     }
 }
 
@@ -606,6 +619,23 @@ mod tests {
     use super::*;
     use crate::prelude::{DayCounter, MarketIndex, QSError};
 
+    #[test]
+    fn aggregation_rejects_missing_coordinates_and_keeps_real_zeroes() -> Result<()> {
+        let map = |values: &[f64]| {
+            SensitivityMap::default()
+                .with_instrument_keys(&["B".into(), "A".into(), "B".into()])
+                .with_exposure(values)
+                .aggregate()
+        };
+        assert!(map(&[1.0, 2.0]).is_err());
+        assert!(map(&[1.0, 2.0, 3.0, 4.0]).is_err());
+        assert!(SensitivityMap::default().aggregate()?.exposure().is_empty());
+        let risk = map(&[1.0, 2.0, -1.0])?;
+        assert_eq!(risk.instrument_keys(), ["B", "A"]);
+        assert_eq!(risk.exposure(), [0.0, 2.0]);
+        Ok(())
+    }
+
     fn report() -> CashflowsTable {
         let mut flows = CashflowsTable::new();
         flows.add_cashflow(
@@ -664,7 +694,7 @@ mod tests {
 
     #[test]
     fn report_kinds_are_closed_and_reject_synthetic_categories() {
-        for label in ["Capital", "Interest", "ConstantAmount", "Other", "Unknown"] {
+        for label in ["Capital", "Interest", "Other", "Unknown"] {
             assert!(CashflowKind::try_from(label).is_err());
         }
         assert_eq!(

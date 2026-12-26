@@ -17,7 +17,8 @@ use crate::{
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    instruments::cashflows::leg::Leg,
+    instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
+    math::compensatedsum::CompensatedSum,
     time::date::Date,
 };
 
@@ -119,6 +120,10 @@ where
     T: Scalar,
 {
     /// Creates a new [`FixedRateBondTrade`].
+    ///
+    /// Use the original face amount already represented by the leg. The bond
+    /// pricer and claim converter validate this amount against all redemptions.
+    /// The position side supplies the sign, and quote units typically stay at 100.
     #[must_use]
     pub const fn new(
         instrument: FixedRateBond<T>,
@@ -136,6 +141,28 @@ where
             settlement_date: None,
             spread_day_counter: None,
         }
+    }
+
+    /// The leg is already face-sized. Include past amortizations when
+    /// checking original principal, independently of settlement.
+    pub(crate) fn validate_notional(&self) -> Result<()> {
+        let mut redemptions = CompensatedSum::default();
+        for cashflow in self.instrument.leg().cashflows() {
+            if let CashflowType::Redemption(principal) = cashflow {
+                redemptions.add(principal.amount()?)?;
+            }
+        }
+        let face = redemptions.total();
+        if !self.notional.is_finite()
+            || self.notional <= 0.0
+            || (self.notional - face).abs() > 1e-10 * self.notional
+        {
+            return Err(QSError::InvalidValueErr(format!(
+                "Fixed bond {} requires positive trade notional equal to original principal {face}, got {}",
+                self.instrument.identifier(), self.notional,
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the market quote anchoring this trade's valuation.
@@ -308,6 +335,7 @@ impl crate::xva::makecontigentclaim::IntoContingentClaims for FixedRateBondTrade
         &self,
         trade_id: &str,
     ) -> crate::utils::errors::Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
+        self.validate_notional()?;
         self.instrument
             .leg()
             .clone()

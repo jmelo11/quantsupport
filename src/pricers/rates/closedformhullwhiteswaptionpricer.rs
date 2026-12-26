@@ -492,10 +492,10 @@ impl HandleSensitivities<EuropeanSwaptionTrade<Recorded>, HullWhiteSwaptionState
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&identifiers)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 

@@ -55,6 +55,21 @@ derivatives are computed.
 - Each pricer decides which inputs it reports. A model assumption is not
   reported as a market factor just because the arithmetic is differentiable.
 
+## Validating sensitivity coordinates
+
+Repeating the same request within a valuation returns the same measure
+once. Distinct positions still contribute separately to portfolio risk.
+Use `aggregate()?` on a `SensitivityMap` to validate the labels and values
+before adding contributions. Repeated labels are summed in first-seen
+order. An absent input and an input with zero sensitivity are different.
+
+When supplying a calibrated `DiscountTermStructure`, set the source pillar
+values before calling `with_ift_sensitivities(matrix)?`. Supply a row for
+each future discount factor and a column for each source pillar. The
+reference-date discount is fixed. A rectangular matrix is valid.
+For a custom recorded expression, `set_linearization(inputs, slopes)?`
+requires one finite slope per input. Handle these errors before reporting risk.
+
 ## Recording, compiling and executing a calculation
 
 The AD types are in `quantsupport::ad`:

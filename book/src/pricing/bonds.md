@@ -50,6 +50,15 @@ therefore shows curve risk plus either `dPV/dZSpread` or `dPV/dOAS`.
 
 ## Straight fixed-rate bonds
 
+Build the leg at the full face amount of the position. Supply that same positive
+amount to `FixedRateBondTrade::new`. The bond pricer and claim converter check
+the trade amount against the sum of all principal redemptions, including past
+amortizations. The outstanding principal at settlement can be lower.
+
+For example, a zero coupon quoted at 95 per 100 with settlement today has
+a PV of 190 for 200 face. Use 200 for both the builder and the trade and
+keep the quote units at 100. Changing only the trade amount is an error.
+
 Only coupons and principal paid strictly after settlement are valued. A clean
 price is turned into a dirty price by adding accrued interest. The Z-spread
 `z` solves
@@ -303,8 +312,14 @@ Time grid:
   window, not only at its ends.
 - A window that has already started can be exercised from settlement until its
   end date.
-- The strike applies to the principal still outstanding, after amortization,
-  at the exercise step.
+- A single call uses principal outstanding just after payments on its
+  contractual exercise date. A window uses the exact exercise time on the
+  grid and compares it with each payment's unrounded year fraction.
+- If several dates round to one step, exercise pays only the cashflows due
+  through exercise plus the strike on the remaining principal. For example,
+  on a face of 100 with a redemption of 20 and a strike of 95 per 100,
+  exercise one day before redemption pays 95. Exercise on the redemption
+  date pays 20 plus 76, even if both dates map to the same step.
 - Raise `steps_per_year` for finer time steps. `max_steps` caps the total
   number of steps.
 
@@ -365,7 +380,10 @@ This fits the same initial curve as the tree, computed in a different way.
 
 With a clean or dirty price anchor, the pricer solves for the OAS with a
 bracketed root search. It stops when the model dirty value equals the quoted
-dirty value. The solved OAS is then an AD input for the final valuation.
+dirty value. The tree fits its transitions and curve shifts once for that
+solve and repeats backward induction at each trial spread. The fit belongs
+to that valuation only. The final valuation rebuilds the model with the
+solved OAS as an independent AD input.
 
 `Request::Sensitivities` returns the risk to every discount and forward curve
 pillar, plus one extra row:

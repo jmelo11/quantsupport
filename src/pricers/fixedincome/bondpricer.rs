@@ -521,10 +521,10 @@ fn sensitivities(state: &BondState) -> Result<SensitivityMap> {
         labels.push(label);
         exposures.push(exposure);
     }
-    Ok(SensitivityMap::default()
+    SensitivityMap::default()
         .with_instrument_keys(&labels)
         .with_exposure(&exposures)
-        .aggregate())
+        .aggregate()
 }
 
 /// Runs quote conversion, spread solving, valuation, analytics, and risk for
@@ -704,7 +704,7 @@ where
         .transpose()?;
 
     let mut results = EvaluationResults::new(evaluation_date, identifier);
-    for request in requests {
+    for request in Request::distinct(requests) {
         match request {
             Request::Value => results = results.with_price(value),
             Request::YieldToMaturity => {
@@ -840,6 +840,7 @@ impl Pricer for BondPricer {
         requests: &[Request],
         context: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
+        trade.validate_notional()?;
         evaluate_bond(self, trade, requests, context)
     }
     fn market_data_request(&self, trade: &Self::Item) -> Option<MarketDataRequest> {
@@ -989,6 +990,16 @@ pub mod test_support {
         maturity_date: Date,
         coupon: f64,
     ) -> FixedRateBondTrade<Recorded> {
+        fixed_bond_with_face(evaluation_date, maturity_date, coupon, FACE)
+    }
+
+    /// Builds a face-sized contractual leg while retaining quote units of 100.
+    pub(super) fn fixed_bond_with_face(
+        evaluation_date: Date,
+        maturity_date: Date,
+        coupon: f64,
+        face: f64,
+    ) -> FixedRateBondTrade<Recorded> {
         let definition = RateDefinition::new(
             DayCounter::Actual365,
             Compounding::Compounded,
@@ -1000,7 +1011,7 @@ pub mod test_support {
             .with_maturity_date(maturity_date)
             .with_rate(coupon)
             .with_units(FACE)
-            .with_notional(FACE)
+            .with_notional(face)
             .with_rate_definition(definition)
             .with_discount_index(MarketIndex::SOFR)
             .with_currency(Currency::USD)
@@ -1011,7 +1022,7 @@ pub mod test_support {
         FixedRateBondTrade::new(
             instrument,
             evaluation_date,
-            FACE,
+            face,
             crate::core::trade::Side::LongReceive,
             BondPricingAnchor::ZSpread(0.0),
         )
@@ -1050,6 +1061,75 @@ mod tests {
             &provider,
         )?;
         assert!(result.price().is_none() && result.oas().is_none() && result.fair_rate().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_bond_rejects_a_trade_amount_that_disagrees_with_redemptions() {
+        use crate::xva::makecontigentclaim::IntoContingentClaims;
+        let issue = Date::new(2025, 1, 1);
+        let bond = fixed_bond(issue, Date::new(2026, 1, 1), 0.0)
+            .with_pricing_anchor(BondPricingAnchor::DirtyPrice(95.0));
+        let (market, _) = provider(issue, 12);
+        let pricer = fixed_pricer();
+        assert!((fixed_value(&pricer, &bond, &market) - 95.0).abs() < 1e-8);
+        let mismatch = FixedRateBondTrade::new(
+            bond.instrument().clone(),
+            issue,
+            200.0,
+            Side::LongReceive,
+            bond.pricing_anchor(),
+        );
+        for request in [Request::Value, Request::AccruedAmount(issue, issue + 30)] {
+            assert!(matches!(pricer.evaluate(&mismatch, &[request], &market),
+                Err(QSError::InvalidValueErr(message)) if message.contains("original principal")));
+        }
+        let scalar: FixedRateBondTrade<f64> = mismatch.into();
+        assert!(scalar.into_contingent_claims("mismatch").is_err());
+    }
+
+    #[test]
+    fn fixed_bond_face_scales_cash_amounts_and_risk_once() -> Result<()> {
+        let issue = Date::new(2025, 1, 1);
+        let maturity = Date::new(2026, 1, 1);
+        let (market, _) = provider(issue, 12);
+        let pricer = fixed_pricer();
+        let evaluate = |face| {
+            let trade = fixed_bond_with_face(issue, maturity, 0.06, face)
+                .with_pricing_anchor(BondPricingAnchor::DirtyPrice(95.0));
+            pricer.evaluate(
+                &trade,
+                &[
+                    Request::Value,
+                    Request::AccruedAmount(issue, issue + 30),
+                    Request::YieldToMaturity,
+                    Request::ModifiedDuration,
+                    Request::Sensitivities,
+                ],
+                &market,
+            )
+        };
+        let single = evaluate(100.0)?;
+        let double = evaluate(200.0)?;
+        assert!((single.price().unwrap() - 95.0).abs() < 1e-8);
+        assert!((double.price().unwrap() - 190.0).abs() < 1e-8);
+        assert!(single.accrued_amount().unwrap() > 0.0);
+        assert!(
+            (double.accrued_amount().unwrap() - 2.0 * single.accrued_amount().unwrap()).abs()
+                < 1e-10
+        );
+        assert!((double.ytm().unwrap() - single.ytm().unwrap()).abs() < 1e-10);
+        assert!(
+            (double.modified_duration().unwrap() - single.modified_duration().unwrap()).abs()
+                < 1e-10
+        );
+        let original = single.sensitivities().unwrap();
+        let doubled = double.sensitivities().unwrap();
+        assert_eq!(original.instrument_keys(), doubled.instrument_keys());
+        assert!(original.exposure().iter().any(|risk| risk.abs() > 0.0));
+        for (risk, larger_risk) in original.exposure().iter().zip(doubled.exposure()) {
+            assert!((larger_risk - 2.0 * risk).abs() < 1e-8);
+        }
         Ok(())
     }
 

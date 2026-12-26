@@ -442,8 +442,12 @@ impl CashflowCompressor {
                     terms.spread.map(f64::to_bits)
                 },
             });
-            let known_without_terms =
-                matches!(kind, CashflowKind::Redemption | CashflowKind::Disbursement);
+            let known_without_terms = matches!(
+                kind,
+                CashflowKind::Redemption
+                    | CashflowKind::Disbursement
+                    | CashflowKind::ConstantAmount
+            );
             let identity = CashflowIdentity {
                 date: flow.payment_date,
                 currency: flow.currency,

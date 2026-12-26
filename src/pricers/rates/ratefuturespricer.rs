@@ -1,5 +1,5 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
@@ -74,23 +74,26 @@ impl PricerState for RateFuturesState {
 
 impl HandleValue<RateFuturesTrade, RateFuturesState> for RateFuturesPricer {
     fn handle_value(&self, trade: &RateFuturesTrade, state: &mut RateFuturesState) -> Result<f64> {
+        if let Some(quote) = state.value {
+            return Ok(quote.value());
+        }
         Recording::start();
         Recording::checkpoint();
         state.register_pillars()?;
 
         let inst = trade.instrument();
-        let rd = inst.rate_definition();
+        let contract_rate = inst.rate_definition();
         let quote: Recorded = {
             let curve = state
                 .get_discount_curve_element(&inst.market_index())?
                 .curve();
-            let fwd = curve.forward_rate(
+            let forward = contract_rate.forward_from_discounts(
                 inst.start_date(),
                 inst.end_date(),
-                rd.compounding(),
-                rd.frequency(),
+                curve.discount_factor(inst.start_date())?,
+                curve.discount_factor(inst.end_date())?,
             )?;
-            Recorded::new(100.0) - fwd * 100.0
+            Recorded::new(100.0) - forward * 100.0
         };
         state.value = Some(quote);
 
@@ -122,14 +125,15 @@ impl HandleSensitivities<RateFuturesTrade, RateFuturesState> for RateFuturesPric
             .pillars()
             .into_iter()
             .flat_map(std::iter::IntoIterator::into_iter)
-            .map(|(label, val)| (label, val.derivative().ok()))
+            .map(|(label, pillar)| Ok((label, pillar.derivative()?.value())))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .unzip();
-        let exposures: Vec<f64> = exposures.into_iter().flatten().map(|v| v.value()).collect();
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -143,6 +147,7 @@ impl Pricer for RateFuturesPricer {
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
+        let _capture = RecordingScope::new();
         let eval_date = ctx.evaluation_date();
         let identifier = trade.instrument().identifier();
 
@@ -156,7 +161,7 @@ impl Pricer for RateFuturesPricer {
         };
 
         let mut out = EvaluationResults::new(eval_date, identifier);
-        for req in requests {
+        for req in Request::distinct(requests) {
             match req {
                 Request::Value => out = out.with_price(self.handle_value(trade, &mut state)?),
                 Request::Sensitivities => {
@@ -279,6 +284,64 @@ mod tests {
             market_data,
         };
         RateFuturesPricer::new().evaluate(&trade, requests, &provider)
+    }
+
+    #[test]
+    fn futures_use_contract_accrual_independently_of_curve_clock() -> Result<()> {
+        use crate::prelude::{
+            Currency, CurveConfiguration, DayCounter, Interpolator, PricingContext, Quote,
+            QuoteLevels, QuoteStore,
+        };
+        const CONTRACT: &str = "Future_USD_SOFR_H6_Actual360";
+        let date = Date::new(2026, 1, 15);
+        let instrument = MakeRateFutures::default()
+            .with_identifier(CONTRACT.into())
+            .with_market_index(MarketIndex::SOFR)
+            .with_start_date(Date::new(2026, 3, 18))
+            .with_end_date(Date::new(2026, 6, 17))
+            .with_rate_definition(RateDefinition::default().with_day_counter(DayCounter::Actual360))
+            .with_futures_price(96.0)
+            .build()?;
+        let trade = RateFuturesTrade::new(instrument, date, 1.0, Side::LongReceive);
+        for clock in [DayCounter::Actual360, DayCounter::Actual365] {
+            let reprice = |price| -> Result<EvaluationResults> {
+                let mut quotes = QuoteStore::new(date);
+                quotes.add_quote(Quote::new(CONTRACT.parse()?, QuoteLevels::with_mid(price)));
+                let config = CurveConfiguration::new(
+                    MarketIndex::SOFR,
+                    clock,
+                    Interpolator::LogLinear,
+                    true,
+                    vec![CONTRACT.into()],
+                );
+                let mut context = PricingContext::new()
+                    .with_base_currency(Currency::USD)
+                    .with_base_index(MarketIndex::SOFR)
+                    .with_quote_store(quotes)
+                    .with_curve_configurations(vec![config]);
+                context.initialize()?;
+                RateFuturesPricer::new().evaluate(
+                    &trade,
+                    &[
+                        Request::Sensitivities,
+                        Request::Value,
+                        Request::Sensitivities,
+                    ],
+                    &context,
+                )
+            };
+            let quote = reprice(96.0)?;
+            assert!((quote.price().unwrap() - 96.0).abs() < 1e-8);
+            let bump = 1e-3;
+            let central = (reprice(96.0 + bump)?.price().unwrap()
+                - reprice(96.0 - bump)?.price().unwrap())
+                / (2.0 * bump);
+            let risk = quote.sensitivities().unwrap();
+            assert_eq!(risk.exposure().len(), 1);
+            assert!((central - 1.0).abs() < 1e-6);
+            assert!((risk.exposure()[0] - central).abs() < 1e-6);
+        }
+        Ok(())
     }
 
     #[test]

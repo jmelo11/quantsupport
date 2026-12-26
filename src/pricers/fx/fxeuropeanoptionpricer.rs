@@ -234,10 +234,10 @@ impl HandleSensitivities<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEur
             }
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -268,7 +268,7 @@ impl Pricer for FxEuropeanOptionPricer {
         };
 
         let mut out = EvaluationResults::new(eval_date, identifier);
-        for req in requests {
+        for req in Request::distinct(requests) {
             match req {
                 Request::Value => out = out.with_price(self.handle_value(trade, &mut state)?),
                 Request::Sensitivities => {

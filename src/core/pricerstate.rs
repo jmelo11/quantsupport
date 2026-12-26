@@ -21,12 +21,16 @@ use crate::{
 };
 
 /// Registers market inputs in a deterministic order for compatible native code reuse.
-fn register_in_order<T>(elements: &mut HashMap<MarketIndex, T>, mut register: impl FnMut(&mut T)) {
-    let mut ordered: Vec<_> = elements.iter_mut().collect();
+fn register_in_order<T>(
+    elements: &HashMap<MarketIndex, T>,
+    register: impl Fn(&T) -> Result<()>,
+) -> Result<()> {
+    let mut ordered: Vec<_> = elements.iter().collect();
     ordered.sort_by_cached_key(|(index, _)| index.to_string());
     for (_, element) in ordered {
-        register(element);
+        register(element)?;
     }
+    Ok(())
 }
 
 /// The [`PricerState`] trait defines the interface for accessing
@@ -238,22 +242,27 @@ pub trait PricerState {
     ///
     /// ## Errors
     ///
-    /// Returns an error if the market data response is not available.
+    /// Returns a contextual error if a required curve or volatility surface
+    /// is still borrowed, including through another handle to the same market.
     fn register_pillars(&mut self) -> Result<()> {
         if let Some(md_response) = self.get_market_data_reponse_mut() {
-            let elements = md_response.constructed_elements_mut();
-            register_in_order(elements.discount_curves_mut(), |curve| {
-                curve.curve_mut().register_pillars();
-            });
-            register_in_order(elements.dividend_curves_mut(), |curve| {
-                curve.curve_mut().register_pillars();
-            });
-            register_in_order(elements.credit_curves_mut(), |curve| {
-                curve.curve_mut().register_pillars();
-            });
-            register_in_order(elements.volatility_surfaces_mut(), |surface| {
-                surface.surface_mut().register_pillars();
-            });
+            let elements = md_response.constructed_elements();
+            register_in_order(
+                elements.discount_curves(),
+                DiscountCurveElement::try_register_pillars,
+            )?;
+            register_in_order(
+                elements.dividend_curves(),
+                DividendCurveElement::try_register_pillars,
+            )?;
+            register_in_order(
+                elements.credit_curves(),
+                CreditCurveElement::try_register_pillars,
+            )?;
+            register_in_order(
+                elements.volatility_surfaces(),
+                VolatilitySurfaceElement::try_register_pillars,
+            )?;
             // Register FX spot inputs after the ordered market pillars.
             if let Some(fx_store) = md_response.fx_store_mut() {
                 fx_store.register_pillars();

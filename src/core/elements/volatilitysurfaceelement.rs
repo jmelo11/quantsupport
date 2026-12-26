@@ -48,10 +48,15 @@ impl VolatilitySurfaceElement {
         &self.market_index
     }
 
-    /// Returns a reference to the surface associated with the volatility surface element.
+    /// Returns the shared surface. Drop this guard before pricing so the
+    /// pricer can register the volatility pillars.
     #[must_use]
     pub fn surface(&self) -> Ref<'_, dyn ADVolatilitySurfaceElement> {
         self.surface.borrow()
+    }
+
+    pub(crate) fn try_register_pillars(&self) -> Result<()> {
+        super::register_shared_pillars(&self.surface, &self.market_index, "volatility surface")
     }
 
     /// Returns a mutable reference to the surface associated with the volatility surface element.

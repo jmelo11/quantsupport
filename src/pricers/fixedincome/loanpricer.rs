@@ -470,7 +470,8 @@ impl HandleSensitivities<LoanTrade<Recorded>, LoanValuationState> for LoanPricer
     }
 }
 
-impl<N: LoanAmortizationScalar> HandleAccruedAmount<LoanTrade<N>, LoanValuationState> for LoanPricer
+impl<N: Scalar + From<Recorded>> HandleAccruedAmount<LoanTrade<N>, LoanValuationState>
+    for LoanPricer
 where
     FixedRateCoupon<N>: Cashflow<N>,
     FloatingRateCoupon<N>: Cashflow<N>,
@@ -564,7 +565,7 @@ impl Pricer for LoanPricer {
         }
         let mut results =
             EvaluationResults::new(ctx.evaluation_date(), trade.instrument().identifier());
-        for request in requests {
+        for request in Request::distinct(requests) {
             results = match request {
                 Request::Value => results.with_price(self.handle_value(trade, &mut state)?),
                 Request::Sensitivities => {
@@ -855,45 +856,18 @@ impl<'a, N: Scalar + From<Recorded>> ProjectionCurves<'a, N> {
     }
 }
 
-/// Scalars supporting reset installments without recording each annuity step.
-trait LoanAmortizationScalar: Scalar + From<Recorded> {
-    /// Discounts the actual remaining accrual fractions at the current reset rate.
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = f64>,
-    ) -> Result<Self>;
-}
-
-impl LoanAmortizationScalar for f64 {
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = Self>,
-    ) -> Result<Self> {
-        level_installment(
-            principal,
-            residual,
-            fractions.map(|fraction| rate * fraction),
-        )
-    }
-}
-
-impl LoanAmortizationScalar for Recorded {
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = f64>,
-    ) -> Result<Self> {
-        level_installment(
-            principal,
-            residual,
-            fractions.map(|fraction| rate * fraction),
-        )
-    }
+/// Discounts the actual remaining accrual periods at the current reset rate.
+fn reset_installment<N: Scalar>(
+    principal: N,
+    residual: N,
+    rate: N,
+    fractions: impl Iterator<Item = f64>,
+) -> Result<N> {
+    level_installment(
+        principal,
+        residual,
+        fractions.map(|fraction| rate.mul_val(N::scalar(fraction))),
+    )
 }
 
 /// Mutable amortization and prepayment state. All rate-dependent balances retain AD.
@@ -981,7 +955,7 @@ impl<N: Scalar> LoanProjection<N> {
 impl LoanPricer {
     /// Projects from origination, recasting French installments at each contractual reset.
     /// A horizon settles the remaining balance for a fair-rate prefix objective.
-    fn project_expected_receipts<N: LoanAmortizationScalar>(
+    fn project_expected_receipts<N: Scalar + From<Recorded>>(
         &self,
         trade: &LoanTrade<N>,
         state: &LoanValuationState,
@@ -1032,7 +1006,7 @@ impl LoanPricer {
                     }
                     _ => 0.0,
                 };
-                projection.installment = N::reset_installment(
+                projection.installment = reset_installment(
                     projection.balance,
                     N::scalar(residual),
                     period.rate,
@@ -1689,20 +1663,11 @@ mod tests {
                 let principal = Recorded::new(100_000.0);
                 let residual = Recorded::new(residual_value);
                 let rate_input = Recorded::new(rate);
-                let payment = Recorded::reset_installment(
-                    principal,
-                    residual,
-                    rate_input,
-                    fractions.iter().copied(),
-                )?;
+                let payment =
+                    reset_installment(principal, residual, rate_input, fractions.iter().copied())?;
                 payment.differentiate()?;
                 let numerical = |rate| {
-                    f64::reset_installment(
-                        100_000.0,
-                        residual_value,
-                        rate,
-                        fractions.iter().copied(),
-                    )
+                    reset_installment(100_000.0, residual_value, rate, fractions.iter().copied())
                 };
                 let bump = 1e-6;
                 let finite_difference =

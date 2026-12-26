@@ -60,16 +60,23 @@ pub enum Request {
 }
 
 impl Request {
+    /// Dispatch each distinct measure once per position, in first-request order.
+    /// The small request lists do not need a separate allocation or global cache.
+    pub(crate) fn distinct(requests: &[Self]) -> impl Iterator<Item = &Self> {
+        requests.iter().enumerate().filter_map(|(index, request)| {
+            (!requests[..index].contains(request)).then_some(request)
+        })
+    }
+
     /// Validates parameters of the requests supported by a selected pricer.
     ///
     /// The caller filters unsupported measures before invoking this check.
     ///
     /// # Errors
-    /// Rejects reversed accrual dates or multiple fair-rate/accrual requests;
+    /// Rejects reversed accrual dates or distinct fair-rate targets or accrual windows;
     /// evaluate each target or window separately.
     pub fn validate(requests: &[Self]) -> Result<()> {
-        if requests
-            .iter()
+        if Self::distinct(requests)
             .filter(|request| matches!(request, Self::FairRate(_)))
             .count()
             > 1
@@ -78,8 +85,7 @@ impl Request {
                 "Request one fair-rate target per evaluation".into(),
             ));
         }
-        if requests
-            .iter()
+        if Self::distinct(requests)
             .filter(|r| matches!(r, Self::AccruedAmount(_, _)))
             .count()
             > 1
@@ -256,175 +262,193 @@ where
     /// Returns parallel cashflow columns with signed amounts in each leg's currency.
     ///
     /// ## Errors
-    /// Returns an error if the evaluation fails.
-    ///
-    /// # Panics
-    /// Panics for [`CashflowType::OptionEmbeddedCashflow`], which the default
-    /// reporting implementation does not support.
-    #[allow(clippy::too_many_lines)]
+    /// Propagates calculation errors and rejects unsupported option-embedded payments.
     fn handle_cashflows(&self, _trade: &T, state: &mut S) -> Result<CashflowsTable> {
         let mut cashflows_table = CashflowsTable::new();
 
         for (leg_index, leg) in state.legs().iter().enumerate() {
-            let currency = leg.currency();
-            let side = leg.side().sign();
-
             for cashflow in leg.cashflows() {
                 match cashflow {
                     CashflowType::FixedRateCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
-                        let payment_date = coupon.payment_date();
-                        let accrual_start = coupon.accrual_start_date();
-                        let accrual_end = coupon.accrual_end_date();
-                        let accrual_period = coupon
-                            .rate()
-                            .day_counter()
-                            .year_fraction(accrual_start, accrual_end);
-
-                        cashflows_table.add_cashflow(
-                            payment_date,
-                            CashflowKind::FixedRateCoupon,
-                            amount,
-                            None,
-                            accrual_period,
-                            currency,
-                            None,
-                            None,
-                            leg_index,
-                        );
-                        cashflows_table.set_last_coupon_details(
-                            CouponDetails::new(
-                                accrual_start,
-                                accrual_end,
-                                coupon.notional() * side,
-                                coupon.rate().day_counter(),
-                            )
-                            .with_fixed_rate(coupon.rate().rate().value()),
-                        );
+                        report_fixed_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
                     }
                     CashflowType::FloatingRateCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
-                        let payment_date = coupon.payment_date();
-                        let accrual_start = coupon.accrual_start_date();
-                        let accrual_end = coupon.accrual_end_date();
-                        let accrual_period = coupon
-                            .day_counter()
-                            .year_fraction(accrual_start, accrual_end);
-                        let fixing = coupon.fixing().map(|f| f.value());
-
-                        cashflows_table.add_cashflow(
-                            payment_date,
-                            CashflowKind::FloatingRateCoupon,
-                            amount,
-                            fixing,
-                            accrual_period,
-                            currency,
-                            None,
-                            None,
-                            leg_index,
-                        );
-                        cashflows_table.set_last_coupon_details(
-                            CouponDetails::new(
-                                accrual_start,
-                                accrual_end,
-                                coupon.notional() * side,
-                                coupon.day_counter(),
-                            )
-                            .with_floating_rate(
-                                leg.forward_index()
-                                    .unwrap_or_else(|| coupon.market_index())
-                                    .clone(),
-                                coupon.spread().value(),
-                            )
-                            .with_fixing_date(
-                                coupon
-                                    .overnight_conventions()
-                                    .is_none()
-                                    .then(|| coupon.fixing_date()),
-                            )
-                            .with_overnight_conventions(coupon.overnight_conventions().cloned()),
-                        );
+                        report_floating_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
                     }
                     CashflowType::OptionEmbeddedCoupon(coupon) => {
-                        let amount = coupon.amount()?.value() * side;
-                        let payment_date = coupon.payment_date();
-                        let accrual_start = coupon.accrual_start_date();
-                        let accrual_end = coupon.accrual_end_date();
-                        let day_counter = coupon.day_counter()?;
-                        let accrual_period = day_counter.year_fraction(accrual_start, accrual_end);
-                        let fixing = coupon.fixing().map(|f| f.value());
-
-                        cashflows_table.add_cashflow(
-                            payment_date,
-                            CashflowKind::OptionEmbeddedCoupon,
-                            amount,
-                            fixing,
-                            accrual_period,
-                            currency,
-                            None,
-                            None,
-                            leg_index,
-                        );
-                        cashflows_table.set_last_coupon_details(
-                            CouponDetails::new(
-                                accrual_start,
-                                accrual_end,
-                                coupon.notional() * side,
-                                day_counter,
-                            )
-                            .with_floating_rate(
-                                leg.forward_index()
-                                    .unwrap_or_else(|| coupon.market_index())
-                                    .clone(),
-                                coupon.spread().value(),
-                            )
-                            .with_fixing_date(Some(coupon.fixing_date()))
-                            .with_payoff(coupon.payoff_ops().clone()),
-                        );
+                        report_option_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
                     }
-                    CashflowType::Redemption(cashflow) | CashflowType::ConstantAmount(cashflow) => {
-                        let amount = cashflow.amount()?.value() * side;
-                        let payment_date = cashflow.payment_date();
-
+                    CashflowType::Redemption(payment)
+                    | CashflowType::ConstantAmount(payment)
+                    | CashflowType::Disbursement(payment) => {
+                        let (kind, direction) = match cashflow {
+                            CashflowType::Disbursement(_) => (CashflowKind::Disbursement, -1.0),
+                            CashflowType::ConstantAmount(_) => (CashflowKind::ConstantAmount, 1.0),
+                            _ => (CashflowKind::Redemption, 1.0),
+                        };
                         cashflows_table.add_cashflow(
-                            payment_date,
-                            CashflowKind::Redemption,
-                            amount,
+                            payment.payment_date(),
+                            kind,
+                            payment.amount()? * leg.side().sign() * direction,
                             None,
                             0.0,
-                            currency,
-                            None,
-                            None,
-                            leg_index,
-                        );
-                    }
-                    CashflowType::Disbursement(cashflow) => {
-                        let amount = -cashflow.amount()?.value() * side;
-                        let payment_date = cashflow.payment_date();
-
-                        cashflows_table.add_cashflow(
-                            payment_date,
-                            CashflowKind::Disbursement,
-                            amount,
-                            None,
-                            0.0,
-                            currency,
+                            leg.currency(),
                             None,
                             None,
                             leg_index,
                         );
                     }
                     CashflowType::OptionEmbeddedCashflow(_) => {
-                        unimplemented!(
-                            "Cashflow type not supported in cashflows table generation yet"
-                        );
+                        return Err(QSError::NotImplementedErr(format!(
+                            "Unsupported option-embedded payment in leg {leg_index}"
+                        )))
                     }
                 }
             }
         }
-
         Ok(cashflows_table)
     }
+}
+
+fn report_fixed_coupon(
+    cashflows_table: &mut CashflowsTable,
+    leg_index: usize,
+    leg: &Leg<Recorded>,
+    coupon: &crate::instruments::cashflows::fixedratecoupon::FixedRateCoupon<Recorded>,
+) -> Result<()> {
+    let currency = leg.currency();
+    let side = leg.side().sign();
+
+    let amount = coupon.amount()?.value() * side;
+    let payment_date = coupon.payment_date();
+    let accrual_start = coupon.accrual_start_date();
+    let accrual_end = coupon.accrual_end_date();
+    let accrual_period = coupon
+        .rate()
+        .day_counter()
+        .year_fraction(accrual_start, accrual_end);
+
+    cashflows_table.add_cashflow(
+        payment_date,
+        CashflowKind::FixedRateCoupon,
+        amount,
+        None,
+        accrual_period,
+        currency,
+        None,
+        None,
+        leg_index,
+    );
+    cashflows_table.set_last_coupon_details(
+        CouponDetails::new(
+            accrual_start,
+            accrual_end,
+            coupon.notional() * side,
+            coupon.rate().day_counter(),
+        )
+        .with_fixed_rate(coupon.rate().rate().value()),
+    );
+    Ok(())
+}
+
+fn report_floating_coupon(
+    cashflows_table: &mut CashflowsTable,
+    leg_index: usize,
+    leg: &Leg<Recorded>,
+    coupon: &crate::instruments::cashflows::floatingratecoupon::FloatingRateCoupon<Recorded>,
+) -> Result<()> {
+    let currency = leg.currency();
+    let side = leg.side().sign();
+
+    let amount = coupon.amount()?.value() * side;
+    let payment_date = coupon.payment_date();
+    let accrual_start = coupon.accrual_start_date();
+    let accrual_end = coupon.accrual_end_date();
+    let accrual_period = coupon
+        .day_counter()
+        .year_fraction(accrual_start, accrual_end);
+    let fixing = coupon.fixing().map(|f| f.value());
+
+    cashflows_table.add_cashflow(
+        payment_date,
+        CashflowKind::FloatingRateCoupon,
+        amount,
+        fixing,
+        accrual_period,
+        currency,
+        None,
+        None,
+        leg_index,
+    );
+    cashflows_table.set_last_coupon_details(
+        CouponDetails::new(
+            accrual_start,
+            accrual_end,
+            coupon.notional() * side,
+            coupon.day_counter(),
+        )
+        .with_floating_rate(
+            leg.forward_index()
+                .unwrap_or_else(|| coupon.market_index())
+                .clone(),
+            coupon.spread().value(),
+        )
+        .with_fixing_date(
+            coupon
+                .overnight_conventions()
+                .is_none()
+                .then(|| coupon.fixing_date()),
+        )
+        .with_overnight_conventions(coupon.overnight_conventions().cloned()),
+    );
+    Ok(())
+}
+
+fn report_option_coupon(
+    cashflows_table: &mut CashflowsTable,
+    leg_index: usize,
+    leg: &Leg<Recorded>,
+    coupon: &crate::instruments::cashflows::optionembeddedcoupon::OptionEmbeddedCoupon<Recorded>,
+) -> Result<()> {
+    let currency = leg.currency();
+    let side = leg.side().sign();
+
+    let amount = coupon.amount()?.value() * side;
+    let payment_date = coupon.payment_date();
+    let accrual_start = coupon.accrual_start_date();
+    let accrual_end = coupon.accrual_end_date();
+    let day_counter = coupon.day_counter()?;
+    let accrual_period = day_counter.year_fraction(accrual_start, accrual_end);
+    let fixing = coupon.fixing().map(|f| f.value());
+
+    cashflows_table.add_cashflow(
+        payment_date,
+        CashflowKind::OptionEmbeddedCoupon,
+        amount,
+        fixing,
+        accrual_period,
+        currency,
+        None,
+        None,
+        leg_index,
+    );
+    cashflows_table.set_last_coupon_details(
+        CouponDetails::new(
+            accrual_start,
+            accrual_end,
+            coupon.notional() * side,
+            day_counter,
+        )
+        .with_floating_rate(
+            leg.forward_index()
+                .unwrap_or_else(|| coupon.market_index())
+                .clone(),
+            coupon.spread().value(),
+        )
+        .with_fixing_date(Some(coupon.fixing_date()))
+        .with_payoff(coupon.payoff_ops().clone()),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -555,6 +579,8 @@ mod tests {
             let mut state = MockState { legs: vec![leg] };
             let table = MockHandler.handle_cashflows(&MockTrade, &mut state)?;
             assert_eq!(table.amounts().len(), expected_receipts.len());
+            assert_eq!(table.cashflow_types()[5], CashflowKind::ConstantAmount);
+            assert_eq!(table.cashflow_types()[7], CashflowKind::ConstantAmount);
             for (amount, receipt) in table.amounts().iter().zip(expected_receipts) {
                 assert!((amount - receipt * side.sign()).abs() < 1e-10);
             }
@@ -618,6 +644,32 @@ mod tests {
             table.amounts()[0] < 0.0,
             "A positive-rate coupon on a pay leg should be negative"
         );
+    }
+
+    #[test]
+    fn unsupported_payment_returns_a_reporting_error() {
+        use crate::instruments::cashflows::optionembeddedcashflow::OptionEmbeddedCashflow;
+        let payment =
+            OptionEmbeddedCashflow::new(PayoffOps::Index, MarketIndex::SOFR, Recorded::one());
+        let leg = Leg::new(
+            0,
+            vec![CashflowType::OptionEmbeddedCashflow(payment)],
+            Currency::USD,
+            None,
+            None,
+            None,
+            None,
+            Side::LongReceive,
+            false,
+            AssetClass::InterestRate,
+            Date::new(2026, 1, 1),
+            Date::new(2027, 1, 1),
+        );
+        let mut state = MockState { legs: vec![leg] };
+        assert!(matches!(
+            MockHandler.handle_cashflows(&MockTrade, &mut state),
+            Err(QSError::NotImplementedErr(_))
+        ));
     }
 
     #[test]
@@ -980,6 +1032,29 @@ mod tests {
         let value = accrued_amount(&legs, None, start, end)?;
         assert!((value + 1_000.0 * 0.05 * 31.0 / 360.0).abs() < 1e-12);
         Ok(())
+    }
+
+    #[test]
+    fn dispatch_preserves_order_and_target_identity() {
+        let requests = [
+            Request::Sensitivities,
+            Request::FairRate(1),
+            Request::Value,
+            Request::Sensitivities,
+            Request::FairRate(1),
+            Request::FairRate(0),
+        ];
+        assert_eq!(
+            Request::distinct(&requests).copied().collect::<Vec<_>>(),
+            [
+                Request::Sensitivities,
+                Request::FairRate(1),
+                Request::Value,
+                Request::FairRate(0)
+            ]
+        );
+        assert!(Request::validate(&requests[..5]).is_ok());
+        assert!(Request::validate(&requests).is_err());
     }
 
     #[test]

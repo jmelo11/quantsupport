@@ -208,10 +208,10 @@ impl HandleSensitivities<EquityForwardTrade, EquityForwardState> for EquityForwa
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -274,7 +274,7 @@ impl Pricer for EquityForwardPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
+        for request in Request::distinct(requests) {
             match request {
                 Request::Value => {
                     let price = self.handle_value(trade, &mut state)?;

@@ -239,10 +239,10 @@ impl HandleSensitivities<CdsTrade, CdsState> for CdsPricer {
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -287,7 +287,7 @@ impl Pricer for CdsPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
+        for request in Request::distinct(requests) {
             match request {
                 Request::Value => {
                     let price = self.handle_value(trade, &mut state)?;
@@ -404,7 +404,8 @@ mod tests {
             .iter()
             .map(|d| Recorded::scalar((-rate * DC.year_fraction(ref_date, *d)).exp()))
             .collect();
-        DiscountTermStructure::<Recorded>::new(dates, dfs, DC, Interpolator::LogLinear, true)
+        DiscountTermStructure::<Recorded>::new(dates, dfs, DC, Interpolator::LogLinear, true)?
+            .with_pillar_labels((0..=120).map(|month| format!("{rate}.{month}M")).collect())
     }
 
     /// Provider with a flat `r` discount curve and a flat `λ` hazard curve.
@@ -455,6 +456,44 @@ mod tests {
             DC,
         )?;
         Ok(CdsTrade::new(cds, ref_date, notional, side))
+    }
+
+    #[test]
+    fn repeated_credit_risk_does_not_repeat_the_reverse_pass() -> Result<()> {
+        let date = Date::new(2025, 1, 2);
+        let provider = flat_provider(date, 0.03, 0.05)?;
+        let pricer = CdsPricer::new();
+        let risk = |notional, requests: &[Request]| -> Result<Vec<f64>> {
+            let trade = make_trade(date, 5, 0.02, 0.4, Side::LongReceive, notional)?;
+            let result = pricer.evaluate(&trade, requests, &provider)?;
+            Ok(result
+                .sensitivities()
+                .ok_or_else(|| QSError::UnexpectedErr("missing CDS risk".into()))?
+                .exposure()
+                .to_vec())
+        };
+        let single = risk(250_000.0, &[Request::Sensitivities])?;
+        assert!(single.iter().any(|value| value.abs() > 0.01));
+        for requests in [
+            [
+                Request::Value,
+                Request::Sensitivities,
+                Request::Sensitivities,
+            ],
+            [
+                Request::Sensitivities,
+                Request::Value,
+                Request::Sensitivities,
+            ],
+        ] {
+            assert_eq!(risk(250_000.0, &requests)?, single);
+        }
+        let doubled = risk(500_000.0, &[Request::Sensitivities])?;
+        assert_eq!(
+            doubled,
+            single.iter().map(|value| 2.0 * value).collect::<Vec<_>>()
+        );
+        Ok(())
     }
 
     /// Benchmarks the discretized legs against the continuous-time closed
