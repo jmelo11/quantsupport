@@ -1,7 +1,7 @@
 //! Radix-2 Cooley–Tukey fast Fourier transform (forward DFT).
 //!
 //! The transform updates the real and imaginary parts of each
-//! [`Complex<T>`](num_complex::Complex) in place using the
+//! [complex sample](crate::math::fft::Complex) in place using the
 //! [scalar operations](crate::ad::scalar::Scalar) of `T`. The length must be a power of two.
 //! Empty and single-element slices remain unchanged.
 //!
@@ -22,10 +22,10 @@
 use crate::ad::scalar::Scalar;
 use crate::utils::errors::{QSError, Result};
 
-/// Minimal complex number that only requires [`Scalar`].
+/// Real and imaginary components of a Fourier sample.
 ///
-/// Unlike `num_complex::Complex<T>`, this does not require `T: Num`, which
-/// makes it compatible with expression-template AD types like `Recorded`.
+/// Both components use the same [`Scalar`] type. Use `f64` for numerical
+/// values or `Recorded` to differentiate through the transform.
 #[derive(Clone, Copy, Debug)]
 pub struct Complex<T> {
     /// Real part.

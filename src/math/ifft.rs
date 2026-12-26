@@ -2,7 +2,7 @@
 //!
 //! The inverse transform recovers the original samples from their Fourier
 //! coefficients and divides each result by the sample count. It updates the
-//! [complex numbers](num_complex::Complex) in place. The number of samples
+//! [complex numbers](crate::math::fft::Complex) in place. The number of samples
 //! must be a power of two. Empty and single-element slices remain unchanged.
 //!
 //! # Example
@@ -14,7 +14,10 @@
 //! let mut samples = [Complex::new(0.0, 0.0); 4];
 //! samples[0] = Complex::new(8.0, 0.0);
 //! ifft(&mut samples)?;
-//! assert_eq!(samples, [Complex::new(2.0, 0.0); 4]);
+//! for sample in samples {
+//!     assert!((sample.re - 2.0_f64).abs() < 1e-12);
+//!     assert!(sample.im.abs() < 1e-12);
+//! }
 //! # Ok::<(), quantsupport::prelude::QSError>(())
 //! ```
 
