@@ -141,8 +141,9 @@ impl<'a> LgmRateModel<'a, f64> {
     /// piecewise-constant sigma schedule is transferred to the LGM model.
     /// Market Black or normal volatilities define instrument-price calibration
     /// targets, and calibration solves the corresponding LGM sigma values.
-    /// The shared calibrator fits constant sigma separately for each instrument;
-    /// the transferred schedule is not a joint forward-sigma bootstrap.
+    /// Each constant-volatility fit determines a target variance at expiry.
+    /// The calibrator subtracts the variance carried from the previous expiry
+    /// and checks that the resulting interval schedule reprices the basket.
     ///
     /// # Arguments
     ///

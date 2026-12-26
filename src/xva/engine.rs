@@ -711,21 +711,6 @@ impl XvaEngine {
     ) -> Result<(CurveSnapshot, LgmResolvedParams)> {
         let snapshot = Self::snapshot_curve_data(store, &mc.market_index)?;
 
-        // Resolve the short-rate sigma schedule: calibrate against the
-        // constructed vol surface/cube when calibrated parameters are
-        // configured, otherwise use the fixed sigma. Calibrated models
-        // also retain the vol-quote pillars and the IFT sensitivities
-        // `d(sigma_i)/d(vol_i)` so the AAD pass can report XVA
-        // sensitivities to the market vol quotes.
-        let (sigma_schedule, vol_pillars) = Self::resolve_sigma_schedule(
-            store,
-            selector,
-            level,
-            mc,
-            &snapshot.dates,
-            &snapshot.discount_factors,
-            snapshot.day_counter,
-        )?;
         let lambda = mc.lambda.ok_or_else(|| {
             QSError::InvalidValueErr(format!(
                 "LgmModelConfig for {} must set `lambda` (or use `driver`)",
@@ -733,12 +718,20 @@ impl XvaEngine {
             ))
         })?;
 
+        let source = mc.parameter_source.as_ref().ok_or_else(|| {
+            QSError::InvalidValueErr(format!(
+                "LgmModelConfig for {} must set `parameter_source`",
+                mc.market_index
+            ))
+        })?;
+        let (sigma_schedule, volatility_risk) =
+            Self::resolve_sigma_schedule(store, selector, level, source, lambda, &snapshot)?;
         Ok((
             snapshot,
             LgmResolvedParams {
                 lambda,
                 sigma_schedule,
-                vol_pillars,
+                volatility_risk,
                 driver: None,
             },
         ))
@@ -781,7 +774,7 @@ impl XvaEngine {
             LgmResolvedParams {
                 lambda: driver_params.lambda,
                 sigma_schedule: driver_params.sigma_schedule.clone(),
-                vol_pillars: None,
+                volatility_risk: None,
                 driver: Some(driver),
             },
         ))
@@ -827,71 +820,47 @@ impl XvaEngine {
         })
     }
 
-    /// Resolves an LGM model config into a piecewise-constant sigma schedule
-    /// plus, for calibrated models, the vol-quote pillars carrying the
-    /// calibration IFT sensitivities `d(sigma_i)/d(vol_i)`.
-    ///
-    /// # Errors
-    /// Returns an error if `parameter_source` is missing or calibration
-    /// fails.
+    /// Keep the full calibration Jacobian so a quote can affect several intervals.
     fn resolve_sigma_schedule(
         store: &ConstructedElementStore,
         selector: &impl QuoteSelector,
         level: Level,
-        mc: &LgmModelConfig,
-        dates: &[Date],
-        dfs: &[f64],
-        dc: DayCounter,
+        source: &GaussianRateParameterSource,
+        lambda: f64,
+        snapshot: &CurveSnapshot,
     ) -> Result<SigmaResolution> {
-        let Some(parameter_source) = &mc.parameter_source else {
-            return Err(QSError::InvalidValueErr(format!(
-                "LgmModelConfig for {} must set `parameter_source`",
-                mc.market_index
-            )));
+        let calibration = match source {
+            ParameterSource::Fixed(fixed) => {
+                fixed.validate()?;
+                return Ok((vec![(0.0, fixed.sigma)], None));
+            }
+            ParameterSource::Calibrated(calibration) => calibration,
         };
-        let curve_f64 = DiscountTermStructure::<f64>::new(
-            dates.to_vec(),
-            dfs.to_vec(),
-            dc,
+        let curve = DiscountTermStructure::<f64>::new(
+            snapshot.dates.clone(),
+            snapshot.discount_factors.clone(),
+            snapshot.day_counter,
             Interpolator::LogLinear,
             true,
         )?;
-        match parameter_source {
-            ParameterSource::Fixed(fixed) => {
-                fixed.validate()?;
-                Ok((vec![(0.0, fixed.sigma)], None))
-            }
-            ParameterSource::Calibrated(calibration) => {
-                let lambda = mc.lambda.ok_or_else(|| {
-                    QSError::InvalidValueErr(format!(
-                        "LgmModelConfig for {} must set `lambda` to calibrate",
-                        mc.market_index
-                    ))
-                })?;
-                let mut hw = HullWhite::new(lambda, &curve_f64);
-                hw.calibrate_with_configuration(calibration, store, selector, &curve_f64, level)?;
-                let vol_func = hw.vol_func().ok_or_else(|| {
-                    QSError::UnexpectedErr("Calibration produced no vol function".into())
-                })?;
-                let schedule: Vec<(f64, f64)> = vol_func.iter().copied().collect();
-                let vol_pillars = match (vol_func.ift_sensitivities(), hw.calibration_quality()) {
-                    (Some(ift), Some(quality)) => Some(
-                        quality
-                            .records
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| VolPillar {
-                                label: r.identifier.clone(),
-                                market_vol: r.market_vol,
-                                dsigma_dvol: ift[i][i],
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                };
-                Ok((schedule, vol_pillars))
-            }
-        }
+        let mut model = HullWhite::new(lambda, &curve);
+        model.calibrate_with_configuration(calibration, store, selector, &curve, level)?;
+        let volatility = model.vol_func().ok_or_else(|| {
+            QSError::UnexpectedErr("Calibration produced no volatility schedule".into())
+        })?;
+        let quality = model.calibration_quality().ok_or_else(|| {
+            QSError::UnexpectedErr("Missing Hull-White calibration records".into())
+        })?;
+        let jacobian = volatility.ift_sensitivities().ok_or_else(|| {
+            QSError::UnexpectedErr("Missing Hull-White volatility sensitivities".into())
+        })?;
+        let quotes = quality
+            .records
+            .into_iter()
+            .map(|record| (record.identifier, record.market_vol))
+            .collect();
+        let risk = VolatilityRisk::new(volatility.len(), quotes, jacobian.clone())?;
+        Ok((volatility.iter().copied().collect(), Some(risk)))
     }
 
     /// Keep simulation coordinates separate from the calibration inputs.
@@ -1132,60 +1101,76 @@ impl CreditCurveSnapshot {
     }
 }
 
-/// Resolved sigma schedule plus optional calibrated vol-quote pillars.
-type SigmaResolution = (Vec<(f64, f64)>, Option<Vec<VolPillar>>);
+type SigmaResolution = (Vec<(f64, f64)>, Option<VolatilityRisk>);
 
-/// Resolved LGM parameters: mean reversion plus a (possibly calibrated)
-/// piecewise-constant sigma schedule.
+/// The Jacobian has one row per volatility interval and one column per market input.
+#[derive(Clone)]
+struct VolatilityRisk {
+    quotes: Vec<(String, f64)>,
+    jacobian: Vec<Vec<f64>>,
+}
+
+impl VolatilityRisk {
+    fn new(intervals: usize, quotes: Vec<(String, f64)>, jacobian: Vec<Vec<f64>>) -> Result<Self> {
+        if quotes.is_empty()
+            || jacobian.len() != intervals
+            || jacobian.iter().any(|row| row.len() != quotes.len())
+        {
+            return Err(QSError::InvalidValueErr(
+                "XVA needs one volatility sensitivity row per interval and one column per quote"
+                    .into(),
+            ));
+        }
+        if jacobian.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(QSError::InvalidValueErr(
+                "Non-finite XVA volatility sensitivity".into(),
+            ));
+        }
+        Ok(Self { quotes, jacobian })
+    }
+}
+
+/// Resolved LGM mean reversion and piecewise-constant short-rate volatilities.
 #[derive(Clone)]
 struct LgmResolvedParams {
     lambda: f64,
     sigma_schedule: Vec<(f64, f64)>,
-    /// Vol-quote pillars aligned with `sigma_schedule` (calibrated models
-    /// only): quote label, market vol, and IFT sensitivity `d(sigma)/d(vol)`.
-    vol_pillars: Option<Vec<VolPillar>>,
-    /// Set for derived curves: the rate model whose simulated factor and
-    /// parameters drive this curve (deterministic-basis reconstruction).
+    volatility_risk: Option<VolatilityRisk>,
+    /// A derived curve shares its driver's rate factor and recorded schedule.
     driver: Option<MarketIndex>,
 }
 
 impl LgmResolvedParams {
-    /// Links each calibrated sigma to the volatility quote used to fit it.
-    ///
-    /// The local approximation `sigma = sigma_0 + (dsigma/dvol) * (vol - vol_0)`
-    /// preserves the calibrated value and its first derivative.
+    /// Each quote enters the recording once. Its change is zero at calibration,
+    /// so adding the first-order response preserves the fitted volatility.
     fn recorded_schedule(&self, all_leaves: &mut Vec<(String, Recorded)>) -> Vec<(f64, Recorded)> {
-        self.vol_pillars.as_ref().map_or_else(
-            || {
-                self.sigma_schedule
-                    .iter()
-                    .map(|&(t, s)| (t, Recorded::scalar(s)))
-                    .collect()
-            },
-            |pillars| {
-                self.sigma_schedule
-                    .iter()
-                    .zip(pillars)
-                    .map(|(&(t, s), vp)| {
-                        let leaf = Recorded::new(vp.market_vol);
-                        all_leaves.push((vp.label.clone(), leaf));
-                        let delta: Recorded = leaf - Recorded::scalar(vp.market_vol);
-                        let sigma: Recorded =
-                            Recorded::scalar(s) + Recorded::scalar(vp.dsigma_dvol) * delta;
-                        (t, sigma)
-                    })
-                    .collect()
-            },
-        )
-    }
-}
+        let mut schedule: Vec<_> = self
+            .sigma_schedule
+            .iter()
+            .map(|&(start, sigma)| (start, Recorded::scalar(sigma)))
+            .collect();
+        let Some(risk) = &self.volatility_risk else {
+            return schedule;
+        };
+        let changes: Vec<_> = risk
+            .quotes
+            .iter()
+            .map(|(label, value)| {
+                let quote = Recorded::new(*value);
+                all_leaves.push((label.clone(), quote));
+                quote - Recorded::scalar(*value)
+            })
+            .collect();
 
-/// One calibrated sigma pillar traced back to its market vol quote.
-#[derive(Clone)]
-struct VolPillar {
-    label: String,
-    market_vol: f64,
-    dsigma_dvol: f64,
+        for ((_, sigma), row) in schedule.iter_mut().zip(&risk.jacobian) {
+            for (&change, &slope) in changes.iter().zip(row) {
+                if slope != 0.0 {
+                    *sigma += change * slope;
+                }
+            }
+        }
+        schedule
+    }
 }
 
 impl CurveSnapshot {
@@ -1759,6 +1744,89 @@ mod preparation_tests {
         assert!(snapshot
             .project_cs01("set", Currency::USD, &derivatives)
             .is_err());
+        Ok(())
+    }
+
+    /// One Black quote per expiry. A higher first target leaves less variance
+    /// for the second interval, even when the second quote stays fixed.
+    #[test]
+    fn interval_risk_matches_recalibrating_each_caplet_quote() -> crate::TestResult {
+        use crate::ad::recording::{Recording, RecordingScope};
+
+        let labels = ["6M", "1Y", "18M"].map(|expiry| {
+            format!("CapletFloorlet_USD_SOFR_3M_{expiry}_Absolute_0.035_Straddle_Black")
+        });
+        let calibrate = |volatilities: [f64; 3]| -> crate::TestResult<LgmResolvedParams> {
+            let (_, _, context) = fixture(false, 0.94)?;
+            let mut quotes = QuoteStore::new(context.quote_store().reference_date());
+            for (label, volatility) in labels.iter().zip(volatilities) {
+                quotes.add_quote(Quote::new(
+                    label.parse()?,
+                    QuoteLevels::with_mid(volatility),
+                ));
+            }
+            let surface = VolatilitySurfaceConfiguration::new(
+                MarketIndex::SOFR,
+                VolatilityType::Black,
+                SmileType::Strike,
+                labels.to_vec(),
+            );
+            let mut store = context.constructed_elements().clone();
+            *store.volatility_surfaces_mut() =
+                VolatilitySurfaceBuilder::new(vec![surface]).build(&quotes, Level::Mid)?;
+            let calibration = ModelCalibrationConfiguration::new(CalibrationSource::Surface {
+                market_index: MarketIndex::SOFR,
+            });
+            let config = LgmModelConfig {
+                market_index: MarketIndex::SOFR,
+                lambda: Some(0.1),
+                driver: None,
+                parameter_source: Some(ParameterSource::Calibrated(calibration)),
+            };
+            let (_, parameters) =
+                XvaEngine::snapshot_model_curve(&store, &quotes, Level::Mid, &config)?;
+            Ok(parameters)
+        };
+
+        let market = [0.21, 0.26, 0.25];
+        let base = calibrate(market)?;
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let mut quotes = Vec::new();
+        let schedule = base.recorded_schedule(&mut quotes);
+        assert_eq!(schedule.len(), 3);
+        assert_eq!(quotes.len(), labels.len());
+        for ((time, sigma), expected) in schedule.iter().zip(&base.sigma_schedule) {
+            assert_eq!((*time, sigma.value()), *expected);
+        }
+        let inputs: Vec<_> = quotes.iter().map(|(_, quote)| *quote).collect();
+        let outputs: Vec<_> = schedule.iter().map(|(_, sigma)| *sigma).collect();
+        let risk = Recorded::jacobian(&inputs, &outputs)?;
+        Recording::stop();
+
+        let bump = 1e-5;
+        for (column, (label, _)) in quotes.iter().enumerate() {
+            let pillar = labels
+                .iter()
+                .position(|id| id == label)
+                .ok_or("unexpected quote")?;
+            let mut up = market;
+            let mut down = market;
+            up[pillar] += bump;
+            down[pillar] -= bump;
+            let higher = calibrate(up)?;
+            let lower = calibrate(down)?;
+            for (interval, derivatives) in risk.iter().enumerate() {
+                let difference = (higher.sigma_schedule[interval].1
+                    - lower.sigma_schedule[interval].1)
+                    / (2.0 * bump);
+                let actual = derivatives[column];
+                assert!(
+                    (actual - difference).abs() < 5e-5,
+                    "{label}, interval {interval}: recorded {actual}, recalibrated {difference}"
+                );
+            }
+        }
         Ok(())
     }
 
