@@ -416,8 +416,8 @@ where
     }
 
     /// Splits a fixed-rate leg into equal payments of principal plus interest.
-    /// Interest accrues on the remaining balance using each period's actual
-    /// dates. The last payment retires the outstanding principal.
+    /// Each coupon pays simple interest on the outstanding principal using
+    /// the rate's day-count convention. The final payment retires the balance.
     #[must_use]
     pub const fn equal_payments(mut self) -> Self {
         self.structure = Some(PaymentStructure::EqualPayments);
@@ -644,11 +644,13 @@ fn calculate_equal_payment_redemptions<T: Scalar>(
     rate: InterestRate<T>,
     notional: f64,
 ) -> Result<Vec<f64>> {
-    let coupon_rate =
-        InterestRate::from_rate_definition(rate.rate().value(), rate.rate_definition());
+    // FixedRateCoupon pays simple interest on the outstanding balance.
+    // Use the same accrual fraction for both the payment and its interest component.
+    let coupon_rate = rate.rate().value();
+    let day_counter = rate.day_counter();
     let period_rates = dates
         .windows(2)
-        .map(|period| coupon_rate.compound_factor(period[0], period[1]) - 1.0);
+        .map(|period| coupon_rate * day_counter.year_fraction(period[0], period[1]));
     let payment = level_installment(notional, 0.0, period_rates.clone())?;
     let mut balance = notional;
     let mut redemptions = Vec::with_capacity(period_rates.len());
@@ -1631,6 +1633,36 @@ mod tests {
             assert!((coupon - interest).abs() < 1e-6);
             assert!((repayment - principal).abs() < 1e-6);
             assert!((coupon + repayment - 51_910.663_132).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn level_payments_use_the_same_simple_accrual_as_fixed_coupons() -> Result<()> {
+        // FixedRateCoupon pays the stated rate times the accrual fraction,
+        // even if the rate definition specifies compounding for discounting.
+        for compounding in [Compounding::Compounded, Compounding::Continuous] {
+            let rate = InterestRate::new(
+                Recorded::new(0.05),
+                compounding,
+                Frequency::Annual,
+                DayCounter::Actual365,
+            );
+            let leg = fixed_leg()
+                .with_rate(rate)
+                .equal_payments()
+                .with_payment_frequency(Frequency::Semiannual)
+                .build()?;
+            let flows = payments(&leg)?;
+            assert_eq!(flows.principal.len(), 2);
+            assert_eq!(flows.interest.len(), 2);
+            let first_payment = flows.interest[0].1 + flows.principal[0].1;
+            let last_payment = flows.interest[1].1 + flows.principal[1].1;
+            assert!(
+                (first_payment - last_payment).abs() < 1e-8,
+                "{compounding:?}: {first_payment} and {last_payment}"
+            );
+            assert!((flows.principal[0].1 + flows.principal[1].1 - PRINCIPAL_USD).abs() < 1e-8);
         }
         Ok(())
     }
