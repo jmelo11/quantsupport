@@ -739,7 +739,10 @@ impl LinearCoupon<Recorded> for FloatingRateCoupon<Recorded> {
 }
 
 impl From<FloatingRateCoupon<f64>> for FloatingRateCoupon<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Records the spread and any available index fixing as separate rates.
+    /// A spread of `0.0025` adds 25 basis points to the fixing. The conversion
+    /// preserves notional, index, day count, overnight conventions and all
+    /// fixing, accrual and payment dates.
     fn from(value: FloatingRateCoupon<f64>) -> Self {
         let fixing = value.fixing();
         let mut coupon = Self::new(
@@ -762,7 +765,9 @@ impl From<FloatingRateCoupon<f64>> for FloatingRateCoupon<Recorded> {
 
 #[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
 impl From<FloatingRateCoupon<Recorded>> for FloatingRateCoupon<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the decimal spread and optional fixing without derivatives.
+    /// An unset fixing remains unset. The notional, index, day count, overnight
+    /// conventions and fixing, accrual and payment dates remain unchanged.
     fn from(value: FloatingRateCoupon<Recorded>) -> Self {
         let fixing = value.fixing();
         let mut coupon = Self::new(
