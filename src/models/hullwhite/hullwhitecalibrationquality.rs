@@ -1,6 +1,10 @@
 use crate::time::period::Period;
 
 /// Per-expiry calibration diagnostics.
+///
+/// All prices and residuals are per unit
+/// of notional. The independent fit targets the market price, while the
+/// assembled schedule can produce a different price for the same instrument.
 #[derive(Clone, Debug)]
 pub struct HullWhiteCalibrationRecord {
     /// Quote identifier used for calibration.
@@ -16,9 +20,12 @@ pub struct HullWhiteCalibrationRecord {
     pub market_vol: f64,
     /// Target price derived from market vol.
     pub market_price: f64,
-    /// Instrument price at its independently calibrated constant sigma,
-    /// not a repricing under the assembled piecewise schedule.
+    /// Instrument price at its independently calibrated constant sigma.
     pub model_price: f64,
+    /// Instrument price using the assembled schedule's variance up to expiry.
+    pub schedule_price: f64,
+    /// Signed repricing error, equal to `schedule_price - market_price`.
+    pub schedule_residual: f64,
     /// Calibrated HW short-rate volatility.
     pub calibrated_sigma: f64,
     /// Forward rate at the expiry.

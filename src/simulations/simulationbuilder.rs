@@ -10,9 +10,8 @@
 //!
 //! Curves and model paths are evaluated with `f64` using seeded pseudorandom
 //! normal draws. Stored AD wrappers do not retain path-generation sensitivities.
-//! Dates exclude the reference date. For Brownian motion, the constant drift
-//! rate is the continuously compounded curve rate to the simulation horizon,
-//! not a time-varying curve drift.
+//! Dates exclude the reference date. For Brownian motion, deterministic
+//! carry is applied from the initial discount curve at each observation date.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -66,6 +65,15 @@ impl SimulationBuilder {
         fixing_store: &FixingStore,
         level: Level,
     ) -> Result<HashMap<MarketIndex, MonteCarloSimulationElement>> {
+        let mut indices = std::collections::HashSet::new();
+        for spec in &self.specs {
+            let index = spec.market_index();
+            if !indices.insert(index) {
+                return Err(QSError::InvalidValueErr(format!(
+                    "Duplicate simulation configuration for {index}"
+                )));
+            }
+        }
         let mut simulations = HashMap::new();
         for spec in &self.specs {
             let element = Self::build_one(spec, store, selector, fixing_store, level)?;
@@ -142,8 +150,7 @@ impl SimulationBuilder {
                 dividend_rate,
             } => {
                 let spot = fixing_store.fixing(&index, reference_date)?;
-                let t_end = times.last().copied().unwrap_or(1.0);
-                let rate = -curve.discount_factor_from_time(t_end)?.ln() / t_end;
+
                 let vol_func: Box<dyn TimeDependentVolatility<f64>> = match parameter_source {
                     ParameterSource::Fixed(fixed) => {
                         fixed.validate()?;
@@ -158,8 +165,20 @@ impl SimulationBuilder {
                         )?)
                     }
                 };
-                let bm = BrownianMotion::new(spot, rate, vol_func, *dividend_rate);
-                generate_paths(&bm, &times, spec.n_paths(), spec.seed())?
+                // The cumulative product of the step carry ratios D(t_i)/D(t_{i+1})
+                // telescopes to 1/D(t). Compute these factors once for the grid.
+                let discounts = dates
+                    .iter()
+                    .map(|date| curve.discount_factor(*date))
+                    .collect::<Result<Vec<_>>>()?;
+                let model = BrownianMotion::new(spot, 0.0, vol_func, *dividend_rate);
+                let mut scenarios = generate_paths(&model, &times, spec.n_paths(), spec.seed())?;
+                for path in &mut scenarios {
+                    for (level, discount) in path.iter_mut().zip(&discounts) {
+                        *level /= discount;
+                    }
+                }
+                scenarios
             }
             ModelConfiguration::Lgm { .. } => {
                 let lgm =
@@ -290,6 +309,64 @@ mod tests {
         ModelCalibrationConfiguration::new(CalibrationSource::Surface {
             market_index: index.clone(),
         })
+    }
+
+    #[test]
+    fn equity_carry_uses_each_grid_date_and_rejects_competing_horizons() -> Result<()> {
+        let index = MarketIndex::Equity("SPX".into());
+        let today = reference_date();
+        let dates = vec![
+            today,
+            today + Period::new(1, TimeUnit::Years),
+            today + Period::new(2, TimeUnit::Years),
+        ];
+        let curve = DiscountTermStructure::<Recorded>::new(
+            dates,
+            vec![Recorded::new(1.0), Recorded::new(0.95), Recorded::new(0.86)],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            true,
+        )?;
+        let mut store = ConstructedElementStore::default();
+        store.discount_curves_mut().insert(
+            index.clone(),
+            DiscountCurveElement::new(index.clone(), Rc::new(RefCell::new(curve))),
+        );
+        let mut fixings = FixingStore::default();
+        fixings.add_fixing(&index, today, 100.0);
+        let configuration = |years| {
+            SimulationConfiguration::new(
+                index.clone(),
+                ModelConfiguration::BrownianMotion {
+                    parameter_source: ParameterSource::Fixed(LognormalModelParameters::new(0.0)),
+                    dividend_rate: None,
+                },
+                1,
+                42,
+                Period::new(years, TimeUnit::Years),
+                Frequency::Annual,
+            )
+        };
+        let simulate = |configs| {
+            SimulationBuilder::new(configs).build(
+                &store,
+                &QuoteStore::new(today),
+                &fixings,
+                Level::Mid,
+            )
+        };
+        for years in [1, 2] {
+            let simulations = simulate(vec![configuration(years)])?;
+            let simulation = simulations[&index].simulation().borrow();
+            assert!((simulation.path()[0][0].value() - 100.0 / 0.95).abs() < 1e-10);
+            if years == 2 {
+                assert!((simulation.path()[0][1].value() - 100.0 / 0.86).abs() < 1e-10);
+            }
+            assert!(
+                matches!(simulate(vec![configuration(years),configuration(3-years)]),Err(QSError::InvalidValueErr(message)) if message.contains("Duplicate"))
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -43,8 +43,11 @@ S_{t+\Delta}=S_t\exp\left[
 - Calibrated term-volatility stripping matches total variance at the chosen
   expiries, but does not change this stepping rule.
 - Spot is the fixing on the reference date.
-- The rate \\(r\\) comes from the discount factor at the final date. The equity
-  carry is therefore constant over time, even if the curve is not flat.
+- Each step uses the initial discount curve through
+  \\(\exp(r\Delta)=D(0,t)/D(0,t+\Delta)\\). The implementation divides
+  each zero-rate simulated level by its own discount factor. With zero
+  dividends and volatility, the level at one year is \\(S_0/D(0,1)\\)
+  regardless of the path horizon.
 
 ## Hull–White representation
 

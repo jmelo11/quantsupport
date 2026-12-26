@@ -4,7 +4,10 @@ use crate::{
         calibrationpricer::CalibrationInstrumentPricer, calibrationprocess::CalibrationProcess,
     },
     core::marketdatahandling::constructedelementstore::ConstructedElementStore,
-    math::solvers::{bisection::Bisection, solvertraits::ContFunc},
+    math::solvers::{
+        bisection::Bisection,
+        solvertraits::{ContFunc, SolutionStatus},
+    },
     models::{
         montecarloengine::TimeDependentVolatility,
         utils::{bachelier_call, black_call, swap_annuity_from_curve},
@@ -26,6 +29,7 @@ use crate::{
 use super::{
     hullwhitecalibrationquality::{HullWhiteCalibrationQuality, HullWhiteCalibrationRecord},
     hullwhitemodel::HullWhite,
+    parameters::hull_white_piecewise_variance,
 };
 
 /// Piecewise-constant time-dependent volatility for the Hull-White model.
@@ -353,15 +357,103 @@ struct HwCalibrationObjective<'a, 'b> {
     curve: &'a dyn InterestRatesTermStructure<f64>,
 }
 
-impl ContFunc<f64> for HwCalibrationObjective<'_, '_> {
-    fn call(&self, sigma: &f64) -> Result<f64> {
-        let pricer = HullWhiteCalibration {
+impl<'a, 'b> HwCalibrationObjective<'a, 'b> {
+    const fn pricer(&self, sigma: f64) -> HullWhiteCalibration<'a, 'b> {
+        HullWhiteCalibration {
             hw: self.hw,
-            sigma: *sigma,
+            sigma,
             reference_date: self.reference_date,
             day_counter: self.day_counter,
             curve: self.curve,
-        };
+        }
+    }
+
+    fn solve_sigma(&self) -> Result<f64> {
+        let solver = Bisection::<Self>::new(1e-8, 2.0, 200);
+        let solution = solver.solve(self)?;
+        if !matches!(solution.status, SolutionStatus::Converged)
+            || !solution.x.is_finite()
+            || !solution.f.is_finite()
+        {
+            return Err(QSError::SolverErr(format!(
+                "Hull-White sigma fit failed for {} at volatility {} (residual {})",
+                self.instrument.pillar_label(),
+                self.market_vol,
+                solution.f
+            )));
+        }
+        Ok(solution.x)
+    }
+
+    // All bond options in a caplet or a Jamshidian decomposition share
+    // one expiry. Match the OU variance at that time to reuse the
+    // constant-sigma formulas with the entire schedule.
+    fn schedule_price(&self, schedule: &[(f64, f64)], expiry_time: f64) -> Result<f64> {
+        let alpha = self.hw.alpha();
+        let variance = hull_white_piecewise_variance(alpha, schedule, 0.0, expiry_time);
+        let unit_variance = hull_white_piecewise_variance(alpha, &[(0.0, 1.0)], 0.0, expiry_time);
+        let effective_sigma = (variance / unit_variance).sqrt();
+        if !effective_sigma.is_finite() || effective_sigma <= 0.0 {
+            return Err(QSError::InvalidValueErr(format!(
+                "Invalid Hull-White schedule variance for {}",
+                self.instrument.pillar_label()
+            )));
+        }
+        let price = self.pricer(effective_sigma).price(self.instrument)?;
+        if !price.is_finite() {
+            return Err(QSError::InvalidValueErr(format!(
+                "Invalid Hull-White schedule price for {}",
+                self.instrument.pillar_label()
+            )));
+        }
+        Ok(price)
+    }
+
+    fn calibration_record(
+        &self,
+        calibrated_sigma: f64,
+        schedule: &[(f64, f64)],
+    ) -> Result<HullWhiteCalibrationRecord> {
+        let (expiry_time, end_time, forward_rate, effective_strike, _) =
+            extract_calibration_params(
+                self.instrument,
+                self.reference_date,
+                self.day_counter,
+                self.curve,
+            )?;
+        let pricer = self.pricer(calibrated_sigma);
+        let model_price = pricer.price(self.instrument)?;
+        let market_price = pricer.market_price(self.instrument, self.market_vol)?;
+
+        let schedule_price = self.schedule_price(schedule, expiry_time)?;
+
+        Ok(HullWhiteCalibrationRecord {
+            identifier: self.instrument.pillar_label(),
+            expiry: self
+                .instrument
+                .quote()
+                .details()
+                .option_expiry()
+                .ok_or_else(|| {
+                    QSError::ValueNotSetErr("Missing Hull-White calibration expiry".into())
+                })?,
+            t: expiry_time,
+            big_t: end_time,
+            market_vol: self.market_vol,
+            market_price,
+            model_price,
+            schedule_price,
+            schedule_residual: schedule_price - market_price,
+            calibrated_sigma,
+            forward_rate,
+            effective_strike,
+        })
+    }
+}
+
+impl ContFunc<f64> for HwCalibrationObjective<'_, '_> {
+    fn call(&self, sigma: &f64) -> Result<f64> {
+        let pricer = self.pricer(*sigma);
         let model = pricer.price(self.instrument)?;
         let market = pricer.market_price(self.instrument, self.market_vol)?;
         Ok(model - market)
@@ -425,8 +517,11 @@ impl HullWhite<'_, f64> {
     /// Fits an independent constant sigma to each selected instrument and
     /// assembles the results into a piecewise-constant schedule.
     ///
-    /// Diagnostics report the individual constant-sigma fits, not a joint
-    /// repricing of all instruments under the assembled schedule.
+    /// Each fit targets its own market price. The first sigma applies from
+    /// time zero, and subsequent values take effect at their own expiries.
+    /// Diagnostics report both the independent fit and the price and signed
+    /// market residual under the assembled schedule. The latter can be
+    /// nonzero because the fits do not jointly target the basket.
     ///
     /// # Errors
     /// Returns an error for missing quotes, unsupported instruments or failed calibration.
@@ -448,9 +543,10 @@ impl HullWhite<'_, f64> {
     /// configuration's [`CalibrationSource`].
     ///
     /// Each instrument is fitted independently with a constant sigma, then
-    /// those values form a schedule; this does not jointly bootstrap forward
-    /// sigma intervals. Quote-volatility sensitivities are diagonal forward
-    /// differences with a `1e-6` absolute volatility bump.
+    /// those values form a schedule. As in [`Self::calibrate`], diagnostics
+    /// also reprice each instrument under the completed schedule. The
+    /// sensitivities of the independent sigmas to quote volatilities are
+    /// diagonal forward differences with a `1e-6` absolute volatility bump.
     ///
     /// The surface or cube provides the available option instrument
     /// identifiers. The calibration basket selects a subset of those
@@ -568,85 +664,42 @@ impl HullWhite<'_, f64> {
         let day_counter = curve
             .day_counter()
             .ok_or_else(|| QSError::InvalidValueErr("Curve has no day counter".to_string()))?;
-        let n = cal_instruments.len();
+        let instrument_count = cal_instruments.len();
+        let mut schedule = Vec::with_capacity(instrument_count);
+        let mut objectives = Vec::with_capacity(instrument_count);
 
-        let mut schedule = Vec::with_capacity(n);
-        let mut labels = Vec::with_capacity(n);
-        let mut sigma_values = Vec::with_capacity(n);
-        let mut market_vols = Vec::with_capacity(n);
-        let mut records = Vec::with_capacity(n);
-
-        for ci in cal_instruments {
-            let mkt_vol = ci.quote_value();
-            let id = ci.pillar_label();
-
-            let (t, big_t, fwd, effective_strike, _annuity) =
-                extract_calibration_params(ci, reference_date, day_counter, curve)?;
-
+        for instrument in cal_instruments {
+            let (expiry_time, ..) =
+                extract_calibration_params(instrument, reference_date, day_counter, curve)?;
             let objective = HwCalibrationObjective {
                 hw: self,
-                instrument: ci,
-                market_vol: mkt_vol,
+                instrument,
+                market_vol: instrument.quote_value(),
                 reference_date,
                 day_counter,
                 curve,
             };
-            let solver = Bisection::<HwCalibrationObjective>::new(1e-8, 2.0, 200);
-            let solution = solver.solve(&objective)?;
-            let calibrated_sigma = solution.x;
-
-            let pricer = HullWhiteCalibration {
-                hw: self,
-                sigma: calibrated_sigma,
-                reference_date,
-                day_counter,
-                curve,
-            };
-            let model_price = pricer.price(ci)?;
-            let market_price = pricer.market_price(ci, mkt_vol)?;
-
-            let expiry_period = ci
-                .quote()
-                .details()
-                .option_expiry()
-                .unwrap_or(Period::new(0, TimeUnit::Days));
-
-            records.push(HullWhiteCalibrationRecord {
-                identifier: id.clone(),
-                expiry: expiry_period,
-                t,
-                big_t,
-                market_vol: mkt_vol,
-                market_price,
-                model_price,
-                calibrated_sigma,
-                forward_rate: fwd,
-                effective_strike,
-            });
-
-            schedule.push((t, calibrated_sigma));
-            sigma_values.push(calibrated_sigma);
-            market_vols.push(mkt_vol);
-            labels.push(id);
+            schedule.push((expiry_time, objective.solve_sigma()?));
+            objectives.push(objective);
         }
 
-        // IFT sensitivity matrix: d(sigma_HW_i) / d(vol_quote_j).
-        let eps = 1e-6;
-        let mut ift_matrix = vec![vec![0.0; n]; n];
+        // Reprice only after the schedule is complete. Quote sensitivities
+        // still describe the independently fitted sigmas.
+        let mut records = Vec::with_capacity(instrument_count);
+        let mut labels = Vec::with_capacity(instrument_count);
+        let mut ift_matrix = vec![vec![0.0; instrument_count]; instrument_count];
+        let quote_bump = 1e-6;
+        for (index, objective) in objectives.into_iter().enumerate() {
+            let calibrated_sigma = schedule[index].1;
+            let record = objective.calibration_record(calibrated_sigma, &schedule)?;
+            labels.push(record.identifier.clone());
+            records.push(record);
 
-        for j in 0..n {
-            let bumped_vol = market_vols[j] + eps;
-            let objective = HwCalibrationObjective {
-                hw: self,
-                instrument: &cal_instruments[j],
-                market_vol: bumped_vol,
-                reference_date,
-                day_counter,
-                curve,
+            let bumped = HwCalibrationObjective {
+                market_vol: objective.market_vol + quote_bump,
+                ..objective
             };
-            let solver = Bisection::<HwCalibrationObjective>::new(1e-8, 2.0, 200);
-            let bumped_sigma = solver.solve(&objective)?.x;
-            ift_matrix[j][j] = (bumped_sigma - sigma_values[j]) / eps;
+            ift_matrix[index][index] = (bumped.solve_sigma()? - calibrated_sigma) / quote_bump;
         }
 
         let result = HullWhiteTimeDependentVolatility::new(schedule)
@@ -749,6 +802,71 @@ mod tests {
         let store = flat_surface_store(reference_date, &labels);
 
         Ok((quote_store, curve, store))
+    }
+
+    #[test]
+    fn calibration_reports_independent_and_final_schedule_prices() -> Result<()> {
+        let reference_date = Date::new(2026, 1, 15);
+        let curve = DiscountTermStructure::<f64>::new(
+            vec![reference_date, reference_date + 730],
+            vec![1.0, (-0.08_f64).exp()],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            true,
+        )?;
+        let mut quotes = QuoteStore::new(reference_date);
+        let mut quote_ids = Vec::new();
+        for (expiry, volatility) in [("6M", 0.21), ("1Y", 0.26), ("18M", 0.25)] {
+            let identifier =
+                format!("CapletFloorlet_USD_SOFR_3M_{expiry}_Absolute_0.04_Straddle_Black");
+            quotes.add_quote(Quote::new(
+                QuoteDetails::from_str(&identifier)?,
+                QuoteLevels::with_mid(volatility),
+            ));
+            quote_ids.push(identifier);
+        }
+
+        let mut model = HullWhite::new(0.1, &curve);
+        model.calibrate(&quote_ids, &quotes, &curve, Level::Mid)?;
+        let quality = model
+            .calibration_quality()
+            .ok_or_else(|| QSError::UnexpectedErr("missing calibration diagnostics".into()))?;
+        let [first, second, third] = quality.records.as_slice() else {
+            panic!("expected three caplet calibration records");
+        };
+        for record in &quality.records {
+            assert!((record.model_price - record.market_price).abs() < 1e-12);
+            assert!(
+                (record.schedule_price - record.market_price - record.schedule_residual).abs()
+                    < 1e-14
+            );
+        }
+        // The second sigma only starts at the one-year reset.
+        assert!(first.schedule_residual.abs() < 1e-12);
+        assert!(second.model_price.mul_add(1_000_000.0, -996.33).abs() < 0.01);
+        assert!(second.schedule_price.mul_add(1_000_000.0, -791.74).abs() < 0.01);
+
+        // At the last reset, the variance includes both preceding intervals.
+        let prior_weight = (-2.0 * model.alpha() * (third.t - second.t)).exp()
+            * (-2.0 * model.alpha() * second.t).exp_m1()
+            / (-2.0 * model.alpha() * third.t).exp_m1();
+        let effective_sigma = first
+            .calibrated_sigma
+            .powi(2)
+            .mul_add(
+                prior_weight,
+                second.calibrated_sigma.powi(2) * (1.0 - prior_weight),
+            )
+            .sqrt();
+        let expected_price = model.caplet_price(
+            third.effective_strike,
+            third.t,
+            third.big_t,
+            effective_sigma,
+            &curve,
+        )?;
+        assert!((third.schedule_price - expected_price).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]

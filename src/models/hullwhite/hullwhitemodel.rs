@@ -411,13 +411,14 @@ impl PathGenerator<f64> for HullWhite<'_, f64> {
     /// times and positive mean reversion.
     ///
     /// # Errors
-    /// Returns an error if no volatility schedule is installed or if a
-    /// volatility or forward-curve lookup fails.
-    ///
-    /// # Panics
-    /// Panics if `draws` or `scenario` is shorter than `times`. Unlike some
-    /// path generators, this implementation does not check buffer lengths.
+    /// Rejects inconsistent buffer lengths before writing. Also propagates
+    /// errors from missing volatility schedules and forward-curve lookups.
     fn generate(&self, times: &[f64], draws: &[f64], scenario: &mut [f64]) -> Result<()> {
+        if times.len() != draws.len() || times.len() != scenario.len() {
+            return Err(crate::utils::errors::QSError::InvalidValueErr(
+                "times, draws, and scenario must have the same length".into(),
+            ));
+        }
         let alpha = self.alpha;
         let vol_func = self.vol_func.as_ref().ok_or_else(|| {
             crate::utils::errors::QSError::InvalidValueErr(
@@ -650,6 +651,32 @@ mod tests {
         // ZCB vol is zero at t=0 (no time for randomness) and for T=t.
         assert!(hw.zcb_price_volatility(SIGMA, 0.0, 5.0).abs() < 1e-15);
         assert!(hw.zcb_price_volatility(SIGMA, 2.0, 2.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn all_generators_reject_misaligned_buffers_before_writing() -> Result<()> {
+        use crate::{
+            models::{brownianmotion::BrownianMotion, lgm::lgmcomponents::LgmRateModel},
+            utils::errors::QSError,
+            volatility::volatilitysource::ConstantVolatility,
+        };
+        let curve = flat_curve()?;
+        let hull_white = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
+        let lgm = LgmRateModel::new(ALPHA, SIGMA, &curve);
+        let brownian =
+            BrownianMotion::new(100.0, 0.03, Box::new(ConstantVolatility::new(0.2)), None);
+        let models: [&dyn PathGenerator<f64>; 3] = [&hull_white, &lgm, &brownian];
+        for model in models {
+            for (draw_count, output_count) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
+                let mut output = vec![42.0; output_count];
+                assert!(matches!(
+                    model.generate(&[0.5, 1.0], &vec![0.0; draw_count], &mut output),
+                    Err(QSError::InvalidValueErr(_))
+                ));
+                assert_eq!(output, vec![42.0; output_count]);
+            }
+        }
+        Ok(())
     }
 
     #[test]
