@@ -19,15 +19,15 @@ fn next_twentieth(date: Date, rule: DateGenerationRule) -> Date {
         || rule == DateGenerationRule::CDS
         || rule == DateGenerationRule::CDS2015
     {
-        let m = result.month();
-        if !m.is_multiple_of(3) {
-            let skip = match m % 3 {
+        let month = result.month();
+        if !month.is_multiple_of(3) {
+            let months_to_shift = match month % 3 {
                 0 => 3_i32,
                 1 => 2_i32,
                 2 => 1_i32,
                 _ => unreachable!(),
             };
-            result = result + Period::new(skip, TimeUnit::Months);
+            result = result + Period::new(months_to_shift, TimeUnit::Months);
         }
     }
     result
@@ -44,15 +44,15 @@ fn previous_twentieth(date: Date, rule: DateGenerationRule) -> Date {
         || rule == DateGenerationRule::CDS
         || rule == DateGenerationRule::CDS2015
     {
-        let m = result.month();
-        if !m.is_multiple_of(3) {
-            let skip = match m % 3 {
+        let month = result.month();
+        if !month.is_multiple_of(3) {
+            let months_to_shift = match month % 3 {
                 0 => 3_i32,
                 1 => 2_i32,
                 2 => 1_i32,
                 _ => unreachable!(),
             };
-            result = result - Period::new(skip, TimeUnit::Months);
+            result = result - Period::new(months_to_shift, TimeUnit::Months);
         }
     }
     result
@@ -326,8 +326,27 @@ impl MakeSchedule {
     /// Returns an error if the configuration is inconsistent, such as an invalid tenor,
     /// incompatible first or next-to-last dates, or an end-of-month convention that
     /// conflicts with the selected date generation rule.
-    #[allow(clippy::too_many_lines)]
     pub fn build(mut self) -> Result<Schedule> {
+        self.validate_conventions()?;
+        let anchor = self.generate_dates()?;
+        self.adjust_dates(anchor);
+        self.reconcile_endpoints();
+
+        Ok(Schedule {
+            tenor: self.tenor,
+            calendar: self.calendar,
+            convention: self.convention,
+            termination_date_convention: self.termination_date_convention,
+            rule: self.rule,
+            end_of_month: self.end_of_month,
+            first_date: self.first_date,
+            next_to_last_date: self.next_to_last_date,
+            dates: self.dates,
+            is_regular: self.is_regular,
+        })
+    }
+
+    fn validate_conventions(&mut self) -> Result<()> {
         if self.tenor.length() < 0 {
             return Err(QSError::MakeScheduleErr(format!(
                 "non positive tenor ({tenor_length})",
@@ -338,140 +357,78 @@ impl MakeSchedule {
             self.rule = DateGenerationRule::Zero;
         }
 
-        if self.first_date != Date::empty() {
-            match self.rule {
-                DateGenerationRule::Backward | DateGenerationRule::Forward => {
-                    if self.first_date <= self.effective_date
-                        || self.first_date > self.termination_date
-                    {
-                        return Err(QSError::MakeScheduleErr(
-                            "first date out of effective-termination date range".to_string(),
-                        ));
-                    }
-                }
-                DateGenerationRule::ThirdWednesday => {
-                    if !IMM::is_imm_date(self.first_date, false) {
-                        return Err(QSError::MakeScheduleErr(
-                            "first date is not an IMM date".to_string(),
-                        ));
-                    }
-                }
+        // A first stub can end at maturity. A final stub must start before it.
+        self.validate_stub_date(
+            "first",
+            self.first_date,
+            self.first_date > self.termination_date,
+        )?;
+        self.validate_stub_date(
+            "next to last",
+            self.next_to_last_date,
+            self.next_to_last_date >= self.termination_date,
+        )?;
+
+        if self.end_of_month
+            && !matches!(
+                self.rule,
                 DateGenerationRule::Zero
-                | DateGenerationRule::Twentieth
-                | DateGenerationRule::TwentiethIMM
-                | DateGenerationRule::OldCDS
-                | DateGenerationRule::CDS
-                | DateGenerationRule::CDS2015
-                | DateGenerationRule::ThirdWednesdayInclusive => {
-                    return Err(QSError::MakeScheduleErr(
-                        "first date incompatible with date generation rule".to_string(),
-                    ));
+                    | DateGenerationRule::Backward
+                    | DateGenerationRule::Forward
+            )
+        {
+            return Err(QSError::MakeScheduleErr(
+                "endOfMonth convention incompatible with date generation rule".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_stub_date(&self, label: &str, date: Date, beyond_limit: bool) -> Result<()> {
+        if date == Date::empty() {
+            return Ok(());
+        }
+        match self.rule {
+            DateGenerationRule::Backward | DateGenerationRule::Forward => {
+                if date <= self.effective_date || beyond_limit {
+                    return Err(QSError::MakeScheduleErr(format!(
+                        "{label} date out of effective-termination date range"
+                    )));
                 }
             }
-        }
-
-        if self.next_to_last_date != Date::empty() {
-            match self.rule {
-                DateGenerationRule::Backward | DateGenerationRule::Forward => {
-                    if self.next_to_last_date <= self.effective_date
-                        || self.next_to_last_date >= self.termination_date
-                    {
-                        return Err(QSError::MakeScheduleErr(
-                            "next to last date out of effective-termination date range".to_string(),
-                        ));
-                    }
-                }
-                DateGenerationRule::ThirdWednesday => {
-                    if !IMM::is_imm_date(self.next_to_last_date, false) {
-                        return Err(QSError::MakeScheduleErr(
-                            "next to last date is not an IMM date".to_string(),
-                        ));
-                    }
-                }
-                DateGenerationRule::Zero
-                | DateGenerationRule::Twentieth
-                | DateGenerationRule::TwentiethIMM
-                | DateGenerationRule::OldCDS
-                | DateGenerationRule::CDS
-                | DateGenerationRule::CDS2015
-                | DateGenerationRule::ThirdWednesdayInclusive => {
-                    return Err(QSError::MakeScheduleErr(
-                        "next to last date incompatible with date generation rule".to_string(),
-                    ));
+            DateGenerationRule::ThirdWednesday => {
+                if !IMM::is_imm_date(date, false) {
+                    return Err(QSError::MakeScheduleErr(format!(
+                        "{label} date is not an IMM date"
+                    )));
                 }
             }
+            DateGenerationRule::Zero
+            | DateGenerationRule::Twentieth
+            | DateGenerationRule::TwentiethIMM
+            | DateGenerationRule::OldCDS
+            | DateGenerationRule::CDS
+            | DateGenerationRule::CDS2015
+            | DateGenerationRule::ThirdWednesdayInclusive => {
+                return Err(QSError::MakeScheduleErr(format!(
+                    "{label} date incompatible with date generation rule"
+                )));
+            }
         }
+        Ok(())
+    }
 
-        let null_calendar = Calendar::NullCalendar(NullCalendar::new());
-        let mut periods = 1;
-        let mut seed = Date::empty();
-
+    // Return the anchor used for the end-of-month test, including explicit stubs.
+    fn generate_dates(&mut self) -> Result<Date> {
         match self.rule {
             DateGenerationRule::Zero => {
                 self.tenor = Period::new(0, TimeUnit::Years);
                 self.dates.push(self.effective_date);
                 self.dates.push(self.termination_date);
                 self.is_regular.push(true);
+                Ok(Date::empty())
             }
-            DateGenerationRule::Backward => {
-                self.dates.push(self.termination_date);
-
-                seed = self.termination_date;
-                if self.next_to_last_date != Date::empty() {
-                    self.dates.insert(0, self.next_to_last_date);
-                    let temp = null_calendar.advance(
-                        seed,
-                        self.tenor * -periods,
-                        Some(self.convention),
-                        self.end_of_month,
-                    )?;
-                    self.is_regular.insert(0, temp == self.next_to_last_date);
-                    seed = self.next_to_last_date;
-                }
-
-                let exit_date = if self.first_date == Date::empty() {
-                    self.effective_date
-                } else {
-                    self.first_date
-                };
-
-                loop {
-                    let temp = null_calendar.advance(
-                        seed,
-                        self.tenor * -periods,
-                        Some(self.convention),
-                        self.end_of_month,
-                    )?;
-                    if temp < exit_date {
-                        if self.first_date != Date::empty()
-                            && (self.calendar.adjust(self.dates[0], Some(self.convention))
-                                != self.calendar.adjust(self.first_date, Some(self.convention)))
-                        {
-                            self.dates.insert(0, self.first_date);
-                            self.is_regular.insert(0, false);
-                        }
-                        break;
-                    }
-                    // skip dates that would result in duplicates
-                    // after adjustment
-                    if self.calendar.adjust(self.dates[0], Some(self.convention))
-                        != self.calendar.adjust(temp, Some(self.convention))
-                    {
-                        self.dates.insert(0, temp);
-                        self.is_regular.insert(0, true);
-                    }
-                    periods += 1;
-                }
-
-                if self.calendar.adjust(self.dates[0], Some(self.convention))
-                    != self
-                        .calendar
-                        .adjust(self.effective_date, Some(self.convention))
-                {
-                    self.dates.insert(0, self.effective_date);
-                    self.is_regular.insert(0, false);
-                }
-            }
+            DateGenerationRule::Backward => self.generate_backward(),
             DateGenerationRule::Twentieth
             | DateGenerationRule::TwentiethIMM
             | DateGenerationRule::ThirdWednesday
@@ -479,149 +436,201 @@ impl MakeSchedule {
             | DateGenerationRule::OldCDS
             | DateGenerationRule::CDS
             | DateGenerationRule::CDS2015
-            | DateGenerationRule::Forward => {
-                if self.rule != DateGenerationRule::Forward {
-                    // assert!(
-                    //     self.end_of_month == false,
-                    //     "endOfMonth convention incompatible with {:?} date generation rule",
-                    //     self.rule
-                    // );
-                    if self.end_of_month {
-                        //panic!("endOfMonth convention incompatible with {:?} date generation rule", self.rule);
-                        return Err(QSError::MakeScheduleErr(
-                            "endOfMonth convention incompatible with date generation rule"
-                                .to_string(),
-                        ));
-                    }
-                }
+            | DateGenerationRule::Forward => self.generate_forward(),
+        }
+    }
 
-                if self.rule == DateGenerationRule::CDS || self.rule == DateGenerationRule::CDS2015
+    fn generate_backward(&mut self) -> Result<Date> {
+        let null_calendar = Calendar::NullCalendar(NullCalendar::new());
+        let mut periods = 1;
+        self.dates.push(self.termination_date);
+
+        let mut anchor = self.termination_date;
+        if self.next_to_last_date != Date::empty() {
+            self.dates.insert(0, self.next_to_last_date);
+            let candidate = null_calendar.advance(
+                anchor,
+                self.tenor * -periods,
+                Some(self.convention),
+                self.end_of_month,
+            )?;
+            self.is_regular
+                .insert(0, candidate == self.next_to_last_date);
+            anchor = self.next_to_last_date;
+        }
+
+        let exit_date = if self.first_date == Date::empty() {
+            self.effective_date
+        } else {
+            self.first_date
+        };
+
+        loop {
+            let candidate = null_calendar.advance(
+                anchor,
+                self.tenor * -periods,
+                Some(self.convention),
+                self.end_of_month,
+            )?;
+            if candidate < exit_date {
+                if self.first_date != Date::empty()
+                    && (self.calendar.adjust(self.dates[0], Some(self.convention))
+                        != self.calendar.adjust(self.first_date, Some(self.convention)))
                 {
-                    let prev20th = previous_twentieth(self.effective_date, self.rule);
-                    if self.calendar.adjust(prev20th, Some(self.convention)) > self.effective_date {
-                        self.dates.push(prev20th - Period::new(3, TimeUnit::Months));
-                        self.is_regular.push(true);
-                    }
-                    self.dates.push(prev20th);
-                } else {
-                    self.dates.push(self.effective_date);
+                    self.dates.insert(0, self.first_date);
+                    self.is_regular.insert(0, false);
                 }
+                break;
+            }
+            // Skip duplicates after business-day adjustment.
+            if self.calendar.adjust(self.dates[0], Some(self.convention))
+                != self.calendar.adjust(candidate, Some(self.convention))
+            {
+                self.dates.insert(0, candidate);
+                self.is_regular.insert(0, true);
+            }
+            periods += 1;
+        }
 
-                seed = *self
-                    .dates
-                    .last()
-                    .ok_or_else(|| QSError::MakeScheduleErr("Schedule dates are empty".into()))?;
+        if self.calendar.adjust(self.dates[0], Some(self.convention))
+            != self
+                .calendar
+                .adjust(self.effective_date, Some(self.convention))
+        {
+            self.dates.insert(0, self.effective_date);
+            self.is_regular.insert(0, false);
+        }
+        Ok(anchor)
+    }
 
-                if self.first_date != Date::empty() {
-                    self.dates.push(self.first_date);
-                    let temp = self.calendar.advance(
-                        seed,
-                        self.tenor * periods,
-                        Some(self.convention),
-                        self.end_of_month,
-                    )?;
-                    if temp == self.first_date {
-                        self.is_regular.push(true);
-                    } else {
-                        self.is_regular.push(false);
-                    }
-                    seed = self.first_date;
-                } else if self.rule == DateGenerationRule::Twentieth
-                    || self.rule == DateGenerationRule::TwentiethIMM
-                    || self.rule == DateGenerationRule::OldCDS
-                    || self.rule == DateGenerationRule::CDS
-                    || self.rule == DateGenerationRule::CDS2015
-                {
-                    let mut next20th = next_twentieth(self.effective_date, self.rule);
-                    if self.rule == DateGenerationRule::OldCDS {
-                        // distance rule inforced in natural days
-                        let stub_days = 30;
-                        if next20th - self.effective_date < stub_days {
-                            // +1 will skip this one and get the next
-                            next20th = next_twentieth(next20th + 1, self.rule);
-                        }
-                    }
-                    if next20th != self.effective_date {
-                        self.dates.push(next20th);
-                        self.is_regular.push(
-                            self.rule == DateGenerationRule::CDS
-                                || self.rule == DateGenerationRule::CDS2015,
-                        );
-                        seed = next20th;
-                    }
+    fn forward_anchor(&mut self) -> Result<Date> {
+        if self.rule == DateGenerationRule::CDS || self.rule == DateGenerationRule::CDS2015 {
+            let previous_roll = previous_twentieth(self.effective_date, self.rule);
+            if self.calendar.adjust(previous_roll, Some(self.convention)) > self.effective_date {
+                self.dates
+                    .push(previous_roll - Period::new(3, TimeUnit::Months));
+                self.is_regular.push(true);
+            }
+            self.dates.push(previous_roll);
+        } else {
+            self.dates.push(self.effective_date);
+        }
+
+        let mut anchor = *self
+            .dates
+            .last()
+            .ok_or_else(|| QSError::MakeScheduleErr("Schedule dates are empty".into()))?;
+
+        if self.first_date != Date::empty() {
+            self.dates.push(self.first_date);
+            let candidate = self.calendar.advance(
+                anchor,
+                self.tenor,
+                Some(self.convention),
+                self.end_of_month,
+            )?;
+            self.is_regular.push(candidate == self.first_date);
+            anchor = self.first_date;
+        } else if self.rolls_on_twentieth() {
+            let mut next_roll = next_twentieth(self.effective_date, self.rule);
+            if self.rule == DateGenerationRule::OldCDS {
+                // The minimum stub is measured in calendar days.
+                let stub_days = 30;
+                if next_roll - self.effective_date < stub_days {
+                    // +1 will skip this one and get the next
+                    next_roll = next_twentieth(next_roll + 1, self.rule);
                 }
+            }
+            if next_roll != self.effective_date {
+                self.dates.push(next_roll);
+                self.is_regular.push(
+                    self.rule == DateGenerationRule::CDS
+                        || self.rule == DateGenerationRule::CDS2015,
+                );
+                anchor = next_roll;
+            }
+        }
 
-                let exit_date = if self.next_to_last_date == Date::empty() {
-                    self.termination_date
-                } else {
-                    self.next_to_last_date
-                };
+        Ok(anchor)
+    }
 
-                loop {
-                    let temp = null_calendar.advance(
-                        seed,
-                        self.tenor * periods,
-                        Some(self.convention),
-                        self.end_of_month,
-                    )?;
-                    if temp > exit_date {
-                        let last_date = *self.dates.last().ok_or_else(|| {
-                            QSError::MakeScheduleErr("Schedule dates are empty".into())
-                        })?;
-                        if self.next_to_last_date != Date::empty()
-                            && (self.calendar.adjust(last_date, Some(self.convention))
-                                != self
-                                    .calendar
-                                    .adjust(self.next_to_last_date, Some(self.convention)))
-                        {
-                            self.dates.push(self.next_to_last_date);
-                            self.is_regular.push(false);
-                        }
-                        break;
-                    }
-                    // skip dates that would result in duplicates
-                    // after adjustment
-                    let last_date = *self.dates.last().ok_or_else(|| {
-                        QSError::MakeScheduleErr("Schedule dates are empty".into())
-                    })?;
-                    if self.calendar.adjust(last_date, Some(self.convention))
-                        != self.calendar.adjust(temp, Some(self.convention))
-                    {
-                        self.dates.push(temp);
-                        self.is_regular.push(true);
-                    }
-                    periods += 1;
-                }
+    fn generate_forward(&mut self) -> Result<Date> {
+        let null_calendar = Calendar::NullCalendar(NullCalendar::new());
+        let mut periods = 1;
+        let anchor = self.forward_anchor()?;
+        let exit_date = if self.next_to_last_date == Date::empty() {
+            self.termination_date
+        } else {
+            self.next_to_last_date
+        };
 
+        loop {
+            let candidate = null_calendar.advance(
+                anchor,
+                self.tenor * periods,
+                Some(self.convention),
+                self.end_of_month,
+            )?;
+            if candidate > exit_date {
                 let last_date = *self
                     .dates
                     .last()
                     .ok_or_else(|| QSError::MakeScheduleErr("Schedule dates are empty".into()))?;
-                if self
-                    .calendar
-                    .adjust(last_date, Some(self.termination_date_convention))
-                    != self.calendar.adjust(
-                        self.termination_date,
-                        Some(self.termination_date_convention),
-                    )
+                if self.next_to_last_date != Date::empty()
+                    && (self.calendar.adjust(last_date, Some(self.convention))
+                        != self
+                            .calendar
+                            .adjust(self.next_to_last_date, Some(self.convention)))
                 {
-                    if self.rule == DateGenerationRule::Twentieth
-                        || self.rule == DateGenerationRule::TwentiethIMM
-                        || self.rule == DateGenerationRule::OldCDS
-                        || self.rule == DateGenerationRule::CDS
-                        || self.rule == DateGenerationRule::CDS2015
-                    {
-                        self.dates
-                            .push(next_twentieth(self.termination_date, self.rule));
-                        self.is_regular.push(true);
-                    } else {
-                        self.dates.push(self.termination_date);
-                        self.is_regular.push(false);
-                    }
+                    self.dates.push(self.next_to_last_date);
+                    self.is_regular.push(false);
                 }
+                break;
             }
+            // Skip duplicates after business-day adjustment.
+            let last_date = *self
+                .dates
+                .last()
+                .ok_or_else(|| QSError::MakeScheduleErr("Schedule dates are empty".into()))?;
+            if self.calendar.adjust(last_date, Some(self.convention))
+                != self.calendar.adjust(candidate, Some(self.convention))
+            {
+                self.dates.push(candidate);
+                self.is_regular.push(true);
+            }
+            periods += 1;
         }
 
+        self.append_termination()?;
+        Ok(anchor)
+    }
+
+    fn append_termination(&mut self) -> Result<()> {
+        let last_date = *self
+            .dates
+            .last()
+            .ok_or_else(|| QSError::MakeScheduleErr("Schedule dates are empty".into()))?;
+        if self
+            .calendar
+            .adjust(last_date, Some(self.termination_date_convention))
+            != self.calendar.adjust(
+                self.termination_date,
+                Some(self.termination_date_convention),
+            )
+        {
+            if self.rolls_on_twentieth() {
+                self.dates
+                    .push(next_twentieth(self.termination_date, self.rule));
+                self.is_regular.push(true);
+            } else {
+                self.dates.push(self.termination_date);
+                self.is_regular.push(false);
+            }
+        }
+        Ok(())
+    }
+
+    fn adjust_dates(&mut self, anchor: Date) {
         let last = self.dates.len() - 1;
         if self.rule == DateGenerationRule::ThirdWednesday {
             for date in self.dates.iter_mut().take(last).skip(1) {
@@ -649,7 +658,7 @@ impl MakeSchedule {
                 .adjust(self.dates[len - 1], Some(self.termination_date_convention));
         }
 
-        if self.end_of_month && self.calendar.is_end_of_month(&seed) {
+        if self.end_of_month && self.calendar.is_end_of_month(&anchor) {
             if self.convention == BusinessDayConvention::Unadjusted {
                 for date in self.dates.iter_mut().take(last).skip(1) {
                     *date = Date::end_of_month(*date);
@@ -664,7 +673,9 @@ impl MakeSchedule {
                 *date = self.calendar.adjust(*date, Some(self.convention));
             }
         }
+    }
 
+    fn reconcile_endpoints(&mut self) {
         if let Some(&last_date) = self.dates.last() {
             let dates_len = self.dates.len();
             if dates_len >= 2 && self.dates[dates_len - 2] >= last_date {
@@ -684,19 +695,17 @@ impl MakeSchedule {
             self.dates.remove(0);
             self.is_regular.remove(0);
         }
+    }
 
-        Ok(Schedule {
-            tenor: self.tenor,
-            calendar: self.calendar,
-            convention: self.convention,
-            termination_date_convention: self.termination_date_convention,
-            rule: self.rule,
-            end_of_month: self.end_of_month,
-            first_date: self.first_date,
-            next_to_last_date: self.next_to_last_date,
-            dates: self.dates,
-            is_regular: self.is_regular,
-        })
+    const fn rolls_on_twentieth(&self) -> bool {
+        matches!(
+            self.rule,
+            DateGenerationRule::Twentieth
+                | DateGenerationRule::TwentiethIMM
+                | DateGenerationRule::OldCDS
+                | DateGenerationRule::CDS
+                | DateGenerationRule::CDS2015
+        )
     }
 }
 
@@ -1076,5 +1085,52 @@ mod tests {
         let dates = schedule.dates();
         assert_eq!(dates[0], from);
         assert_eq!(dates[1], first_date);
+    }
+
+    #[test]
+    fn explicit_stubs_preserve_regularity_in_both_directions() -> Result<()> {
+        for rule in [DateGenerationRule::Forward, DateGenerationRule::Backward] {
+            let schedule = MakeSchedule::new(Date::new(2025, 1, 2), Date::new(2025, 4, 25))
+                .with_tenor(Period::new(1, TimeUnit::Months))
+                .with_rule(rule)
+                .with_first_date(Date::new(2025, 1, 15))
+                .with_next_to_last_date(Date::new(2025, 4, 15))
+                .with_calendar(Calendar::TARGET(TARGET::new()))
+                .with_convention(BusinessDayConvention::Following)
+                .build()?;
+            assert_eq!(
+                schedule.dates,
+                vec![
+                    Date::new(2025, 1, 2),
+                    Date::new(2025, 1, 15),
+                    Date::new(2025, 2, 17),
+                    Date::new(2025, 3, 17),
+                    Date::new(2025, 4, 15),
+                    Date::new(2025, 4, 25),
+                ]
+            );
+            assert_eq!(schedule.is_regular, vec![false, true, true, true, false]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_cds_skips_the_twentieth_within_thirty_calendar_days() -> Result<()> {
+        let schedule = MakeSchedule::new(Date::new(2025, 3, 1), Date::new(2025, 8, 1))
+            .with_rule(DateGenerationRule::OldCDS)
+            .with_tenor(Period::new(3, TimeUnit::Months))
+            .with_calendar(Calendar::TARGET(TARGET::new()))
+            .with_convention(BusinessDayConvention::Following)
+            .build()?;
+        assert_eq!(
+            schedule.dates,
+            vec![
+                Date::new(2025, 3, 1),
+                Date::new(2025, 6, 20),
+                Date::new(2025, 9, 20),
+            ]
+        );
+        assert_eq!(schedule.is_regular, vec![false, true]);
+        Ok(())
     }
 }
