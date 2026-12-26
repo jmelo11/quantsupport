@@ -1,19 +1,12 @@
 # Interest-rate options
 
-An interest-rate option pays out, or gives an exercise right, based on future
-rates.
+A cap limits the interest paid on a floating-rate borrowing. A floor protects
+a lender against falling rates. Each consists of a series of single-period
+options, called **caplets** and **floorlets** respectively. A **swaption**
+gives its holder the right to enter a swap.
 
-- A **cap** or **floor** protects each coupon period separately.
-- A **swaption** gives the right to enter a swap.
-
-Valuation uses the underlying schedules and curves together with an option
-model. QuantSupport supports:
-
-- Black caplets and floorlets from lognormal volatility markets;
-- Gaussian short-rate models (Hull–White) for caplets, caps, and swaptions.
-
-The choice of model decides which volatility inputs you need and what the model
-sensitivities mean.
+QuantSupport prices caps and floors using Black-76 or the one-factor
+Hull–White model. The closed-form European swaption pricer uses Hull–White.
 
 ## Position direction and valuation dates
 
@@ -27,84 +20,135 @@ Each valuation computes the requested value and risk once per trade. Repeating
 volatility-surface read guard before calling the pricer. If a guard is still
 held, pillar registration returns an error identifying the borrowed market.
 
-Payments before the evaluation date are settled. An unpaid optionlet uses
-its historical fixing when the fixing date has passed and anchoring is enabled.
-A missing required fixing is an error. On the fixing date the rate is projected
-and the pricer discounts the intrinsic payoff. A coupon day-count override
-scales the payment accrual while the index conventions still determine the
-forward and model clock.
+## Fixing, accrual and payment dates
 
-## Optionlets and Black/Normal markets
+A single optionlet has four contractual dates. `MakeCapFloor` sets the
+fixing date to the accrual start and the payment date to the accrual end.
+A `CapletFloorlet` can specify all four dates separately.
 
-A caplet fixes at \\(T\\), accrues over \\([T,S]\\), and pays
-\\(N\tau(L-K)^+\\). A floorlet pays \\(N\tau(K-L)^+\\). `MakeCapFloor` builds
-a strip of these periods. Under Black-76,
+| Date | Role |
+| --- | --- |
+| Fixing date | The index rate is observed. This is the option expiry in Black-76. |
+| Accrual start | The underlying interest period begins. This is the bond option expiry in the Hull–White pricer. |
+| Accrual end | The underlying interest period ends. |
+| Payment date | The coupon payoff is due. Both pricers discount it using this date. |
+
+Payments before valuation have settled. A payment due today still enters
+the valuation. When historical fixings are enabled, a past fixing is
+required for each unpaid coupon. A missing observation produces an error.
+On the fixing date the pricers use the projected rate. For fixings on or
+before valuation they discount the intrinsic payoff.
+
+### Day-count conventions
+
+The projection curve supplies discount factors at the accrual start and end.
+The index's rate definition converts their ratio to an annualized forward
+rate \\(F\\) using the index day count and compounding convention. The curve
+can use a different day count to interpolate its discount factors.
+
+The **coupon accrual fraction** \\(\tau_c\\) uses the day-count convention
+specified on the coupon, defaulting to the index convention. Changing it
+rescales the payoff but leaves the projected rate and time to expiry unchanged.
+
+For example, a 92-day coupon on an ACT/360 index has an index accrual
+fraction of 92/360. An ACT/365 Fixed coupon override changes the payoff fraction
+to 92/365. All else equal, its value scales by 360/365.
+
+## Black caplets and floorlets
+
+For notional \\(N\\), fixing \\(L\\) and strike \\(K\\), the caplet pays
+\\(N\tau_c(L-K)^+\\) and the floorlet pays \\(N\tau_c(K-L)^+\\).
+For a future fixing, let \\(T_f\\) be the year fraction from valuation to
+fixing under the **index** day-count convention. Let \\(D_p\\) be the
+discount factor to the payment date. The Black-76 caplet price is
 
 \\[
-C=N\tau P_d(0,S)
+C=N\tau_c D_p
 \left[F\Phi(d_1)-K\Phi(d_2)\right],\qquad
-d_1=\frac{\log(F/K)+\tfrac12\sigma^2T}{\sigma\sqrt T},
-\quad d_2=d_1-\sigma\sqrt T.
+d_1=\frac{\log(F/K)+\tfrac12\sigma^2T_f}{\sigma\sqrt{T_f}},
+\quad d_2=d_1-\sigma\sqrt{T_f}.
 \\]
 
-- The projection curve gives \\(F\\).
-- The discount policy's curve gives \\(P_d\\).
-- The index's volatility surface gives the volatility at the fixing date and
-  strike.
+The pricer looks up annualized lognormal volatility \\(\sigma\\) on the
+index's surface at the fixing date and resolved strike. The discount policy
+can select a separate payment curve. Without a policy the projection curve
+also supplies \\(D_p\\).
 
-`Strike` can be absolute, ATM, or relative to the forward. The Black and
-Hull–White caplet and cap pricers read `Relative(p)` as \\(F(1+p)\\). The
-generic `Strike::resolve` helper returns \\(F+p\\) instead. Use an absolute
-strike to keep the contract fixed across revaluations. Both models resolve
-ATM and relative strikes once per valuation and hold the resolved strike
-fixed for its sensitivity calculation.
+For a future fixing, both Black and Hull–White resolve `Strike::Atm` to the
+forward and `Strike::Relative(p)` to \\(F(1+p)\\) for each coupon. For
+example, `Relative(0.01)` turns a 4% forward into a 4.04% strike. The generic
+`Strike::resolve` helper uses the additive convention \\(F+p\\). To keep a
+contractual strike fixed across valuations, use `Strike::Absolute`. Each
+pricer holds the resolved strike fixed when computing sensitivities.
 
-The Black pricers reject `VolatilityType::Normal` when a future optionlet
-requires a volatility. Normal volatility is quoted in absolute rate units.
-The corresponding Bachelier formula is
+### Normal volatility
+
+The Black pricers reject `VolatilityType::Normal` when a coupon requires a
+volatility lookup. A normal volatility \\(\sigma_N\\) is quoted in absolute
+rate units per square-root year. For comparison, the Bachelier caplet price is
 
 \\[
-C=N\tau P_d(0,S)
-\left[(F-K)\Phi(d)+\sigma_N\sqrt T\\,\phi(d)\right],
-\quad d=\frac{F-K}{\sigma_N\sqrt T}.
+C=N\tau_c D_p
+\left[(F-K)\Phi(d)+\sigma_N\sqrt{T_f}\\,\phi(d)\right],
+\quad d=\frac{F-K}{\sigma_N\sqrt{T_f}}.
 \\]
 
-A cap or floor is the sum of its optionlets. Sensitivities include the
-projection and discount quotes and the nearby surface pillars. Black vega and
-Normal vega have different units and cannot be compared directly.
+A cap or floor is the sum of its optionlet values. Black sensitivities
+include curve exposures and vega to the relevant surface quotes. Compare
+vegas only after accounting for the volatility quoting convention.
 
-## Gaussian bond-option representation
+## Hull–White bond options
 
-On a single curve, a caplet equals a put on the bond that matures at the end of
-the accrual period:
+The standard single-curve identity assumes a simple interest rate that
+fixes at accrual start and pays at accrual end. A caplet corresponds to a
+put on a zero-coupon bond, and a floorlet corresponds to a call.
+
+Let \\(T\\) and \\(S\\) be the year fractions from valuation to accrual
+start and payment, respectively, measured using the **index** day count.
+The bond option expires at \\(T\\) and the bond matures at \\(S\\). Let
+\\(\tau_i\\) be the index accrual fraction from accrual start to accrual
+end. The Hull–White pricer computes the caplet value as
 
 \\[
-C=N(1+\tau K)\\,
-\operatorname{PutBond}\left(T,S,\frac{1}{1+\tau K}\right).
+C=N\frac{\tau_c}{\tau_i}(1+\tau_i K)\\,
+\operatorname{PutBond}\left(T,S,\frac{1}{1+\tau_i K}\right).
 \\]
 
-Hull–White gives an affine bond price and its option volatility. For constant
-sigma and nonzero mean reversion \\(\alpha\\),
+For a future fixing, the pricer uses these same dates even when the
+contract specifies a fixing lag or a payment delay. It makes no separate
+adjustment for either lag. If a separate discount curve applies, the
+pricer multiplies the bond-option value by the ratio of the discount
+curve's payment-date factor to the projection curve's payment-date factor.
+
+For constant short-rate volatility \\(\sigma\\) and positive mean
+reversion \\(\alpha\\), the standard deviation of the log forward bond
+price at option expiry is
 
 \\[
-B(t,S)=\frac{1-e^{-\alpha(S-t)}}{\alpha},\qquad
+B(T,S)=\frac{1-e^{-\alpha(S-T)}}{\alpha},\qquad
 \sigma_P=\sigma B(T,S)
 \sqrt{\frac{1-e^{-2\alpha T}}{2\alpha}}.
 \\]
 
-The fixed-parameter Hull–White caplet and cap pricers take alpha and sigma
-directly. Both must be finite, with alpha strictly positive and sigma
-nonnegative. Zero sigma gives the discounted intrinsic payoff. At the strike
-the intrinsic payoff uses a zero derivative. Sensitivities treat alpha and
-sigma as constants. To get risk
-to market volatility quotes, calibrate the model from configuration.
+The Hull–White caplet and cap pricers take finite parameters directly.
+Mean reversion is positive and measured in inverse years. Short-rate
+volatility is nonnegative and measured in absolute rate units per
+square-root year. Zero volatility gives the discounted intrinsic payoff.
+At the strike the intrinsic payoff uses a zero derivative. These pricers
+hold both parameters fixed and report no calibration-quote sensitivities.
 
 ## Swaptions and Jamshidian decomposition
 
 `MakeSwaption` creates a `EuropeanSwaption`. You set the expiry, the maturity of
 the underlying swap, payer or receiver, strike, rate convention, and schedule.
-A payer swaption gives the right to pay fixed. The closed-form pricer uses
-Jamshidian's decomposition into bond options.
+A payer swaption gives the right to pay fixed. A receiver swaption gives
+the right to receive fixed. The closed-form pricer uses Jamshidian's
+decomposition into bond options.
+
+The pricer measures time to expiry and each swap payment from the projection
+curve's reference date. It uses the calibration curve's day-count convention
+when available, then the projection curve's convention and finally the index
+convention. Each fixed coupon retains its own accrual day count.
 
 At expiry \\(T_0\\), find the critical rate \\(r^\ast\\) such that
 
@@ -118,9 +162,9 @@ swaption is then a weighted sum of bond puts with strikes \\(X_i\\). A receiver
 uses calls. Sensitivity to the critical rate is computed with implicit
 differentiation at the solved root.
 
-`ClosedFormHullWhiteSwaptionPricer::from_configuration` takes an
-`EuropeanSwaption`/`HullWhiteClosedForm` pricer assignment and a Hull–White
-model for the index.
+To use `ClosedFormHullWhiteSwaptionPricer::from_configuration`, select
+`HullWhiteClosedForm` for `EuropeanSwaption` and assign a Hull–White model
+to the index.
 
 - With fixed parameters, sigma is constant.
 - With a calibrated source, the pricer selects caplet-surface or swaption-cube
@@ -128,10 +172,11 @@ model for the index.
 - A custom market data provider must supply the source quote details as well as
   the volatility objects and curves.
 
-Limits of the calibration risk:
+### Calibration risk
 
-- The schedule is built from separate constant-sigma fits, not from a joint
-  fit of the whole schedule.
+- The calibrator fits each instrument separately at constant sigma. Repricing
+  under the combined schedule can produce a residual. The calibration record
+  reports both the independent `model_price` and the final `schedule_price`.
 - Its Jacobian (one-sided differences, one quote at a time) includes how sigma
   moves with the volatility quotes. It does not include how sigma moves with
   curve quotes or with calibration strikes that depend on the curve.

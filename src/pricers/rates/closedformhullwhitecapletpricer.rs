@@ -22,15 +22,20 @@ use crate::{
 /// `1 + tau * K` for the value per unit of notional. A coupon day-count
 /// override scales that value by the ratio of coupon to index accrual.
 ///
-/// The model clock runs from evaluation to accrual start using the index
-/// day count. A relative strike `p` means `forward * (1 + p)`. Mean reversion
-/// `alpha` is positive and measured in inverse years. Short-rate volatility
-/// `sigma` is nonnegative and measured in absolute rate units per square-root
-/// year. Both must be finite. Zero volatility gives discounted intrinsic value.
+/// The fixing date determines when the payoff becomes intrinsic. For a
+/// future fixing, the bond option expires at the accrual start and the bond
+/// matures on the payment date. The index day-count convention measures
+/// both times from valuation. The standard bond-option identity assumes
+/// fixing at accrual start and payment at accrual end.
+///
+/// A relative strike `p` means `forward * (1 + p)`. Mean reversion `alpha`
+/// is positive and measured in inverse years. Short-rate volatility `sigma`
+/// is nonnegative and measured in absolute rate units per square-root year.
+/// Both must be finite. Zero volatility gives discounted intrinsic value.
 ///
 /// When [`DiscountPolicy`] selects another payment curve, the pricer scales
-/// the result by the ratio of the two discount factors at payment.
-///
+/// the result by the payment-date discount factor on that curve divided by
+/// the corresponding factor on the projection curve.
 ///
 /// Use a positive notional in the trade currency. The trade side determines
 /// the sign of both value and sensitivities.
@@ -53,11 +58,17 @@ impl ClosedFormHullWhiteCapletPricer {
     }
 }
 
-/// ZCB price standard deviation. `exp_m1` retains precision at small positive alpha.
-fn bond_volatility(alpha: f64, sigma: f64, time_to_start: f64, time_to_payment: f64) -> f64 {
-    let duration = -(-alpha * (time_to_payment - time_to_start)).exp_m1() / alpha;
-    let variance_time = -(-2.0 * alpha * time_to_start).exp_m1() / (2.0 * alpha);
-    sigma * duration * variance_time.sqrt()
+/// Standard deviation of the log forward bond price at option expiry.
+/// `exp_m1` retains precision at small positive mean reversion.
+fn bond_volatility(
+    alpha: f64,
+    sigma: f64,
+    time_to_accrual_start: f64,
+    time_to_payment: f64,
+) -> f64 {
+    let bond_loading = -(-alpha * (time_to_payment - time_to_accrual_start)).exp_m1() / alpha;
+    let variance_time = -(-2.0 * alpha * time_to_accrual_start).exp_m1() / (2.0 * alpha);
+    sigma * bond_loading * variance_time.sqrt()
 }
 
 fn bond_option_value(
@@ -93,17 +104,22 @@ pub(super) fn hull_white_value(
     sigma: f64,
 ) -> Result<Recorded> {
     let coupon = inputs.coupon;
-    let clock = inputs.index_day_counter;
+    let index_day_counter = inputs.index_day_counter;
     let start_date = coupon.start_accrual_date();
-    let time_to_start = clock.year_fraction(market.today, start_date);
-    let time_to_payment = clock.year_fraction(market.today, coupon.payment_date());
-    if time_to_start <= 0.0 || sigma == 0.0 {
+    let time_to_accrual_start = index_day_counter.year_fraction(market.today, start_date);
+    let time_to_payment = index_day_counter.year_fraction(market.today, coupon.payment_date());
+    if time_to_accrual_start <= 0.0 || sigma == 0.0 {
         return inputs.intrinsic_value(market);
     }
-    let volatility = bond_volatility(alpha, sigma, time_to_start, time_to_payment);
-    let index_accrual = clock.year_fraction(start_date, coupon.end_accrual_date());
-    let strike_factor = index_accrual.mul_add(inputs.strike, 1.0);
-    if index_accrual <= 0.0 || strike_factor <= 0.0 || !volatility.is_finite() || volatility < 0.0 {
+    let volatility = bond_volatility(alpha, sigma, time_to_accrual_start, time_to_payment);
+    let index_accrual_fraction =
+        index_day_counter.year_fraction(start_date, coupon.end_accrual_date());
+    let strike_factor = index_accrual_fraction.mul_add(inputs.strike, 1.0);
+    if index_accrual_fraction <= 0.0
+        || strike_factor <= 0.0
+        || !volatility.is_finite()
+        || volatility < 0.0
+    {
         return Err(QSError::InvalidValueErr(
             "Invalid Hull-White accrual, bond strike or bond volatility".into(),
         ));
@@ -122,7 +138,7 @@ pub(super) fn hull_white_value(
         volatility,
         discount_at_start,
         discount_at_payment,
-    ) * (inputs.accrual / index_accrual);
+    ) * (inputs.coupon_accrual_fraction / index_accrual_fraction);
     if market.projection_index == market.discount_index {
         Ok(value)
     } else {
@@ -197,10 +213,22 @@ mod tests {
         let curve = FlatForwardTermStructure::new(today(), SIMPLE_RATE, RateDefinition::default());
         let model = HullWhite::new(MEAN_REVERSION, &curve);
         // One year to reset and 90 more days to payment, both on ACT/360.
-        let reset = 365.0 / 360.0;
-        let payment = 455.0 / 360.0;
-        let caplet = model.caplet_price(0.05, reset, payment, SHORT_RATE_VOL, &curve)?;
-        let floorlet = model.floorlet_price(0.03, reset, payment, SHORT_RATE_VOL, &curve)?;
+        let time_to_accrual_start = 365.0 / 360.0;
+        let time_to_payment = 455.0 / 360.0;
+        let caplet = model.caplet_price(
+            0.05,
+            time_to_accrual_start,
+            time_to_payment,
+            SHORT_RATE_VOL,
+            &curve,
+        )?;
+        let floorlet = model.floorlet_price(
+            0.03,
+            time_to_accrual_start,
+            time_to_payment,
+            SHORT_RATE_VOL,
+            &curve,
+        )?;
         assert!((price(CapletFloorletType::Caplet, 0.05)? - NOTIONAL_USD * caplet).abs() < 1e-6);
         assert!(
             (price(CapletFloorletType::Floorlet, 0.03)? - NOTIONAL_USD * floorlet).abs() < 1e-6

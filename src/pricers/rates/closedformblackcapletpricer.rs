@@ -17,13 +17,17 @@ use crate::{
 
 /// Prices a caplet or floorlet using the Black (log-normal) model.
 ///
-/// The market index sets projection conventions and the option clock.
-/// An explicit coupon day count overrides the payment accrual only.
-/// Rates and strikes are decimals. The surface must supply Black volatility.
+/// Black expiry is the fixing date. The index day-count convention measures
+/// the year fraction from valuation to fixing. The coupon day-count convention
+/// measures the accrual fraction between the contractual start and end dates.
+/// It defaults to the index convention and affects only the payoff amount.
+/// Rates, strikes and annualized lognormal volatilities are decimals.
 ///
-/// Option time runs from valuation to fixing. With historical fixings enabled,
-/// an observed fixing determines any unpaid payoff. Settled payments have
-/// zero value. A [`DiscountPolicy`] can select a separate payment curve.
+/// For a past fixing, the pricer uses the observed rate when historical
+/// fixings are enabled. On the fixing date it uses the projected rate.
+/// In both cases it discounts the intrinsic payoff to the valuation date.
+/// Payments before valuation have zero value. A [`DiscountPolicy`] can select
+/// a separate curve for discounting the payment.
 ///
 /// A relative strike of `0.01` means 101% of the projected rate. The pricer
 /// resolves this strike before querying the surface and keeps it fixed when
@@ -102,7 +106,7 @@ pub(super) fn black_value(
             black_put_ad(inputs.rate, inputs.strike, volatility, time_to_fixing)?
         }
     };
-    Ok(market.payment_discount(inputs.coupon)? * payoff * inputs.accrual)
+    Ok(market.payment_discount(inputs.coupon)? * payoff * inputs.coupon_accrual_fraction)
 }
 
 impl Pricer for ClosedFormBlackCapletPricer {
@@ -173,6 +177,35 @@ mod tests {
             assert!(
                 (price(&caplet, BLACK_VOL)? - expected).abs() < 1e-4,
                 "{strike:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn term_sofr_uses_act_360_even_when_the_curve_uses_act_365_fixed() -> Result<()> {
+        // Both curves imply 1% growth from 2 January to 2 April (90 days).
+        // The Term SOFR fixing is projected today at 1% / (90/360) = 4%.
+        let strike = 0.03;
+        let coupon = quarterly_coupon(
+            today(),
+            CapletFloorletType::Caplet,
+            Strike::Absolute(strike),
+        );
+        let trade = CapletFloorletTrade::new(coupon, today(), NOTIONAL_USD, Side::LongReceive);
+        let expected = NOTIONAL_USD * (90.0 / 360.0) * (0.04 - strike) / 1.01;
+
+        for (curve_day_counter, curve_rate) in [
+            (DayCounter::Actual360, 0.04),
+            (DayCounter::Actual365, 0.04 * 365.0 / 360.0),
+        ] {
+            let market = flat_market_with_day_counter(curve_rate, curve_day_counter);
+            let result =
+                ClosedFormBlackCapletPricer::new().evaluate(&trade, &[Request::Value], &market)?;
+            let price = result.price().expect("discounted caplet payoff");
+            assert!(
+                (price - expected).abs() < 1e-8,
+                "{curve_day_counter:?} curve gave {price}, expected {expected}"
             );
         }
         Ok(())
@@ -306,12 +339,12 @@ mod lifecycle_tests {
         provider
     }
 
-    fn optionlet(kind: CapletFloorletType, fixing: Date) -> CapletFloorlet {
+    fn optionlet(kind: CapletFloorletType, fixing_date: Date) -> CapletFloorlet {
         CapletFloorlet::new(
             "TEST".into(),
             MarketIndex::TermSOFR3m,
             Currency::USD,
-            fixing,
+            fixing_date,
             Date::new(2025, 7, 2),
             Date::new(2025, 10, 2),
             Date::new(2025, 10, 2),
@@ -409,9 +442,9 @@ mod lifecycle_tests {
         let mut provider = optionlet_provider();
         let today = provider.evaluation_date();
         let past = Date::new(2024, 12, 31);
-        let trade = |fixing, side| {
+        let trade = |fixing_date, side| {
             CapletFloorletTrade::new(
-                optionlet(CapletFloorletType::Caplet, fixing),
+                optionlet(CapletFloorletType::Caplet, fixing_date),
                 today,
                 1_000_000.0,
                 side,
@@ -434,9 +467,9 @@ mod lifecycle_tests {
         let fixed = pricer.evaluate(&long, &requests, &provider)?;
         let short = pricer.evaluate(&trade(past, Side::PayShort), &requests, &provider)?;
         assert_scale(&fixed, &short, -1.0);
-        let payment = Date::new(2025, 10, 2);
-        let accrual = DayCounter::Actual360.year_fraction(Date::new(2025, 7, 2), payment);
-        let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment) * 0.9;
+        let payment_date = Date::new(2025, 10, 2);
+        let accrual = DayCounter::Actual360.year_fraction(Date::new(2025, 7, 2), payment_date);
+        let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment_date) * 0.9;
         assert!((fixed.price().unwrap() - expected_eur).abs() < 1e-8);
         provider.evaluation_date = Date::new(2025, 10, 3);
         let settled = pricer.evaluate(&long, &requests, &provider)?;

@@ -20,7 +20,8 @@ use crate::{
 ///
 /// The quoted price is `100 * (1 - F)`, where `F` is the annual forward rate
 /// in decimal units. A forward of 4.75% implies a quote of 95.25. The curve
-/// supplies discount factors and the contract supplies the accrual convention.
+/// supplies discount factors for the start and end dates. The contract's
+/// day-count convention determines the accrual fraction for the implied rate.
 /// This quote is independent of trade side, contract count, multiplier and
 /// entry price. The model omits the futures convexity adjustment.
 ///
@@ -284,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn futures_use_contract_accrual_independently_of_curve_clock() -> Result<()> {
+    fn futures_use_the_contract_day_count_when_the_curve_day_count_varies() -> Result<()> {
         use crate::prelude::{
             Currency, CurveConfiguration, DayCounter, Interpolator, PricingContext, Quote,
             QuoteLevels, QuoteStore,
@@ -300,13 +301,13 @@ mod tests {
             .with_futures_price(96.0)
             .build()?;
         let trade = RateFuturesTrade::new(instrument, date, 1.0, Side::LongReceive);
-        for clock in [DayCounter::Actual360, DayCounter::Actual365] {
+        for curve_day_counter in [DayCounter::Actual360, DayCounter::Actual365] {
             let reprice = |price| -> Result<EvaluationResults> {
                 let mut quotes = QuoteStore::new(date);
                 quotes.add_quote(Quote::new(CONTRACT.parse()?, QuoteLevels::with_mid(price)));
                 let config = CurveConfiguration::new(
                     MarketIndex::SOFR,
-                    clock,
+                    curve_day_counter,
                     Interpolator::LogLinear,
                     true,
                     vec![CONTRACT.into()],

@@ -41,9 +41,14 @@ use std::collections::HashSet;
 /// per square-root year. Volatility can be supplied directly or resolved by
 /// the shared Hull-White calibration from a surface or cube.
 ///
-/// Curve inputs remain on the AD capture throughout the decomposition, including
-/// the implicit critical-rate solve, so [`Request::Sensitivities`] returns
-/// sensitivities to the requested curve and calibration volatility pillars.
+/// The model measures time to option expiry and each underlying payment
+/// from the projection curve's reference date. It uses the calibration curve's
+/// day count when available, otherwise the projection curve's day count,
+/// falling back to the index convention. Each fixed coupon uses its own
+/// day count to calculate its accrual fraction.
+///
+/// [`Request::Sensitivities`] includes curve risk through the critical-rate
+/// solve and, for calibrated volatility, exposure to the calibration quotes.
 ///
 /// When a [`DiscountPolicy`] selects a curve different from the swap's forward
 /// curve, each bond-option component receives the same deterministic
@@ -269,11 +274,11 @@ impl ClosedFormHullWhiteSwaptionPricer {
         let forward_curve = state.get_discount_curve_element(&forward_index)?.curve();
         let reference_date = forward_curve.reference_date();
         let rate_definition = forward_index.rate_index_details()?.rate_definition();
-        let day_counter = parameters
+        let model_day_counter = parameters
             .day_counter()
             .or_else(|| forward_curve.day_counter())
             .unwrap_or_else(|| rate_definition.day_counter());
-        let option_time = day_counter.year_fraction(reference_date, swaption.expiry_date());
+        let option_time = model_day_counter.year_fraction(reference_date, swaption.expiry_date());
         if option_time < 0.0 {
             return Err(QSError::InvalidValueErr(format!(
                 "Swaption expiry {} is before curve reference date {reference_date}",
@@ -328,7 +333,7 @@ impl ClosedFormHullWhiteSwaptionPricer {
             } else {
                 accrual * swaption.strike()
             };
-            let bond_time = day_counter.year_fraction(reference_date, payment_date);
+            let bond_time = model_day_counter.year_fraction(reference_date, payment_date);
             terms.push(JamshidianTerm {
                 payment_date,
                 coefficient,
@@ -737,8 +742,8 @@ mod tests {
                 },
             )],
         );
-        // Deliberately differs from the SOFR index clock: calibration and pricing
-        // must both use the curve's time scale.
+        // SOFR uses ACT/360. Calibration and pricing must both use the
+        // curve's ACT/365 convention for the model year fractions.
         let curve = FlatForwardTermStructure::new(
             reference_date(),
             Recorded::from(RATE),

@@ -17,12 +17,15 @@ use crate::{
 /// See [`super::closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer`]
 /// for the single-period formula.
 ///
-/// `alpha` is in inverse years and `sigma` is absolute rate volatility per
-/// square-root year. Index metadata supplies accrual/rate conventions.
-/// Option times run from evaluation to accrual start and relative strikes
-/// mean `F * (1 + p)`. A coupon day count overrides only payment accrual.
-/// Evaluation requires finite alpha > 0 and finite sigma >= 0. At zero
-/// volatility each coupon pays its discounted intrinsic value.
+/// For each future fixing, the index day-count convention determines
+/// time to accrual start and time to payment. A coupon day-count override
+/// changes only the accrual fraction used to scale the payoff. Relative
+/// strikes are proportional to each coupon's forward rate.
+///
+/// Mean reversion `alpha` is positive and measured in inverse years.
+/// Short-rate volatility `sigma` is nonnegative and measured in absolute
+/// rate units per square-root year. Both parameters must be finite.
+/// At zero volatility each coupon is worth its discounted intrinsic value.
 ///
 /// Use a positive notional in the trade currency. The trade side determines
 /// the sign of both value and sensitivities.
@@ -97,21 +100,31 @@ mod tests {
         let market = flat_market(SIMPLE_RATE);
         let curve = FlatForwardTermStructure::new(today(), SIMPLE_RATE, RateDefinition::default());
         let model = HullWhite::new(MEAN_REVERSION, &curve);
-        let clock = DayCounter::Actual360;
+        let index_day_counter = DayCounter::Actual360;
         for (kind, strike) in [(CapFloorType::Cap, 0.05), (CapFloorType::Floor, 0.03)] {
             let trade = quarterly_strip(kind, Strike::Absolute(strike));
             let result = engine.evaluate(&trade, &[Request::Value], &market)?;
             let mut expected = 0.0;
             for coupon in trade.instrument().caplet_floorlets() {
-                let reset = clock.year_fraction(today(), coupon.start_accrual_date());
-                let payment = clock.year_fraction(today(), coupon.payment_date());
+                let time_to_accrual_start =
+                    index_day_counter.year_fraction(today(), coupon.start_accrual_date());
+                let time_to_payment =
+                    index_day_counter.year_fraction(today(), coupon.payment_date());
                 let premium = match kind {
-                    CapFloorType::Cap => {
-                        model.caplet_price(strike, reset, payment, SHORT_RATE_VOL, &curve)?
-                    }
-                    CapFloorType::Floor => {
-                        model.floorlet_price(strike, reset, payment, SHORT_RATE_VOL, &curve)?
-                    }
+                    CapFloorType::Cap => model.caplet_price(
+                        strike,
+                        time_to_accrual_start,
+                        time_to_payment,
+                        SHORT_RATE_VOL,
+                        &curve,
+                    )?,
+                    CapFloorType::Floor => model.floorlet_price(
+                        strike,
+                        time_to_accrual_start,
+                        time_to_payment,
+                        SHORT_RATE_VOL,
+                        &curve,
+                    )?,
                 };
                 expected += premium;
             }

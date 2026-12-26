@@ -24,6 +24,7 @@ use crate::{
         capfloor::CapFloorTrade,
         capletfloorlet::{CapletFloorlet, CapletFloorletTrade, CapletFloorletType},
     },
+    rates::interestrate::RateDefinition,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::Strike,
@@ -216,24 +217,29 @@ impl PricerState for OptionletMarket {
 }
 
 impl OptionletMarket {
-    fn observed_or_projected_rate(&self, coupon: &CapletFloorlet) -> Result<Recorded> {
+    fn observed_or_projected_rate(
+        &self,
+        coupon: &CapletFloorlet,
+        index_rate: RateDefinition,
+    ) -> Result<Recorded> {
         if coupon.fixing_date() < self.today && self.data.anchor_fixings() {
             return Ok(Recorded::from(
                 self.get_fixing(&self.projection_index, coupon.fixing_date())?,
             ));
         }
-        let rate = self
-            .projection_index
-            .rate_index_details()?
-            .rate_definition();
-        self.get_discount_curve_element(&self.projection_index)?
-            .curve()
-            .forward_rate(
-                coupon.start_accrual_date(),
-                coupon.end_accrual_date(),
-                rate.compounding(),
-                rate.frequency(),
-            )
+        // The curve supplies discount factors. The index convention determines
+        // how to annualize the implied return over the accrual period.
+        let start = coupon.start_accrual_date();
+        let end = coupon.end_accrual_date();
+        let projection_curve = self
+            .get_discount_curve_element(&self.projection_index)?
+            .curve();
+        index_rate.forward_from_discounts(
+            start,
+            end,
+            projection_curve.discount_factor(start)?,
+            projection_curve.discount_factor(end)?,
+        )
     }
 
     pub(super) fn payment_discount(&self, coupon: &CapletFloorlet) -> Result<Recorded> {
@@ -243,7 +249,11 @@ impl OptionletMarket {
     }
 
     fn unit_value(&self, coupon: &CapletFloorlet, model: Model) -> Result<Recorded> {
-        let rate = self.observed_or_projected_rate(coupon)?;
+        let index_rate = self
+            .projection_index
+            .rate_index_details()?
+            .rate_definition();
+        let rate = self.observed_or_projected_rate(coupon, index_rate)?;
         // A relative rate-option strike is a proportional offset. Freeze the
         // resolved strike for the derivative of this valuation.
         let strike = match coupon.strike() {
@@ -251,21 +261,16 @@ impl OptionletMarket {
             Strike::Atm => rate.value(),
             Strike::Relative(proportion) => rate.value() * (1.0 + proportion),
         };
-        let index_day_counter = self
-            .projection_index
-            .rate_index_details()?
-            .rate_definition()
-            .day_counter();
-        let accrual = coupon
-            .day_counter()
-            .unwrap_or(index_day_counter)
+        let index_day_counter = index_rate.day_counter();
+        let coupon_day_counter = coupon.day_counter().unwrap_or(index_day_counter);
+        let coupon_accrual_fraction = coupon_day_counter
             .year_fraction(coupon.start_accrual_date(), coupon.end_accrual_date());
         let inputs = OptionletInputs {
             coupon,
             rate,
             strike,
             index_day_counter,
-            accrual,
+            coupon_accrual_fraction,
         };
         if coupon.fixing_date() <= self.today {
             return inputs.intrinsic_value(self);
@@ -316,7 +321,7 @@ pub(super) struct OptionletInputs<'a> {
     pub(super) rate: Recorded,
     pub(super) strike: f64,
     pub(super) index_day_counter: DayCounter,
-    pub(super) accrual: f64,
+    pub(super) coupon_accrual_fraction: f64,
 }
 
 impl OptionletInputs<'_> {
@@ -325,7 +330,9 @@ impl OptionletInputs<'_> {
             CapletFloorletType::Caplet => self.rate - self.strike,
             CapletFloorletType::Floorlet => Recorded::from(self.strike) - self.rate,
         };
-        Ok(market.payment_discount(self.coupon)? * payoff.max(Recorded::zero()) * self.accrual)
+        Ok(market.payment_discount(self.coupon)?
+            * payoff.max(Recorded::zero())
+            * self.coupon_accrual_fraction)
     }
 }
 
@@ -367,10 +374,15 @@ pub(super) mod test_support {
 
     /// One USD curve, quoted as a simple annual rate on ACT/360.
     pub fn flat_market(rate: f64) -> FlatMarket {
+        flat_market_with_day_counter(rate, DayCounter::Actual360)
+    }
+
+    pub fn flat_market_with_day_counter(rate: f64, curve_day_counter: DayCounter) -> FlatMarket {
         let index = MarketIndex::TermSOFR3m;
-        let curve =
-            FlatForwardTermStructure::new(today(), Recorded::from(rate), RateDefinition::default())
-                .with_pillar_label("discount_rate".into());
+        let curve_rate =
+            RateDefinition::new(curve_day_counter, Compounding::Simple, Frequency::Annual);
+        let curve = FlatForwardTermStructure::new(today(), Recorded::from(rate), curve_rate)
+            .with_pillar_label("discount_rate".into());
         let mut elements = ConstructedElementStore::default();
         elements.discount_curves_mut().insert(
             index.clone(),
@@ -474,11 +486,11 @@ pub(super) mod test_support {
     /// Black value in USD and derivative per unit of decimal Black volatility.
     /// The caller supplies the expected strike separately from the contract.
     pub fn black_price_and_vega(coupon: &CapletFloorlet, strike: f64) -> (f64, f64) {
-        let expiry = DayCounter::Actual360.year_fraction(today(), coupon.fixing_date());
+        let time_to_fixing = DayCounter::Actual360.year_fraction(today(), coupon.fixing_date());
         let accrual = DayCounter::Actual360
             .year_fraction(coupon.start_accrual_date(), coupon.end_accrual_date());
         let rate = forward(coupon);
-        let deviation = BLACK_VOL * expiry.sqrt();
+        let deviation = BLACK_VOL * time_to_fixing.sqrt();
         let d1 = (rate / strike).ln() / deviation + 0.5 * deviation;
         let d2 = d1 - deviation;
         let premium = match coupon.payoff_type() {
@@ -487,7 +499,10 @@ pub(super) mod test_support {
         };
         let density = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
         let scale = NOTIONAL_USD * accrual * discount(coupon.payment_date());
-        (scale * premium, scale * rate * density * expiry.sqrt())
+        (
+            scale * premium,
+            scale * rate * density * time_to_fixing.sqrt(),
+        )
     }
 
     fn sensitivity(results: &EvaluationResults, label: &str) -> f64 {

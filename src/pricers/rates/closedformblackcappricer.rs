@@ -13,12 +13,13 @@ use crate::{
 
 /// Prices a cap/floor strip by summing Black caplet/floorlet values.
 ///
-/// Each coupon uses its index conventions for projection and time to fixing.
-/// A coupon day count overrides only payment accrual. Rates, strikes and
-/// annualized Black volatilities are decimals. With historical fixings enabled,
-/// observed rates determine fixed but unpaid coupons.
+/// Each optionlet expires on its fixing date. The index day-count convention
+/// determines time to expiry. A coupon day-count override changes only the
+/// accrual fraction used to scale the payoff. Rates, strikes and annualized
+/// Black volatilities are decimals. With historical fixings enabled, past
+/// observations determine fixed but unpaid coupons.
 ///
-/// The pricer resolves `Strike::Atm` to each coupon's own forward and
+/// For future fixings, the pricer resolves `Strike::Atm` to each coupon's forward and
 /// `Strike::Relative(p)` to `forward * (1 + p)` before querying the surface.
 /// A [`DiscountPolicy`] can select a separate payment curve.
 ///

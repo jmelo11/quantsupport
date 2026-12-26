@@ -12,20 +12,44 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// Convention for converting accrual dates to a day count and a year fraction.
+/// Day-count convention used to measure the interval between two dates.
+///
+/// [`Self::day_count`] returns the number of days under the convention.
+/// [`Self::year_fraction`] expresses the same interval in years. For a
+/// coupon, this year fraction is the accrual fraction applied to the rate.
+///
+/// A 90-day deposit at 4% simple interest pays 1% of principal under ACT/360.
+/// ACT/365 Fixed counts the same 90 days but divides by 365.
+///
+/// ```
+/// use quantsupport::prelude::{Date, DayCounter};
+///
+/// let start = Date::new(2025, 1, 2);
+/// let end = Date::new(2025, 4, 2);
+/// let act_360 = DayCounter::Actual360;
+/// let act_365_fixed = DayCounter::Actual365;
+/// assert_eq!(act_360.day_count(start, end), 90);
+/// assert_eq!(act_365_fixed.day_count(start, end), 90);
+/// assert_eq!(act_360.year_fraction(start, end), 90.0 / 360.0);
+/// assert_eq!(act_365_fixed.year_fraction(start, end), 90.0 / 365.0);
+/// let interest = 100_000.0 * 0.04 * act_360.year_fraction(start, end);
+/// assert!((interest - 1_000.0).abs() < 1e-10);
+/// ```
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DayCounter {
-    /// Actual calendar days divided by 360.
+    /// ACT/360 divides elapsed calendar days by 360.
     Actual360,
-    /// Actual calendar days divided by 365, including leap years.
+    /// ACT/365 Fixed divides elapsed calendar days by 365, even in a leap year.
     Actual365,
-    /// 30/360 (ISMA) with the month-end adjustments in [`Thirty360`].
+    /// 30/360 (ISMA) applies the month-end adjustments in [`Thirty360`].
     Thirty360,
-    /// US-style 30/360 with the February adjustments in [`Thirty360US`].
+    /// This 30/360 variant treats each February month-end as day 30.
+    /// See [`Thirty360US`] for differences from US/NASD rules.
     Thirty360US,
-    /// Calendar-year Actual/Actual including complete intervening years.
+    /// ACT/ACT (ISDA) divides days in each calendar year by 365 or 366
+    /// according to that year, then adds the fractions.
     ActualActual,
-    /// Brazil Settlement Business/252 day count convention.
+    /// Business/252 counts business days on the Brazil settlement calendar.
     Business252,
 }
 
@@ -64,7 +88,7 @@ impl TryFrom<String> for DayCounter {
         match s.to_ascii_lowercase().as_str() {
             "actual360" => Ok(Self::Actual360),
             "actual365" => Ok(Self::Actual365),
-            "thirty360" => Ok(Self::Thirty360), // to match curveengine
+            "thirty360" => Ok(Self::Thirty360),
             "thirty360us" => Ok(Self::Thirty360US),
             "actualactual" => Ok(Self::ActualActual),
             "business252" => Ok(Self::Business252),

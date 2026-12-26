@@ -24,7 +24,12 @@ where
     /// # Errors
     /// Returns an error if the discount factor cannot be computed for the date.
     fn discount_factor(&self, date: Date) -> Result<T>;
-    /// Calculates the forward rate between two dates with the specified compounding and frequency.
+    /// Returns the annualized forward rate for the period using this curve's
+    /// day-count convention and the requested compounding and frequency.
+    ///
+    /// An index or contract may use a different day-count convention.
+    /// In that case, convert the ratio of the two discount factors using
+    /// the year fraction specified by the index or contract.
     ///
     /// # Errors
     /// Returns an error if the forward rate cannot be computed for the date range.

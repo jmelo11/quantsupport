@@ -8,9 +8,9 @@ use crate::{
 
 use super::compounding::Compounding;
 
-/// Day count, compounding, and frequency used to interpret a decimal rate.
+/// Day-count convention, compounding method and compounding frequency for a rate.
 ///
-/// The default is Actual360, Simple compounding, and Annual frequency.
+/// The default is simple interest on ACT/360. The frequency field defaults to annual.
 ///
 /// # Example
 /// ```
@@ -43,7 +43,9 @@ impl RateDefinition {
         }
     }
 
-    /// Converts the discount ratio on a contract period using its own accrual basis.
+    /// Converts the ratio of start and end discount factors into an annualized
+    /// forward rate. This rate definition sets the day-count convention for
+    /// the accrual period, which may differ from the curve's convention.
     pub(crate) fn forward_from_discounts<T: Scalar>(
         self,
         start: Date,
@@ -124,7 +126,7 @@ impl RateDefinition {
         self.day_counter
     }
 
-    /// Replaces the day count while preserving compounding and frequency.
+    /// Changes the day-count convention and keeps the compounding method and frequency.
     #[must_use]
     pub const fn with_day_counter(mut self, day_counter: DayCounter) -> Self {
         self.day_counter = day_counter;
