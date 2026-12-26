@@ -233,7 +233,16 @@ mod tests {
                 )]))
         }
 
-        fn curve(context: &PricingContext) -> Result<DiscountCurveElement> {
+        fn mid(context: &PricingContext, identifier: &str) -> Result<f64> {
+            context
+                .quote_store()
+                .quote(identifier)
+                .ok_or_else(|| QSError::NotFoundErr(format!("expected quote {identifier}")))?
+                .levels()
+                .value(Level::Mid)
+        }
+
+        fn curve(context: &impl MarketDataProvider) -> Result<DiscountCurveElement> {
             context
                 .handle_request(
                     &MarketDataRequest::default().with_constructed_elements_request(vec![
@@ -272,21 +281,10 @@ mod tests {
             ScenarioType::Absolute,
         )])
         .apply(&future)?;
-        let data = stressed.handle_request(
-            &MarketDataRequest::default().with_constructed_elements_request(vec![
-                ConstructedElementRequest::DiscountCurve {
-                    market_index: MarketIndex::SOFR,
-                },
-            ]),
-        )?;
         let date = horizon + Period::new(3, TimeUnit::Years);
+        let shocked = Fixture::curve(&stressed)?;
         assert!(
-            data.constructed_elements()
-                .discount_curve(&MarketIndex::SOFR)
-                .unwrap()
-                .curve()
-                .discount_factor(date)?
-                .value()
+            shocked.curve().discount_factor(date)?.value()
                 < advanced.curve().discount_factor(date)?.value()
         );
         assert_eq!(source.evaluation_date(), Date::new(2026, 1, 5));
@@ -360,17 +358,14 @@ mod tests {
         let values =
             ImpliedQuotePricer::new(&future, future.constructed_elements().discount_curves())
                 .quotes(&details)?;
-        for (details, value) in details.iter().zip(values) {
+        assert_eq!(values.len(), details.len());
+        assert!(!details.is_empty());
+        for (quote, value) in details.iter().zip(values) {
+            let identifier = quote.identifier();
+            let quoted = Fixture::mid(&future, &identifier)?;
             assert!(
-                (value
-                    - future
-                        .quote_store()
-                        .quote(&details.identifier())
-                        .unwrap()
-                        .levels()
-                        .value(Level::Mid)?)
-                .abs()
-                    < 1e-9
+                (value - quoted).abs() < 1e-9,
+                "{identifier}: {value} vs {quoted}"
             );
         }
         Ok(())
@@ -409,30 +404,12 @@ mod tests {
                 .with_recovery_override(MarketIndex::Credit("ACME".into()), 0.2),
         )?;
         assert!((overridden.credit_curve_configurations()[0].recovery() - 0.2).abs() < 1e-12);
-        let original_spread = future
-            .quote_store()
-            .quote(cds[1])
-            .unwrap()
-            .levels()
-            .value(Level::Mid)?;
-        let overridden_spread = overridden
-            .quote_store()
-            .quote(cds[1])
-            .unwrap()
-            .levels()
-            .value(Level::Mid)?;
+        let original_spread = Fixture::mid(&future, cds[1])?;
+        let overridden_spread = Fixture::mid(&overridden, cds[1])?;
         assert!((overridden_spread / original_spread - 4.0 / 3.0).abs() < 1e-12);
 
         future.initialize()?;
-        assert_eq!(
-            future
-                .quote_store()
-                .quote(vol)
-                .unwrap()
-                .levels()
-                .value(Level::Mid)?,
-            0.25
-        );
+        assert_eq!(Fixture::mid(&future, vol)?, 0.25);
         let credit = future
             .constructed_elements()
             .credit_curve(&MarketIndex::Credit("ACME".into()))
@@ -462,13 +439,8 @@ mod tests {
             let implied = CdsPricer::new()
                 .evaluate(&trade, &[Request::FairRate(0)], &future)?
                 .fair_rate()
-                .unwrap();
-            let target = future
-                .quote_store()
-                .quote(id)
-                .unwrap()
-                .levels()
-                .value(Level::Mid)?;
+                .expect("implied CDS par spread");
+            let target = Fixture::mid(&future, id)?;
             assert!(
                 (implied - target).abs() < 1e-8,
                 "{id}: {implied} vs {target}"
@@ -516,15 +488,12 @@ mod tests {
     fn same_date_is_identity_and_backward_dates_fail() -> Result<()> {
         let source = Fixture::context()?;
         let same = source.advance_to(&ForwardMarketConfiguration::new(source.evaluation_date()))?;
+        assert_eq!(
+            same.quote_store().quotes().len(),
+            source.quote_store().quotes().len()
+        );
         for (id, quote) in source.quote_store().quotes() {
-            assert_eq!(
-                quote.levels().value(Level::Mid)?,
-                same.quote_store()
-                    .quote(id)
-                    .unwrap()
-                    .levels()
-                    .value(Level::Mid)?
-            );
+            assert_eq!(quote.levels().value(Level::Mid)?, Fixture::mid(&same, id)?);
         }
         assert!(source
             .advance_to(&ForwardMarketConfiguration::new(
@@ -534,8 +503,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn supplied_financing_dividends_and_fx_export_as_rebuildable_inputs() -> Result<()> {
+    /// Flat 4% equity financing, 1% dividend yield and 2% EUR collateral rate.
+    fn equity_and_fx_market() -> Result<(PricingContext, MarketIndex)> {
         let mut source = Fixture::context()?;
         let today = source.evaluation_date();
         let index = MarketIndex::Equity("AAPL".into());
@@ -544,40 +513,26 @@ mod tests {
             Compounding::Continuous,
             Frequency::Annual,
         );
+        let flat_curve = |rate: f64| {
+            Rc::new(RefCell::new(FlatForwardTermStructure::new(
+                today,
+                Recorded::from(rate),
+                rate_definition,
+            )))
+        };
         let mut elements = ConstructedElementStore::default();
-        elements.discount_curves_mut().insert(
-            index.clone(),
-            DiscountCurveElement::new(
-                index.clone(),
-                Rc::new(RefCell::new(FlatForwardTermStructure::new(
-                    today,
-                    Recorded::from(0.04),
-                    rate_definition,
-                ))),
-            ),
-        );
+        for (curve_index, rate) in [
+            (index.clone(), 0.04),
+            (MarketIndex::Collateral(Currency::EUR, Currency::USD), 0.02),
+        ] {
+            elements.discount_curves_mut().insert(
+                curve_index.clone(),
+                DiscountCurveElement::new(curve_index, flat_curve(rate)),
+            );
+        }
         elements.dividend_curves_mut().insert(
             index.clone(),
-            DividendCurveElement::new(
-                index.clone(),
-                Rc::new(RefCell::new(FlatForwardTermStructure::new(
-                    today,
-                    Recorded::from(0.01),
-                    rate_definition,
-                ))),
-            ),
-        );
-        let eur = MarketIndex::Collateral(Currency::EUR, Currency::USD);
-        elements.discount_curves_mut().insert(
-            eur.clone(),
-            DiscountCurveElement::new(
-                eur,
-                Rc::new(RefCell::new(FlatForwardTermStructure::new(
-                    today,
-                    Recorded::from(0.02),
-                    rate_definition,
-                ))),
-            ),
+            DividendCurveElement::new(index.clone(), flat_curve(0.01)),
         );
         let mut fx = FxStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::from(1.10));
@@ -602,78 +557,54 @@ mod tests {
                 SmileType::Strike,
                 ids.into_iter().map(str::to_owned).collect(),
             )]);
-        let horizon = today + 180;
-        let future = source.advance_to(&ForwardMarketConfiguration::new(horizon))?;
-        assert!(!future.has_supplied_elements());
-        assert_eq!(future.dividend_curve_configurations().len(), 1);
+        Ok((source, index))
+    }
+
+    fn check_horizon_fixings(
+        source: &PricingContext,
+        future: &PricingContext,
+        index: &MarketIndex,
+        expected_equity: f64,
+    ) -> Result<()> {
+        let today = source.evaluation_date();
+        let horizon = future.evaluation_date();
         let preserved = source.advance_to(
             &ForwardMarketConfiguration::new(horizon).with_fixings(FixingRoll::Preserve),
         )?;
-        assert!(
-            (preserved.fixing_store().fixing(&index, horizon)?
-                - future.fixing_store().fixing(&index, horizon)?)
-            .abs()
-                < 1e-12
-        );
+        let equity = future.fixing_store().fixing(index, horizon)?;
+        assert!((equity - expected_equity).abs() < 1e-10);
+        assert!((preserved.fixing_store().fixing(index, horizon)? - equity).abs() < 1e-12);
         assert!(preserved
             .fixing_store()
             .fixing(&MarketIndex::SOFR, today + 1)
             .is_err());
+
         let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
-        assert!(
-            (future.fixing_store().fixing(&pair, horizon)?
-                - future
-                    .fx_store()
-                    .get_fx_rate(Currency::EUR, Currency::USD)?
-                    .value())
-            .abs()
-                < 1e-12
-        );
-
-        for quote in future.quote_store().quotes().values() {
-            let parsed = quote.details().identifier().parse::<QuoteDetails>()?;
-            assert_eq!(parsed.market_index(), quote.details().market_index());
-        }
-
-        assert!(
-            (future.fixing_store().fixing(&index, horizon)?
-                - 100.0 * (0.03_f64 * 180.0 / 365.0).exp())
-            .abs()
-                < 1e-10
-        );
-        let usd_factor = Fixture::curve(&source)?
+        let spot = future
+            .fx_store()
+            .get_fx_rate(Currency::EUR, Currency::USD)?
+            .value();
+        let usd_factor = Fixture::curve(source)?
             .curve()
             .discount_factor(horizon)?
             .value();
-        let expected_fx = 1.10 * (-0.02_f64 * 180.0 / 365.0).exp() / usd_factor;
-        assert!(
-            (future
-                .fx_store()
-                .get_fx_rate(Currency::EUR, Currency::USD)?
-                .value()
-                - expected_fx)
-                .abs()
-                < 1e-12
-        );
-        let serialized_fixings = serde_json::to_string(future.fixing_store()).unwrap();
-        let restored_fixings: FixingStore = serde_json::from_str(&serialized_fixings).unwrap();
-        assert!(
-            (restored_fixings.fixing(&index, horizon)?
-                - future.fixing_store().fixing(&index, horizon)?)
-            .abs()
-                < 1e-12
-        );
+        let years = DayCounter::Actual365.year_fraction(today, horizon);
+        let expected_fx = 1.10 * (-0.02 * years).exp() / usd_factor;
+        assert!((spot - expected_fx).abs() < 1e-12);
+        assert!((future.fixing_store().fixing(&pair, horizon)? - spot).abs() < 1e-12);
+
+        let serialized = serde_json::to_string(future.fixing_store()).expect("serialize fixings");
+        let restored: FixingStore = serde_json::from_str(&serialized).expect("restore fixings");
         let inverse = MarketIndex::FxPair(FxPair::new(Currency::USD, Currency::EUR)?);
-        assert!(
-            (restored_fixings.fixing(&inverse, horizon)?
-                * future
-                    .fx_store()
-                    .get_fx_rate(Currency::EUR, Currency::USD)?
-                    .value()
-                - 1.0)
-                .abs()
-                < 1e-12
-        );
+        assert!((restored.fixing(index, horizon)? - equity).abs() < 1e-12);
+        assert!((restored.fixing(&inverse, horizon)? * spot - 1.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    /// The NDF has fixed before the horizon but still awaits cash settlement.
+    fn check_ndf_settlements(today: Date, future: &PricingContext) -> Result<()> {
+        let horizon = future.evaluation_date();
+        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
         let fixing_date = horizon - 10;
         let delivery = horizon + 30;
         let realized = future.fixing_store().fixing(&pair, fixing_date)?;
@@ -687,19 +618,18 @@ mod tests {
                 },
             ]),
         )?;
-        let usd = data
-            .constructed_elements()
-            .discount_curve(&MarketIndex::SOFR)
-            .unwrap()
-            .curve()
-            .discount_factor(delivery)?
-            .value();
-        let eur = data
-            .constructed_elements()
-            .discount_curve(&MarketIndex::Collateral(Currency::EUR, Currency::USD))
-            .unwrap()
-            .curve()
-            .discount_factor(delivery)?
+        let discount = |index: MarketIndex| -> Result<f64> {
+            let curve = data
+                .constructed_elements()
+                .discount_curve(&index)
+                .ok_or_else(|| QSError::NotFoundErr(format!("discount curve {index}")))?;
+            Ok(curve.curve().discount_factor(delivery)?.value())
+        };
+        let usd = discount(MarketIndex::SOFR)?;
+        let eur = discount(MarketIndex::Collateral(Currency::EUR, Currency::USD))?;
+        let spot = future
+            .fx_store()
+            .get_fx_rate(Currency::EUR, Currency::USD)?
             .value();
         for settlement in [Currency::USD, Currency::EUR] {
             let instrument = MakeFxForward::default()
@@ -714,24 +644,29 @@ mod tests {
             let mut pricer = FxForwardPricer::new();
             pricer.set_discount_policy(Box::new(future.csa_policy()));
             let value = pricer
-                .evaluate(&trade, &[Request::Value, Request::Sensitivities], &future)?
+                .evaluate(&trade, &[Request::Value, Request::Sensitivities], future)?
                 .price()
-                .unwrap();
+                .expect("fixed NDF value");
             let expected = if settlement == Currency::USD {
                 (realized - 1.05) * usd
             } else {
-                (realized - 1.05) / realized
-                    * eur
-                    * future
-                        .fx_store()
-                        .get_fx_rate(Currency::EUR, Currency::USD)?
-                        .value()
+                (realized - 1.05) / realized * eur * spot
             };
             assert!(
                 (value - expected).abs() < 1e-12,
                 "NDF {settlement}: {value} vs {expected}"
             );
         }
+        Ok(())
+    }
+
+    fn check_equity_option_replay(
+        today: Date,
+        future: &PricingContext,
+        index: MarketIndex,
+        spot: f64,
+    ) -> Result<()> {
+        let horizon = future.evaluation_date();
         let expiry = today + Period::new(2, TimeUnit::Years);
         let option = MakeEquityEuropeanOption::default()
             .with_identifier("existing-equity-option".into())
@@ -744,11 +679,10 @@ mod tests {
             .build()?;
         let trade = EquityEuropeanOptionTrade::new(option, 1.0, today, Side::LongReceive);
         let actual = BlackEuropeanOptionPricer::new()
-            .evaluate(&trade, &[Request::Value, Request::Sensitivities], &future)?
+            .evaluate(&trade, &[Request::Value, Request::Sensitivities], future)?
             .price()
-            .unwrap();
+            .expect("equity option value");
         let time = DayCounter::Actual365.year_fraction(horizon, expiry);
-        let spot = 100.0 * (0.03_f64 * 180.0 / 365.0).exp();
         let forward = spot * (0.03 * time).exp();
         let expected = (-0.04 * time).exp()
             * BrownianMotion::<f64>::closed_form_price(forward, 100.0, 0.20, time, true)?;
@@ -756,14 +690,34 @@ mod tests {
             (actual - expected).abs() < 1e-9,
             "actual {actual} expected {expected}"
         );
-        let snapshot = MarketSnapshot::from_context("2026-01-05T12:00:00Z".parse()?, &future)?;
+        let snapshot = MarketSnapshot::from_context("2026-01-05T12:00:00Z".parse()?, future)?;
         let restored = snapshot.pricing_context(future.fixing_store().clone(), Level::Mid);
         let replay = BlackEuropeanOptionPricer::new()
             .evaluate(&trade, &[Request::Value], &restored)?
             .price()
-            .unwrap();
+            .expect("equity option value");
         assert!((replay - actual).abs() < 1e-12);
         Ok(())
+    }
+
+    #[test]
+    fn supplied_financing_dividends_and_fx_export_as_rebuildable_inputs() -> Result<()> {
+        let (source, index) = equity_and_fx_market()?;
+        let today = source.evaluation_date();
+        let horizon = today + 180;
+        let future = source.advance_to(&ForwardMarketConfiguration::new(horizon))?;
+        assert!(!future.has_supplied_elements());
+        assert_eq!(future.dividend_curve_configurations().len(), 1);
+        assert!(!future.quote_store().quotes().is_empty());
+        for quote in future.quote_store().quotes().values() {
+            let parsed = quote.details().identifier().parse::<QuoteDetails>()?;
+            assert_eq!(parsed.market_index(), quote.details().market_index());
+        }
+
+        let projected_spot = 100.0 * (0.03_f64 * 180.0 / 365.0).exp();
+        check_horizon_fixings(&source, &future, &index, projected_spot)?;
+        check_ndf_settlements(today, &future)?;
+        check_equity_option_replay(today, &future, index, projected_spot)
     }
 
     #[test]
@@ -775,16 +729,16 @@ mod tests {
         let after_base = source.advance_to(&config)?;
         let after = shock.apply(&after_base)?;
         assert_eq!(before.evaluation_date(), after.evaluation_date());
-        assert_eq!(
-            source
-                .quote_store()
-                .quote("ZeroRate_USD_SOFR_1Y")
-                .unwrap()
-                .levels()
-                .value(Level::Mid)?,
-            0.03
-        );
-        Recording::clear();
+        assert_eq!(Fixture::mid(&source, "ZeroRate_USD_SOFR_1Y")?, 0.03);
+        let maturity = after_base.evaluation_date() + Period::new(1, TimeUnit::Years);
+        let unshocked = Fixture::curve(&after_base)?
+            .curve()
+            .discount_factor(maturity)?
+            .value();
+        for curve in [Fixture::curve(&before)?, Fixture::curve(&after)?] {
+            assert!(curve.curve().discount_factor(maturity)?.value() < unshocked);
+        }
+        let _scope = crate::ad::RecordingScope::new();
         Recording::start();
         let mut input = Recorded::new(2.0);
         input.register_input();
@@ -792,8 +746,6 @@ mod tests {
         let _future = source.advance_to(&config)?;
         output.differentiate()?;
         assert!((input.derivative()?.value() - 4.0).abs() < 1e-12);
-        Recording::stop();
-        Recording::clear();
         Ok(())
     }
 
@@ -908,17 +860,7 @@ mod tests {
         )
         .with_volatility(VolatilityRoll::ForwardVariance);
         let future = source.advance_to(&config)?;
-        assert!(
-            (future
-                .quote_store()
-                .quote(ids[0])
-                .unwrap()
-                .levels()
-                .value(Level::Mid)?
-                - 0.20)
-                .abs()
-                < 1e-12
-        );
+        assert!((Fixture::mid(&future, ids[0])? - 0.20).abs() < 1e-12);
         let mut inverted = source.quote_store().clone();
         inverted.add_quote(Quote::new(ids[0].parse()?, QuoteLevels::with_mid(0.50)));
         inverted.add_quote(Quote::new(ids[1].parse()?, QuoteLevels::with_mid(0.10)));
@@ -981,6 +923,7 @@ mod tests {
             source.evaluation_date() + 30,
         ))?;
         assert_eq!(future.quote_level(), Level::Ask);
+        assert!(!future.quote_store().quotes().is_empty());
         for quote in future.quote_store().quotes().values() {
             assert!(quote.levels().ask().is_some());
             assert!(quote.levels().mid().is_none());
@@ -997,9 +940,19 @@ mod tests {
         let id = "Swaption_USD_SOFR_1Y_5Y_ATM_Black";
         quotes.add_quote(Quote::new(id.parse()?, QuoteLevels::with_mid(0.20)));
         let simulation: SimulationConfiguration = serde_json::from_value(serde_json::json!({
-        "market_index": "SOFR", "model": {"HullWhite": {"alpha": 0.1, "parameter_source": {"Fixed": {"sigma": 0.01}}}},
-        "n_paths": 3, "seed": 42, "horizon": "1Y", "frequency": "Monthly"
-    })).unwrap();
+            "market_index": "SOFR",
+            "model": {
+                "HullWhite": {
+                    "alpha": 0.1,
+                    "parameter_source": {"Fixed": {"sigma": 0.01}}
+                }
+            },
+            "n_paths": 3,
+            "seed": 42,
+            "horizon": "1Y",
+            "frequency": "Monthly"
+        }))
+        .expect("monthly Hull-White simulation");
         source = source
             .with_quote_store(quotes)
             .with_volatility_cube_configurations(vec![VolatilityCubeConfiguration::new(
@@ -1021,6 +974,7 @@ mod tests {
         let simulation = future.constructed_elements().simulations()[&MarketIndex::SOFR]
             .simulation()
             .borrow();
+        assert_eq!(simulation.dates().len(), 12);
         assert!(simulation.dates().iter().all(|date| *date > horizon));
         assert_eq!(simulation.n_paths(), 3);
         assert_eq!(
@@ -1154,12 +1108,7 @@ mod tests {
                 .curve()
                 .discount_factor(horizon + Period::new(3, TimeUnit::Years))?
                 .value();
-            let quoted = future
-                .quote_store()
-                .quote(quote_id)
-                .unwrap()
-                .levels()
-                .value(Level::Mid)?;
+            let quoted = Fixture::mid(&future, quote_id)?;
             assert!(
                 (factor - quoted).abs() < 1e-12,
                 "composite {factor} quote {quoted}"

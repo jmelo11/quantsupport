@@ -7,7 +7,18 @@ use crate::{
 };
 use std::collections::HashMap;
 
-/// Economic cashflow kind used by numeric reports and aggregators.
+/// Classifies payments in cashflow reports and portfolio totals.
+///
+/// A fixed fee uses `ConstantAmount`. A repayment of principal uses `Redemption`.
+///
+/// ```
+/// use quantsupport::prelude::CashflowKind;
+///
+/// let fee = "ConstantAmount".parse::<CashflowKind>()?;
+/// assert_eq!(fee, CashflowKind::ConstantAmount);
+/// assert_eq!(fee.as_str(), "ConstantAmount");
+/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CashflowKind {
     /// Fixed coupon interest.
@@ -43,6 +54,14 @@ impl TryFrom<&str> for CashflowKind {
     type Error = QSError;
 
     fn try_from(label: &str) -> Result<Self> {
+        label.parse()
+    }
+}
+
+impl std::str::FromStr for CashflowKind {
+    type Err = QSError;
+
+    fn from_str(label: &str) -> Result<Self> {
         match label {
             "FixedRateCoupon" => Ok(Self::FixedRateCoupon),
             "FloatingRateCoupon" => Ok(Self::FloatingRateCoupon),
@@ -326,8 +345,20 @@ impl Default for CashflowsTable {
 /// For a decimal-rate pillar, `exposure * 1e-4` estimates the value change for
 /// a positive one-basis-point move. Other quote types require their own scaling.
 ///
-/// Callers constructing a map must supply equally sized, positionally aligned
-/// key and exposure arrays.
+/// Supply one derivative per label in the same order. Equal and opposite
+/// contributions cancel, leaving the label in the report with zero exposure.
+///
+/// ```
+/// use quantsupport::prelude::SensitivityMap;
+///
+/// let portfolio = SensitivityMap::default()
+///     .with_instrument_keys(&["SOFR_5Y".into(), "SOFR_5Y".into()])
+///     .with_exposure(&[12_500.0, -12_500.0])
+///     .aggregate()?;
+/// assert_eq!(portfolio.instrument_keys(), &["SOFR_5Y"]);
+/// assert_eq!(portfolio.exposure(), &[0.0]);
+/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// ```
 #[derive(Default, Debug)]
 pub struct SensitivityMap {
     instrument_key: Vec<String>,
@@ -363,10 +394,10 @@ impl SensitivityMap {
 
     /// Aggregates duplicate keys by summing their exposures.
     ///
-    /// When cross-curve IFT is active, a parent quote may appear both from
-    /// the parent curve's own pillars and from the child curve's cross-curve
-    /// pillar list.  This method merges them, preserving insertion order of
-    /// the first occurrence.
+    /// A quote can affect value directly through the discount curve and
+    /// indirectly through a forward curve calibrated using that discount
+    /// curve. The result combines both contributions and keeps labels in
+    /// the order in which they first appeared.
     ///
     /// # Errors
     /// Returns an error when a label or derivative has no matching coordinate.
@@ -693,14 +724,27 @@ mod tests {
     }
 
     #[test]
-    fn report_kinds_are_closed_and_reject_synthetic_categories() {
-        for label in ["Capital", "Interest", "Other", "Unknown"] {
-            assert!(CashflowKind::try_from(label).is_err());
+    fn cashflow_labels_round_trip_without_combining_fees_and_principal() -> Result<()> {
+        for kind in [
+            CashflowKind::FixedRateCoupon,
+            CashflowKind::FloatingRateCoupon,
+            CashflowKind::OptionEmbeddedCoupon,
+            CashflowKind::ConstantAmount,
+            CashflowKind::Redemption,
+            CashflowKind::Disbursement,
+        ] {
+            let label = kind.as_str();
+            assert_eq!(label.parse::<CashflowKind>()?, kind);
+            assert_eq!(CashflowKind::try_from(label)?, kind);
+            assert_eq!(kind.to_string(), label);
         }
-        assert_eq!(
-            CashflowKind::try_from("Redemption").ok(),
-            Some(CashflowKind::Redemption)
-        );
+        for unknown in ["Capital", "Interest", "Other", "Unknown"] {
+            assert!(matches!(
+                unknown.parse::<CashflowKind>(),
+                Err(QSError::InvalidValueErr(_))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

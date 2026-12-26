@@ -1,10 +1,11 @@
-//! Market model trait and simulation response types.
+//! Simulated market observations for exposure calculations.
 //!
-//! A [`MarketModel`](crate::xva::visitors::marketmodel::MarketModel) produces Monte Carlo paths as sequences of
-//! [`SimulationResponse`](crate::xva::visitors::marketmodel::SimulationResponse)s. Each response corresponds to one request slot
-//! at one simulation date and carries the subset of market data declared by
-//! its [`SimulationRequest`](crate::xva::visitors::preprocessorexecutor::SimulationRequest). Most claims occupy one slot; composite claims
-//! may own a contiguous response block.
+//! A [market model](crate::xva::visitors::marketmodel::MarketModel) generates Monte Carlo paths. At each
+//! simulation date it supplies a [response](crate::xva::visitors::marketmodel::SimulationResponse) for each
+//! [market data request](crate::xva::visitors::preprocessorexecutor::SimulationRequest).
+//!
+//! Most claims need a single response. Claims that combine several payoffs
+//! can use a sequence of adjacent responses on the same path.
 
 #![deny(missing_docs)]
 

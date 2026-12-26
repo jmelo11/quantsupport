@@ -1,8 +1,8 @@
-//! Evaluation strategies for contingent claims.
+//! Calculating the payoff of a claim on a simulated path.
 //!
-//! Each variant of [`ClaimEvaluationStrategy`](crate::xva::claimevaluationstrategy::ClaimEvaluationStrategy) describes *how* a claim's
-//! raw value is computed from simulated market data before notional,
-//! discounting, and FX conversion are applied.
+//! The [valuation method](crate::xva::claimevaluationstrategy::ClaimEvaluationStrategy) determines how a claim
+//! uses simulated market data to compute its payoff per unit of notional.
+//! The evaluator then applies the notional, discounting and FX conversion.
 
 use crate::{
     instruments::cashflows::payoffops::PayoffOps,

@@ -1,17 +1,13 @@
-//! Typed pricing-engine configuration.
+//! Selecting a pricing method for each instrument family.
 //!
-//! A [`PricerConfiguration`](crate::core::pricerconfiguration::PricerConfiguration)
-//! selects one implementation for an
-//! [`InstrumentType`](crate::core::pricerconfiguration::InstrumentType) and
-//! carries the stochastic models required by that implementation.
+//! A [pricing configuration](crate::core::pricerconfiguration::PricerConfiguration) associates an
+//! [instrument type](crate::core::pricerconfiguration::InstrumentType) with the pricer that will value it.
 //! [`PricingContext`](crate::core::pricingcontext::PricingContext) stores these
-//! configurations by instrument family.
+//! choices by instrument family.
 //!
-//! Models are represented by
-//! [`ModelConfiguration`](crate::models::modelconfiguration::ModelConfiguration)
-//! values assigned to a typed
-//! [`MarketIndex`](crate::indices::marketindex::MarketIndex). Pricers resolve
-//! model inputs using their selected market indices.
+//! Each [model definition](crate::models::modelconfiguration::ModelConfiguration) names the
+//! [market index](crate::indices::marketindex::MarketIndex) it describes. The callable bond below uses a
+//! Hull–White model for SOFR with a fixed annual volatility of 1%.
 //!
 //! # Callable-bond JSON example
 //!

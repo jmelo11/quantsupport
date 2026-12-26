@@ -1,10 +1,8 @@
-//! CSA (Credit Support Annex) terms — per-client collateral and credit configuration.
+//! Collateral and funding terms for each netting agreement.
 //!
-//! Each counterparty (netting agreement) carries its own [`CsaTerms`](crate::xva::csa::CsaTerms)
-//! describing the collateral treatment (which curve remunerates posted
-//! collateral) and the credit/funding parameters used for CVA and FVA.
-//! The struct is serde-deserializable so it can be loaded straight from
-//! JSON configuration files.
+//! The [Credit Support Annex (CSA) terms](crate::xva::csa::CsaTerms) identify the curve that
+//! determines interest on posted collateral and the credit and funding
+//! parameters used to calculate CVA and FVA. They can be loaded from JSON.
 
 use serde::{Deserialize, Serialize};
 
@@ -243,54 +241,38 @@ mod tests {
         terms.validate()
     }
 
-    /// Checks variation margin preserves recorded derivatives.
     #[test]
-    fn variation_margin_preserves_recorded_derivatives() -> Result<()> {
-        use crate::ad::{Recorded, Recording};
+    fn retained_margin_sensitivities_include_accrual_and_both_exposures() -> Result<()> {
+        use crate::ad::{Recorded, Recording, RecordingScope};
 
-        Recording::clear();
-        Recording::start();
-        let first = Recorded::new(100.0);
-        let second = Recorded::new(103.0);
-        let mut account = VariationMarginAccount::new(10.0, 20.0, 5.0)?;
-        let capped = account.exposure_after_call(first, Recorded::one());
-        let retained = account.exposure_after_call(second, Recorded::one());
-        assert_eq!(capped.value(), 10.0);
-        assert_eq!(retained.value(), 13.0);
-        retained.differentiate()?;
-        assert_eq!(first.derivative()?.value(), -1.0);
-        assert_eq!(second.derivative()?.value(), 1.0);
-        Recording::stop();
-        Recording::clear();
-        Ok(())
-    }
-
-    #[test]
-    fn variation_margin_accrual_sensitivity_matches_bump() -> Result<()> {
-        use crate::ad::{Recorded, Recording};
-
-        Recording::clear();
-        Recording::start();
-        let first = Recorded::new(100.0);
-        let second = Recorded::new(103.0);
-        let discount = Recorded::new(0.99);
-        let mut account = VariationMarginAccount::new(10.0, 20.0, 5.0)?;
-        let capped = account.exposure_after_call(first, Recorded::one());
-        assert_eq!(capped.value(), 10.0);
-        let residual = account.exposure_after_call(second, Recorded::one().div_val(discount));
-        residual.differentiate()?;
-        assert!((first.derivative()?.value() + 1.0 / 0.99).abs() < 1e-12);
-        assert_eq!(second.derivative()?.value(), 1.0);
-        let bump = 1e-6;
-        let evaluate = |discount: f64| -> Result<f64> {
+        let exposure_after_accrual = |discount: f64| -> Result<f64> {
             let mut account = VariationMarginAccount::<f64>::new(10.0, 20.0, 5.0)?;
             account.exposure_after_call(100.0, 1.0);
             Ok(account.exposure_after_call(103.0, 1.0 / discount))
         };
-        let finite_difference = (evaluate(0.99 + bump)? - evaluate(0.99 - bump)?) / (2.0 * bump);
-        assert!((discount.derivative()?.value() - finite_difference).abs() < 1e-7);
-        Recording::stop();
-        Recording::clear();
+
+        // The second call falls below the transfer minimum. The previous
+        // balance of 90 remains on account, with or without interest.
+        for discount_factor in [1.0, 0.99] {
+            let _scope = RecordingScope::new();
+            Recording::start();
+            let first = Recorded::new(100.0);
+            let second = Recorded::new(103.0);
+            let discount = Recorded::new(discount_factor);
+            let mut account = VariationMarginAccount::new(10.0, 20.0, 5.0)?;
+            let capped = account.exposure_after_call(first, Recorded::one());
+            assert_eq!(capped.value(), 10.0);
+            let residual = account.exposure_after_call(second, Recorded::one().div_val(discount));
+            assert!((residual.value() - (103.0 - 90.0 / discount_factor)).abs() < 1e-12);
+            residual.differentiate()?;
+            assert!((first.derivative()?.value() + 1.0 / discount_factor).abs() < 1e-12);
+            assert_eq!(second.derivative()?.value(), 1.0);
+            let bump = 1e-6;
+            let central = (exposure_after_accrual(discount_factor + bump)?
+                - exposure_after_accrual(discount_factor - bump)?)
+                / (2.0 * bump);
+            assert!((discount.derivative()?.value() - central).abs() < 1e-7);
+        }
         Ok(())
     }
 }

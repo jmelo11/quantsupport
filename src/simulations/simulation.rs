@@ -2,25 +2,20 @@ use crate::{ad::scalar::Scalar, indices::marketindex::MarketIndex, time::date::D
 
 type Matrix<T> = Vec<Vec<T>>;
 
-/// Describes the attributes that a derived monte-carlo
-/// simulation must have.
+/// Simulated values for a market index on a common date grid.
 pub trait MonteCarloSimulation<T>
 where
     T: Scalar,
 {
-    /// Returns the simulated paths of the Monte Carlo simulation, where each path is a vector of
-    /// values corresponding to the simulation dates.
+    /// Returns simulated values indexed by path and date.
     fn path(&self) -> &Matrix<T>;
-    /// Returns the number of simulated paths in the Monte Carlo simulation.
+    /// Returns the number of paths.
     fn n_paths(&self) -> i64;
-    /// Returns the simulation date grid.
+    /// Returns the simulation dates.
     fn dates(&self) -> &[Date];
-    /// Returns the time step (dt) used in the Monte Carlo simulation, which is typically the
-    /// time interval between simulation dates expressed in years.
-    /// Materialized simulations built by `SimulationBuilder` return the
-    /// average grid step; individual date intervals can differ.
+    /// Returns the step length in years. `SimulationBuilder` reports the
+    /// average step when calendar intervals differ.
     fn dt(&self) -> f64;
-    /// Returns the market index associated with the Monte Carlo simulation, which is used to determine
-    /// the underlying asset for the simulation.
+    /// Identifies the simulated asset or rate.
     fn market_index(&self) -> MarketIndex;
 }

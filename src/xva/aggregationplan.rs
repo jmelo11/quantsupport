@@ -78,7 +78,7 @@ mod tests {
         prelude::*,
         xva::aggregator::{CvaAggregator, DvaAggregator, FvaAggregator, XvaAggregator},
     };
-    /// Checks native plans match all builtin adjustment transforms.
+
     #[test]
     fn native_plans_match_all_builtin_adjustment_transforms() -> Result<()> {
         let reference = Date::new(2025, 1, 1);

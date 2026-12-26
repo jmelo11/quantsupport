@@ -1,9 +1,9 @@
-//! Netting set — a group of claims under a single netting agreement.
+//! Grouping claims under one collateral agreement.
 //!
-//! A [`NettingSet`](crate::xva::nettingset::NettingSet) holds a collection of [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim)s that are
-//! subject to the same ISDA master agreement (or equivalent bilateral
-//! netting arrangement) and carries its own [`DiscountPolicy`](crate::core::collateral::DiscountPolicy) reflecting
-//! the CSA collateral terms.
+//! A [netting set](crate::xva::nettingset::NettingSet) groups [contingent claims](crate::xva::contigentclaim::ContingentClaim)
+//! covered by the same bilateral netting agreement. Its
+//! [discount policy](crate::core::collateral::DiscountPolicy) selects the curves that reflect the
+//! collateral terms of that agreement.
 
 use crate::{
     core::collateral::DiscountPolicy,

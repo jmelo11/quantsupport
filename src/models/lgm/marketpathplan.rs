@@ -249,7 +249,7 @@ impl<T: Scalar> MarketPathPlan<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Checks plan checks buffers and reuses the draw layout.
+
     #[test]
     fn plan_checks_buffers_and_reuses_the_draw_layout() -> Result<()> {
         let mut plan = MarketPathPlan::new(vec![0.5], vec![vec![1.0]], 42);

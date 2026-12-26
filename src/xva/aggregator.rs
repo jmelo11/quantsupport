@@ -1,9 +1,8 @@
 //! Pathwise CVA, DVA, and signed funding-adjustment estimators.
 //!
-//! [`XvaAggregator`](crate::xva::aggregator::XvaAggregator) reduces dated NPVs from one path to a scalar
-//! adjustment contribution suitable for a differentiate differentiation pass.
-//! Contributions are normalized by the supplied total path count and must
-//! be summed across paths, not averaged a second time.
+//! Each [estimator](crate::xva::aggregator::XvaAggregator) divides the
+//! contribution of one path by the total path count.
+//! Sum these contributions across paths to obtain the adjustment.
 
 use crate::{
     ad::{scalar::Scalar, Recorded},
@@ -14,10 +13,8 @@ use crate::{
 
 /// Aggregates dated NPVs from one path into one normalized adjustment contribution.
 ///
-/// Implementations are constructed **before** `set_mark` so that their
-/// `T`-typed fields (credit spread, recovery, survival probabilities, etc.)
-/// become pre-mark capture leaves.  [`aggregate_path`](Self::aggregate_path) is
-/// called **after** the mark inside each path iteration.
+/// Construct the aggregator before `Recording::checkpoint` so its credit
+/// and funding inputs remain available to every path.
 pub trait XvaAggregator<T: Scalar>: Send + Sync {
     /// Prepares bucket coefficients for native aggregation, when supported.
     /// The default keeps custom aggregators explicitly unsupported by compiled execution.
@@ -35,28 +32,20 @@ pub trait XvaAggregator<T: Scalar>: Send + Sync {
     fn aggregate_path(&self, npvs: &[T], dates: &[Date]) -> T;
 }
 
-/// Bundle returned by an [`XvaAggregatorFactory`]: the aggregator together
-/// with tracked `Recorded` leaves whose adjoints carry sensitivities after
-/// the differentiate pass.
+/// A path aggregator and the inputs used to report its sensitivities.
 pub struct AggregatorBundle {
-    /// The aggregator instance (lives on the current thread's capture).
+    /// Evaluates each path using the same model inputs.
     pub aggregator: Box<dyn XvaAggregator<Recorded>>,
-    /// Tracked leaves: `(label, leaf)` pairs whose `.derivative()` can be read
-    /// after `propagate_mark_to_start`.
+    /// Labelled inputs whose derivatives accumulate across the worker's paths.
     pub leaves: Vec<(String, Recorded)>,
 }
 
-/// Factory for creating per-thread [`XvaAggregator`] instances.
-///
-/// Each rayon thread calls [`create_aggregator`](Self::create_aggregator) to
-/// build its own aggregator with `Recorded` leaves on the thread-local capture
-/// (pre-mark).
+/// Builds a separate [`XvaAggregator`] for each worker's recording.
 pub trait XvaAggregatorFactory: Send + Sync {
     /// Human-readable name for the XVA measure (e.g. `"CVA"`).
     fn name(&self) -> &'static str;
 
-    /// Creates an aggregator and its tracked leaves on the current thread's
-    /// capture.  Must be called **before** `set_mark`.
+    /// Records the inputs and bucket weights before the first path.
     fn create_aggregator(&self, ref_date: Date, dates: &[Date]) -> AggregatorBundle;
 }
 
@@ -430,20 +419,18 @@ impl XvaAggregatorFactory for CvaFactory {
 ///
 /// Survival probabilities at the simulation dates are log-linearly
 /// interpolated between the curve pillars (flat-hazard extrapolation beyond
-/// the last pillar). Numerical pillar survivals become independent tracked
-/// leaves. Their derivatives are CVA per unit survival probability, not per
-/// unit CDS spread: this factory does not replay the original credit-curve
-/// calibration, even when a label resembles a CDS quote identifier.
+/// the last pillar). Each `CVA.` derivative measures the change in CVA per
+/// unit of survival probability at that pillar. Recovery is a separate input.
+/// System discount factors stay fixed during differentiation.
 ///
-/// Labels are prefixed with `"CVA."`; recovery is a separate leaf. Optional
-/// numerical system discount factors are held fixed during differentiation.
+/// Use [`crate::xva::engine::XvaEngine::run_with_cs01`] to project survival
+/// sensitivities to CDS par spreads using the credit calibration Jacobian.
 pub struct CreditCurveCvaFactory {
     /// Pillar dates of the credit curve (strictly after the reference date).
     pub pillar_dates: Vec<Date>,
     /// Survival probabilities at the pillar dates.
     pub pillar_survivals: Vec<f64>,
-    /// Labels for survival leaves, possibly inherited from CDS quote identifiers.
-    /// The label does not change the leaf's survival-probability units.
+    /// Labels for the survival probability at each pillar.
     pub pillar_labels: Vec<String>,
     /// Counterparty recovery rate.
     pub recovery: f64,
@@ -619,7 +606,7 @@ pub struct FundingCurveFvaFactory {
     pub pillar_dates: Vec<Date>,
     /// Funding spreads at the pillar dates.
     pub pillar_spreads: Vec<f64>,
-    /// Labels for independent spread leaves, possibly inherited from curve quotes.
+    /// Labels for the annual decimal forward spread at each pillar.
     pub pillar_labels: Vec<String>,
     /// Reusable curve of annualized spreads, optionally added to the
     /// funding-index basis. Validate it at simulation dates before use.
@@ -720,12 +707,15 @@ impl XvaAggregatorFactory for FundingCurveFvaFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ad::Recording, time::enums::TimeUnit, utils::errors::Result as QSResult};
+    use crate::{
+        ad::{Recording, RecordingScope},
+        time::enums::TimeUnit,
+        utils::errors::Result as QSResult,
+    };
     use std::iter::once;
 
     const DC: DayCounter = DayCounter::Actual365;
 
-    /// Checks funding curve reuses zero rate interpolation.
     #[test]
     fn funding_curve_reuses_zero_rate_interpolation() -> QSResult<()> {
         use crate::{
@@ -758,11 +748,12 @@ mod tests {
             day_counter: DC,
             system_dfs: None,
         };
+        let _scope = RecordingScope::new();
         Recording::start();
         let bundle = factory.create_aggregator(reference, &dates);
         let npvs = vec![Recorded::scalar(1_000.0); dates.len()];
         let result = bundle.aggregator.aggregate_path(&npvs, &dates);
-        let _ = result.differentiate();
+        result.differentiate()?;
         assert!((result.value() - expected).abs() < 1e-12);
         assert_eq!(bundle.leaves.len(), 2);
         assert!(bundle
@@ -804,35 +795,42 @@ mod tests {
         );
     }
 
-    /// Negative exposure never contributes to CVA.
     #[test]
-    fn cva_negative_exposure_is_zero() {
-        let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[6, 12, 24]);
-        let agg = CvaAggregator::<f64>::new(0.02, 0.4, 1, ref_date, &dates);
-        let npvs = vec![-500.0; dates.len()];
-        assert!(agg.aggregate_path(&npvs, &dates).abs() < 1e-15);
+    fn cva_and_dva_use_opposite_sides_of_exposure() {
+        let reference = Date::new(2025, 1, 2);
+        for (months, spread, recovery, paths, amount) in [
+            (&[6, 12, 24][..], 0.02, 0.4, 1, 500.0),
+            (&[3, 12, 30, 60][..], 0.015, 0.35, 4, 750.0),
+        ] {
+            let dates = sim_dates(reference, months);
+            let cva = CvaAggregator::<f64>::new(spread, recovery, paths, reference, &dates);
+            let dva = DvaAggregator::<f64>::new(spread, recovery, paths, reference, &dates);
+            let positive = vec![amount; dates.len()];
+            let negative = vec![-amount; dates.len()];
+            assert!(cva.aggregate_path(&negative, &dates).abs() < 1e-15);
+            assert!(dva.aggregate_path(&positive, &dates).abs() < 1e-15);
+            let loss = cva.aggregate_path(&positive, &dates);
+            let benefit = dva.aggregate_path(&negative, &dates);
+            assert!(loss > 0.0 && (loss - benefit).abs() < 1e-14 * loss);
+        }
     }
 
-    /// DVA of `−E` must equal CVA of `+E` for the same spread/recovery.
-    #[test]
-    fn dva_mirrors_cva() {
-        let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[3, 12, 30, 60]);
-        let cva = CvaAggregator::<f64>::new(0.015, 0.35, 4, ref_date, &dates);
-        let dva = DvaAggregator::<f64>::new(0.015, 0.35, 4, ref_date, &dates);
-        let pos = vec![750.0; dates.len()];
-        let neg: Vec<f64> = pos.iter().map(|v| -v).collect();
-        let c = cva.aggregate_path(&pos, &dates);
-        let d = dva.aggregate_path(&neg, &dates);
-        assert!(
-            (c - d).abs() < 1e-14 * c.abs(),
-            "CVA {c} vs mirrored DVA {d}"
-        );
+    fn funding_curve(reference: Date, spreads: [f64; 2]) -> FundingCurveFvaFactory {
+        FundingCurveFvaFactory {
+            pillar_dates: [1, 3]
+                .into_iter()
+                .map(|years| reference.advance(years, TimeUnit::Years).unwrap())
+                .collect(),
+            pillar_spreads: spreads.to_vec(),
+            pillar_labels: vec!["1Y".into(), "3Y".into()],
+            spread_curve: None,
+            n_paths: 1,
+            day_counter: DC,
+            system_dfs: None,
+        }
     }
 
-    /// Constant NPV `E`: FVA telescopes to `E·f·(t_last − t_0)`, and all-ones
-    /// system discounts must be a no-op.
+    /// Constant exposure and spread give FVA equal to their product times elapsed years.
     #[test]
     fn fva_constant_npv_analytic() {
         let ref_date = Date::new(2025, 1, 2);
@@ -853,6 +851,36 @@ mod tests {
             .with_system_discounts(vec![1.0; dates.len()])
             .aggregate_path(&npvs, &dates);
         assert!((discounted - fva).abs() < 1e-15 * fva.abs());
+
+        let curve_factory = funding_curve(ref_date, [funding_spread; 2]);
+        let flat_factory = FvaFactory {
+            funding_spread,
+            n_paths: 1,
+            system_dfs: None,
+        };
+
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let curve_bundle = curve_factory.create_aggregator(ref_date, &dates);
+        let flat_bundle = flat_factory.create_aggregator(ref_date, &dates);
+
+        let npvs = vec![Recorded::scalar(exposure); dates.len()];
+        let from_curve = curve_bundle
+            .aggregator
+            .aggregate_path(&npvs, &dates)
+            .value();
+        let from_flat = flat_bundle.aggregator.aggregate_path(&npvs, &dates).value();
+        Recording::stop();
+
+        assert!((from_flat - expected).abs() < 1e-12 * expected);
+        assert!(
+            (from_curve - from_flat).abs() < 1e-12 * from_flat.abs(),
+            "curve-driven FVA {from_curve} vs flat FVA {from_flat}"
+        );
+        assert!(
+            curve_bundle.leaves.iter().any(|(l, _)| l == "FVA.1Y"),
+            "pillar leaves must be labeled with the pillar ids"
+        );
     }
 
     /// System discounting scales each bucket by `DF(t_d)`; verify against a
@@ -889,167 +917,72 @@ mod tests {
         );
     }
 
-    /// The curve-driven factory with flat-hazard pillar survivals must agree
-    /// with the flat-spread [`CvaFactory`] (log-linear interpolation is exact
-    /// for a flat hazard), covering interpolation before the first pillar,
-    /// between pillars and flat-hazard extrapolation beyond the last pillar.
+    /// Flat hazard implies log-linear survival on the full horizon. Check
+    /// interpolation and extrapolation against the equivalent flat spread.
     #[test]
     fn credit_curve_factory_matches_flat_hazard() {
-        let ref_date = Date::new(2025, 1, 2);
-        // Sim dates: before first pillar (3M), between pillars, beyond last (7Y).
-        let dates = sim_dates(ref_date, &[3, 9, 18, 30, 54, 84]);
-        let (lambda, recovery, n_paths) = (0.04_f64, 0.4_f64, 2_usize);
-        let lgd = 1.0 - recovery;
-
-        let pillar_dates: Vec<Date> = [1, 3, 5]
-            .iter()
-            .map(|y| {
-                ref_date
-                    .advance(*y, TimeUnit::Years)
-                    .expect("valid date advancement")
-            })
-            .collect();
-        let pillar_survivals: Vec<f64> = pillar_dates
-            .iter()
-            .map(|d| (-lambda * DC.year_fraction(ref_date, *d)).exp())
-            .collect();
-
-        let curve_factory = CreditCurveCvaFactory {
-            pillar_dates,
-            pillar_survivals,
-            pillar_labels: vec!["1Y".into(), "3Y".into(), "5Y".into()],
-            recovery,
-            n_paths,
-            day_counter: DC,
-            system_dfs: None,
-        };
-        let flat_factory = CvaFactory {
-            credit_spread: lambda * lgd,
-            recovery,
-            n_paths,
-            system_dfs: None,
-        };
-
-        Recording::start();
-        let curve_bundle = curve_factory.create_aggregator(ref_date, &dates);
-        let flat_bundle = flat_factory.create_aggregator(ref_date, &dates);
-        Recording::checkpoint();
-
-        let npvs: Vec<Recorded> = dates.iter().map(|_| Recorded::scalar(1_000.0)).collect();
-        let from_curve = curve_bundle
-            .aggregator
-            .aggregate_path(&npvs, &dates)
-            .value();
-        let from_flat = flat_bundle.aggregator.aggregate_path(&npvs, &dates).value();
-        Recording::stop();
-
-        assert!(from_curve > 0.0);
-        assert!(
-            (from_curve - from_flat).abs() < 1e-10 * from_flat,
-            "curve-driven CVA {from_curve} vs flat-spread CVA {from_flat}"
-        );
-        assert!(
-            curve_bundle.leaves.iter().any(|(l, _)| l == "CVA.5Y"),
-            "pillar leaves must be labeled with the quote ids"
-        );
-    }
-
-    /// Single-pillar curve: extrapolation beyond the pillar must use the flat
-    /// hazard implied from `(0, 1) → (t_1, S_1)`.
-    #[test]
-    fn single_pillar_flat_hazard_extrapolation() {
-        let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[6, 12, 36]); // 3Y is beyond the 1Y pillar
-        let (lambda, recovery) = (0.05_f64, 0.4_f64);
-
-        let pillar_date = ref_date
-            .advance(1, TimeUnit::Years)
-            .expect("valid date advancement");
-        let s1 = (-lambda * DC.year_fraction(ref_date, pillar_date)).exp();
-        let factory = CreditCurveCvaFactory {
-            pillar_dates: vec![pillar_date],
-            pillar_survivals: vec![s1],
-            pillar_labels: vec!["1Y".into()],
-            recovery,
-            n_paths: 1,
-            day_counter: DC,
-            system_dfs: None,
-        };
-        let flat = CvaFactory {
-            credit_spread: lambda * (1.0 - recovery),
-            recovery,
-            n_paths: 1,
-            system_dfs: None,
-        };
-
-        Recording::start();
-        let curve_bundle = factory.create_aggregator(ref_date, &dates);
-        let flat_bundle = flat.create_aggregator(ref_date, &dates);
-        Recording::checkpoint();
-        let npvs: Vec<Recorded> = dates.iter().map(|_| Recorded::scalar(500.0)).collect();
-        let from_curve = curve_bundle
-            .aggregator
-            .aggregate_path(&npvs, &dates)
-            .value();
-        let from_flat = flat_bundle.aggregator.aggregate_path(&npvs, &dates).value();
-        Recording::stop();
-
-        assert!(
-            (from_curve - from_flat).abs() < 1e-10 * from_flat,
-            "single-pillar extrapolated CVA {from_curve} vs flat {from_flat}"
-        );
-    }
-
-    /// A flat funding spread term structure must reproduce the flat-spread
-    /// FVA exactly, and the pillar leaves must be labeled.
-    #[test]
-    fn funding_curve_flat_spreads_match_flat_fva() {
-        let ref_date = Date::new(2025, 1, 2);
-        let dates = sim_dates(ref_date, &[6, 12, 24, 48]);
-        let spread = 0.005_f64;
-
-        let curve_factory = FundingCurveFvaFactory {
-            pillar_dates: vec![
-                ref_date
-                    .advance(1, TimeUnit::Years)
-                    .expect("valid date advancement"),
-                ref_date
-                    .advance(3, TimeUnit::Years)
-                    .expect("valid date advancement"),
-            ],
-            pillar_spreads: vec![spread, spread],
-            pillar_labels: vec!["1Y".into(), "3Y".into()],
-            spread_curve: None,
-            n_paths: 1,
-            day_counter: DC,
-            system_dfs: None,
-        };
-        let flat_factory = FvaFactory {
-            funding_spread: spread,
-            n_paths: 1,
-            system_dfs: None,
-        };
-
-        Recording::start();
-        let curve_bundle = curve_factory.create_aggregator(ref_date, &dates);
-        let flat_bundle = flat_factory.create_aggregator(ref_date, &dates);
-        Recording::checkpoint();
-        let npvs: Vec<Recorded> = dates.iter().map(|_| Recorded::scalar(2_000.0)).collect();
-        let from_curve = curve_bundle
-            .aggregator
-            .aggregate_path(&npvs, &dates)
-            .value();
-        let from_flat = flat_bundle.aggregator.aggregate_path(&npvs, &dates).value();
-        Recording::stop();
-
-        assert!(
-            (from_curve - from_flat).abs() < 1e-12 * from_flat.abs(),
-            "curve-driven FVA {from_curve} vs flat FVA {from_flat}"
-        );
-        assert!(
-            curve_bundle.leaves.iter().any(|(l, _)| l == "FVA.1Y"),
-            "pillar leaves must be labeled with the pillar ids"
-        );
+        let reference = Date::new(2025, 1, 2);
+        let recovery = 0.4;
+        for (years, months, hazard, exposure, n_paths) in [
+            (&[1][..], &[6, 12, 36][..], 0.05_f64, 500.0, 1),
+            (
+                &[1, 3, 5][..],
+                &[3, 9, 18, 30, 54, 84][..],
+                0.04,
+                1_000.0,
+                2,
+            ),
+        ] {
+            let dates = sim_dates(reference, months);
+            let pillar_dates: Vec<_> = years
+                .iter()
+                .map(|&year| reference.advance(year, TimeUnit::Years).unwrap())
+                .collect();
+            let pillar_survivals = pillar_dates
+                .iter()
+                .map(|&date| (-hazard * DC.year_fraction(reference, date)).exp())
+                .collect();
+            let curve = CreditCurveCvaFactory {
+                pillar_dates,
+                pillar_survivals,
+                pillar_labels: years.iter().map(|year| format!("{year}Y")).collect(),
+                recovery,
+                n_paths,
+                day_counter: DC,
+                system_dfs: None,
+            };
+            let flat = CvaFactory {
+                credit_spread: hazard * (1.0 - recovery),
+                recovery,
+                n_paths,
+                system_dfs: None,
+            };
+            let _scope = RecordingScope::new();
+            Recording::start();
+            let curve = curve.create_aggregator(reference, &dates);
+            let flat = flat.create_aggregator(reference, &dates);
+            assert_eq!(curve.leaves.len(), years.len() + 1);
+            for (year, (label, _)) in years.iter().zip(&curve.leaves) {
+                assert_eq!(label, &format!("CVA.{year}Y"));
+            }
+            // Vary exposure by date so a wrong intermediate survival cannot
+            // disappear when successive default probabilities telescope.
+            for path in [
+                vec![Recorded::scalar(exposure); dates.len()],
+                dates
+                    .iter()
+                    .map(|&date| Recorded::scalar(exposure * DC.year_fraction(reference, date)))
+                    .collect(),
+            ] {
+                let from_curve = curve.aggregator.aggregate_path(&path, &dates).value();
+                let from_flat = flat.aggregator.aggregate_path(&path, &dates).value();
+                assert!(from_curve > 0.0);
+                assert!(
+                    (from_curve - from_flat).abs() < 1e-10 * from_flat,
+                    "pillars {years:?}, curve CVA {from_curve}, flat CVA {from_flat}"
+                );
+            }
+        }
     }
 
     /// Time-dependent spreads: each accrual bucket must use the linearly
@@ -1060,49 +993,15 @@ mod tests {
         let dates = sim_dates(ref_date, &[12, 24, 36]);
         let exposure = 1_000.0_f64;
 
-        // Pillars at 1Y and 3Y: spread ramps from 0.002 to 0.006.
-        let pillar_dates = vec![dates[1], dates[3]];
-        let (s1, s3) = (0.002_f64, 0.006_f64);
-        let factory = FundingCurveFvaFactory {
-            pillar_dates: pillar_dates.clone(),
-            pillar_spreads: vec![s1, s3],
-            pillar_labels: vec!["1Y".into(), "3Y".into()],
-            spread_curve: None,
-            n_paths: 1,
-            day_counter: DC,
-            system_dfs: None,
-        };
-
+        let factory = funding_curve(ref_date, [0.002, 0.006]);
+        let _scope = RecordingScope::new();
         Recording::start();
         let bundle = factory.create_aggregator(ref_date, &dates);
-        Recording::checkpoint();
-        let npvs: Vec<Recorded> = dates.iter().map(|_| Recorded::scalar(exposure)).collect();
+        let npvs = vec![Recorded::scalar(exposure); dates.len()];
         let fva = bundle.aggregator.aggregate_path(&npvs, &dates).value();
-        Recording::stop();
 
-        // Expected: sum over buckets of E · s(t_d) · Δt with s linearly
-        // interpolated between the pillars (flat outside).
-        let times: Vec<f64> = dates
-            .iter()
-            .map(|d| DC.year_fraction(ref_date, *d))
-            .collect();
-        let (t1, t3) = (
-            DC.year_fraction(ref_date, pillar_dates[0]),
-            DC.year_fraction(ref_date, pillar_dates[1]),
-        );
-        let spread_at = |t: f64| {
-            if t <= t1 {
-                s1
-            } else if t >= t3 {
-                s3
-            } else {
-                s1 + (s3 - s1) * (t - t1) / (t3 - t1)
-            }
-        };
-        let expected: f64 = (1..times.len())
-            .map(|d| exposure * spread_at(times[d]) * (times[d] - times[d - 1]))
-            .sum();
-
+        // Each interval is 365 days. The interpolated 2Y spread is 40 bp.
+        let expected = exposure * (0.002 + 0.004 + 0.006);
         assert!(
             (fva - expected).abs() < 1e-12 * expected,
             "time-dependent FVA {fva} vs analytic {expected}"

@@ -17,12 +17,12 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// A requested instrument result.
+/// Selects a measure to calculate for each position.
 ///
-/// Each variant selects an output measure, not a market-data dependency.
-/// Availability is specific to the pricer. Unsupported variants leave the
-/// corresponding [`EvaluationResults`](crate::core::evaluationresults::EvaluationResults)
-/// field absent; requesting a variant does not guarantee support.
+/// The pricer calculates each distinct request once. If the pricer does
+/// not support a measure, its field in
+/// [`EvaluationResults`](crate::core::evaluationresults::EvaluationResults)
+/// remains absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(clippy::upper_case_acronyms)]
 pub enum Request {
@@ -72,9 +72,22 @@ impl Request {
     ///
     /// The caller filters unsupported measures before invoking this check.
     ///
+    /// A swap can have several legs, but the result has room for only one
+    /// fair rate. Repeating the same leg is valid. Price different legs
+    /// in separate evaluations.
+    ///
+    /// ```
+    /// use quantsupport::prelude::Request;
+    ///
+    /// let first_leg = Request::FairRate(0);
+    /// let second_leg = Request::FairRate(1);
+    /// assert!(Request::validate(&[first_leg, first_leg]).is_ok());
+    /// assert!(Request::validate(&[first_leg, second_leg]).is_err());
+    /// ```
+    ///
     /// # Errors
-    /// Rejects reversed accrual dates or distinct fair-rate targets or accrual windows;
-    /// evaluate each target or window separately.
+    /// Rejects reversed accrual dates, multiple fair-rate targets or multiple
+    /// accrual windows in one evaluation.
     pub fn validate(requests: &[Self]) -> Result<()> {
         if Self::distinct(requests)
             .filter(|request| matches!(request, Self::FairRate(_)))
@@ -487,7 +500,7 @@ mod tests {
 
     impl HandleCashflows<MockTrade, MockState> for MockHandler {}
 
-    fn create_test_rate() -> InterestRate<Recorded> {
+    fn fixed_five_percent_actual_360() -> InterestRate<Recorded> {
         InterestRate::from_rate_definition(
             Recorded::new(0.05),
             crate::rates::interestrate::RateDefinition::new(
@@ -523,7 +536,7 @@ mod tests {
         let cashflows = vec![
             CashflowType::FixedRateCoupon(FixedRateCoupon::new(
                 100_000.0,
-                Box::new(create_test_rate()),
+                Box::new(fixed_five_percent_actual_360()),
                 start,
                 end,
                 end,
@@ -591,59 +604,125 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_handle_cashflows_with_fixed_rate_coupon() {
-        let start_date = Date::new(2024, 1, 1);
-        let end_date = Date::new(2024, 4, 1);
-        let payment_date = Date::new(2024, 4, 1);
-
-        let rate = create_test_rate();
-        let coupon = FixedRateCoupon::new(
-            100_000.0,
-            Box::new(rate),
-            start_date,
-            end_date,
-            payment_date,
-        );
-        let cashflow = CashflowType::FixedRateCoupon(coupon);
-
-        let leg = Leg::new(
-            0,
-            vec![cashflow],
-            Currency::USD,
+    fn report_leg(
+        id: usize,
+        side: Side,
+        currency: Currency,
+        flows: Vec<CashflowType<Recorded>>,
+    ) -> Leg<Recorded> {
+        Leg::new(
+            id,
+            flows,
+            currency,
             None,
             None,
             None,
             None,
-            Side::PayShort,
+            side,
             true,
             AssetClass::InterestRate,
             Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
+            Date::new(2025, 1, 1),
+        )
+    }
+
+    fn cashflow_report(legs: Vec<Leg<Recorded>>) -> Result<CashflowsTable> {
+        MockHandler.handle_cashflows(&MockTrade, &mut MockState { legs })
+    }
+
+    #[test]
+    fn fixed_coupon_accrues_actual_days_and_carries_the_payment_sign() -> Result<()> {
+        let start = Date::new(2024, 1, 1);
+        for (end, days) in [
+            (Date::new(2024, 1, 31), 30.0),
+            (Date::new(2024, 4, 1), 91.0),
+        ] {
+            let coupon = FixedRateCoupon::new(
+                100_000.0,
+                Box::new(fixed_five_percent_actual_360()),
+                start,
+                end,
+                end,
+            );
+            let leg = report_leg(
+                0,
+                Side::PayShort,
+                Currency::USD,
+                vec![CashflowType::FixedRateCoupon(coupon)],
+            );
+            let report = cashflow_report(vec![leg])?;
+            let accrual = days / 360.0;
+            assert_eq!(report.payment_dates(), &[end]);
+            assert_eq!(report.cashflow_types(), &[CashflowKind::FixedRateCoupon]);
+            assert_eq!(report.accrual_periods(), &[accrual]);
+            assert!((report.amounts()[0] + 100_000.0 * 0.05 * accrual).abs() < 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn principal_changes_hands_twice_but_only_the_coupon_accrues_interest() -> Result<()> {
+        let advance = Date::new(2024, 1, 1);
+        let interest = Date::new(2024, 4, 1);
+        let maturity = Date::new(2025, 1, 1);
+        let principal = 100_000.0;
+        let coupon = FixedRateCoupon::new(
+            principal,
+            Box::new(fixed_five_percent_actual_360()),
+            advance,
+            interest,
+            interest,
         );
+        let flows = vec![
+            CashflowType::Disbursement(SimpleCashflow::new(principal, advance)),
+            CashflowType::FixedRateCoupon(coupon),
+            CashflowType::Redemption(SimpleCashflow::new(principal, maturity)),
+        ];
+        let borrower = report_leg(0, Side::PayShort, Currency::USD, flows);
+        let report = cashflow_report(vec![borrower])?;
 
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok(), "handle_cashflows should succeed");
-
-        let table = result.unwrap();
+        assert_eq!(report.payment_dates(), &[advance, interest, maturity]);
         assert_eq!(
-            table.payment_dates().len(),
-            1,
-            "Table should have exactly one cashflow"
+            report.cashflow_types(),
+            &[
+                CashflowKind::Disbursement,
+                CashflowKind::FixedRateCoupon,
+                CashflowKind::Redemption,
+            ]
         );
+        assert_eq!(report.accrual_periods(), &[0.0, 91.0 / 360.0, 0.0]);
+        assert_eq!(report.amounts()[0], principal);
+        assert!(report.amounts()[1] < 0.0);
+        assert_eq!(report.amounts()[2], -principal);
+        Ok(())
+    }
+
+    #[test]
+    fn legs_keep_their_own_direction_currency_and_payment_date() -> Result<()> {
+        let first = Date::new(2024, 1, 1);
+        let later = Date::new(2024, 7, 1);
+        let redemption = |date| CashflowType::Redemption(SimpleCashflow::new(50_000.0, date));
+        let report = cashflow_report(vec![
+            report_leg(0, Side::PayShort, Currency::USD, vec![redemption(first)]),
+            report_leg(1, Side::LongReceive, Currency::EUR, vec![redemption(later)]),
+            report_leg(2, Side::PayShort, Currency::GBP, vec![redemption(first)]),
+        ])?;
+        assert_eq!(report.leg_indices(), &[0, 1, 2]);
+        assert_eq!(report.payment_dates(), &[first, later, first]);
         assert_eq!(
-            table.cashflow_types()[0],
-            CashflowKind::FixedRateCoupon,
-            "Cashflow type should be FixedRateCoupon"
+            report.currencies(),
+            &[Currency::USD, Currency::EUR, Currency::GBP]
         );
-        assert!(
-            table.amounts()[0] < 0.0,
-            "A positive-rate coupon on a pay leg should be negative"
-        );
+        assert_eq!(report.amounts(), &[-50_000.0, 50_000.0, -50_000.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn no_legs_produce_an_empty_report() -> Result<()> {
+        let report = cashflow_report(Vec::new())?;
+        assert!(report.payment_dates().is_empty());
+        assert_eq!(report.rows().len(), 0);
+        Ok(())
     }
 
     #[test]
@@ -673,337 +752,16 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_cashflows_with_redemption() {
-        let payment_date = Date::new(2025, 1, 1);
-        let redemption = SimpleCashflow::new(100_000.0, payment_date);
-        let cashflow = CashflowType::Redemption(redemption);
-
-        let leg = Leg::new(
-            0,
-            vec![cashflow],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(table.payment_dates().len(), 1);
-        assert_eq!(table.cashflow_types()[0], CashflowKind::Redemption);
-        assert_eq!(table.amounts()[0], -100_000.0);
-    }
-
-    #[test]
-    fn test_handle_cashflows_with_disbursement() {
-        let payment_date = Date::new(2024, 1, 1);
-        let disbursement = SimpleCashflow::new(100_000.0, payment_date);
-        let cashflow = CashflowType::Disbursement(disbursement);
-
-        let leg = Leg::new(
-            0,
-            vec![cashflow],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(table.payment_dates().len(), 1);
-        assert_eq!(table.cashflow_types()[0], CashflowKind::Disbursement);
-        assert_eq!(table.amounts()[0], 100_000.0);
-    }
-
-    #[test]
-    fn test_handle_cashflows_with_multiple_cashflows() {
-        let start_date = Date::new(2024, 1, 1);
-        let coupon_date = Date::new(2024, 4, 1);
-        let redemption_date = Date::new(2025, 1, 1);
-
-        let rate = create_test_rate();
-        let coupon = FixedRateCoupon::new(
-            100_000.0,
-            Box::new(rate),
-            start_date,
-            coupon_date,
-            coupon_date,
-        );
-        let coupon_cf = CashflowType::FixedRateCoupon(coupon);
-
-        let redemption = SimpleCashflow::new(100_000.0, redemption_date);
-        let redemption_cf = CashflowType::Redemption(redemption);
-
-        let disbursement = SimpleCashflow::new(100_000.0, start_date);
-        let disbursement_cf = CashflowType::Disbursement(disbursement);
-
-        let leg = Leg::new(
-            0,
-            vec![disbursement_cf, coupon_cf, redemption_cf],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(
-            table.payment_dates().len(),
-            3,
-            "Table should have three cashflows"
-        );
-        assert_eq!(table.cashflow_types()[0], CashflowKind::Disbursement);
-        assert_eq!(table.cashflow_types()[1], CashflowKind::FixedRateCoupon);
-        assert_eq!(table.cashflow_types()[2], CashflowKind::Redemption);
-    }
-
-    #[test]
-    fn test_handle_cashflows_with_multiple_legs() {
-        let date1 = Date::new(2024, 1, 1);
-        let date2 = Date::new(2024, 7, 1);
-
-        // First leg
-        let redemption1 = SimpleCashflow::new(50_000.0, date1);
-        let leg1 = Leg::new(
-            0,
-            vec![CashflowType::Redemption(redemption1)],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        // Second leg
-        let redemption2 = SimpleCashflow::new(50_000.0, date2);
-        let leg2 = Leg::new(
-            1,
-            vec![CashflowType::Redemption(redemption2)],
-            Currency::EUR,
-            None,
-            None,
-            None,
-            None,
-            Side::LongReceive,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState {
-            legs: vec![leg1, leg2],
-        };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(
-            table.payment_dates().len(),
-            2,
-            "Table should have cashflows from both legs"
-        );
-        assert_eq!(table.amounts()[0], -50_000.0);
-        assert_eq!(table.amounts()[1], 50_000.0);
-        assert_eq!(table.currencies()[0], Currency::USD);
-        assert_eq!(table.currencies()[1], Currency::EUR);
-    }
-
-    #[test]
-    fn test_handle_cashflows_accrual_period_calculation() {
-        let start_date = Date::new(2024, 1, 1);
-        let end_date = Date::new(2024, 1, 31); // 30 days
-        let payment_date = Date::new(2024, 1, 31);
-
-        let rate = create_test_rate();
-        let coupon = FixedRateCoupon::new(
-            100_000.0,
-            Box::new(rate),
-            start_date,
-            end_date,
-            payment_date,
-        );
-        let cashflow = CashflowType::FixedRateCoupon(coupon);
-
-        let leg = Leg::new(
-            0,
-            vec![cashflow],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert!(
-            table.accrual_periods()[0] > 0.0 && table.accrual_periods()[0] < 1.0,
-            "Accrual period should be a fraction of a year"
-        );
-    }
-
-    #[test]
-    fn test_handle_cashflows_simple_cashflow_has_zero_accrual() {
-        let payment_date = Date::new(2025, 1, 1);
-        let redemption = SimpleCashflow::new(100_000.0, payment_date);
-        let cashflow = CashflowType::Redemption(redemption);
-
-        let leg = Leg::new(
-            0,
-            vec![cashflow],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState { legs: vec![leg] };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(
-            table.accrual_periods()[0],
-            0.0,
-            "Redemptions should have zero accrual period"
-        );
-    }
-
-    #[test]
-    fn test_handle_cashflows_empty_legs() {
-        let state = MockState { legs: vec![] };
-
-        let mut state = state;
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(table.payment_dates().len(), 0);
-    }
-
-    #[test]
-    fn test_handle_cashflows_currency_preservation() {
-        let date = Date::new(2024, 1, 1);
-        let redemption = SimpleCashflow::new(100_000.0, date);
-
-        let leg1 = Leg::new(
-            0,
-            vec![CashflowType::Redemption(redemption.clone())],
-            Currency::USD,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let leg2 = Leg::new(
-            1,
-            vec![CashflowType::Redemption(redemption)],
-            Currency::GBP,
-            None,
-            None,
-            None,
-            None,
-            Side::PayShort,
-            true,
-            AssetClass::InterestRate,
-            Date::new(2024, 1, 1),
-            Date::new(2024, 4, 1),
-        );
-
-        let mut state = MockState {
-            legs: vec![leg1, leg2],
-        };
-
-        let handler = MockHandler;
-        let result = handler.handle_cashflows(&MockTrade, &mut state);
-
-        assert!(result.is_ok());
-
-        let table = result.unwrap();
-        assert_eq!(table.currencies()[0], Currency::USD);
-        assert_eq!(table.currencies()[1], Currency::GBP);
-    }
-    #[test]
     fn accrual_request_applies_side_once_and_excludes_principal() -> Result<()> {
         let start = Date::new(2026, 1, 1);
         let end = Date::new(2026, 2, 1);
-        let coupon = FixedRateCoupon::new(1_000.0, Box::new(create_test_rate()), start, end, end);
+        let coupon = FixedRateCoupon::new(
+            1_000.0,
+            Box::new(fixed_five_percent_actual_360()),
+            start,
+            end,
+            end,
+        );
         let leg = Leg::new(
             0,
             vec![

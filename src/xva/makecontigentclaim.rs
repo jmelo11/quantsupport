@@ -1,8 +1,8 @@
-//! Builder and conversion utilities for [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim).
+//! Creating [contingent claims](crate::xva::contigentclaim::ContingentClaim) for exposure calculations.
 //!
-//! * [`MakeContingentClaim`](crate::xva::makecontigentclaim::MakeContingentClaim) — step-by-step builder with validation.
-//! * [`IntoContingentClaims`](crate::xva::makecontigentclaim::IntoContingentClaims) — trait for decomposing high-level
-//!   structures (e.g. [`Leg`](crate::instruments::cashflows::leg::Leg)) into a flat list of claims.
+//! Use the [claim builder](crate::xva::makecontigentclaim::MakeContingentClaim) to specify and validate one
+//! cashflow. Use [trade conversion](crate::xva::makecontigentclaim::IntoContingentClaims) to obtain the
+//! claims for a complete instrument or [payment leg](crate::instruments::cashflows::leg::Leg).
 
 use crate::{
     core::{collateral::Discountable, trade::Side},

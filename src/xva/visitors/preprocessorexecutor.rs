@@ -1,13 +1,14 @@
-//! Claim inspection and market-data request collection.
+//! Preparing claims and collecting market observations for exposure calculations.
 //!
-//! The [`PreprocessorExecutor`](crate::xva::visitors::preprocessorexecutor::PreprocessorExecutor) walks a set of [`NettingSet`](crate::xva::nettingset::NettingSet)s, running a
-//! pipeline of [`ClaimPreprocessor`](crate::xva::visitors::claimpreprocessor::ClaimPreprocessor)s (fixing resolution, etc.),
-//! optionally compressing claims, and then collecting each claim's
-//! [`SimulationRequest`](crate::xva::visitors::preprocessorexecutor::SimulationRequest) into shared contiguous response blocks, assigning indices so
-//! the evaluator can locate each claim's response within a scenario.
+//! The [executor](crate::xva::visitors::preprocessorexecutor::PreprocessorExecutor) applies the configured
+//! [claim preprocessors](crate::xva::visitors::claimpreprocessor::ClaimPreprocessor) to each [netting set](crate::xva::nettingset::NettingSet).
+//! For example, it can replace known fixings before combining deterministic
+//! cashflows. Each set's [discount policy](crate::core::collateral::DiscountPolicy)
+//! selects the applicable discount curves.
 //!
-//! Each [`NettingSet`](crate::xva::nettingset::NettingSet) carries its own [`DiscountPolicy`](crate::core::collateral::DiscountPolicy) which is used
-//! to resolve the discount curve for claims within that set.
+//! The executor collects the [simulation requests](crate::xva::visitors::preprocessorexecutor::SimulationRequest) and
+//! records the starting index of each claim's responses. The evaluator uses
+//! these indices to find the required market data on each path.
 
 use std::collections::HashMap;
 

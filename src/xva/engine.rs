@@ -439,7 +439,7 @@ impl XvaEngine {
 
     /// Prepares the existing engine's path calculation for repeated execution.
     ///
-    /// `run` returns the same cubes, adjustment values and first-risk labels.
+    /// `run` returns the same cubes, adjustment values and sensitivity labels.
     /// Mutated claims or CSA terms invalidate the binding. Supported simulations
     /// prepare on first use; an explicit call moves that cost before `run`.
     ///
@@ -1143,12 +1143,10 @@ struct LgmResolvedParams {
 }
 
 impl LgmResolvedParams {
-    /// Builds the per-thread `Recorded` sigma schedule. Calibrated sigmas are
-    /// rebuilt as capture expressions connected to vol-quote leaves via the
-    /// calibration IFT sensitivities:
-    ///   `sigma_i = sigma_i0 + (dsigma/dvol)_i * (v_i - v_i0)`
-    /// so the differentiate pass yields dXVA/dvol. The vol leaves are appended to
-    /// `all_leaves` under their quote labels.
+    /// Links each calibrated sigma to the volatility quote used to fit it.
+    ///
+    /// The local approximation `sigma = sigma_0 + (dsigma/dvol) * (vol - vol_0)`
+    /// preserves the calibrated value and its first derivative.
     fn recorded_schedule(&self, all_leaves: &mut Vec<(String, Recorded)>) -> Vec<(f64, Recorded)> {
         self.vol_pillars.as_ref().map_or_else(
             || {
@@ -1417,8 +1415,7 @@ impl XvaModelSetup for InternalModelSetup {
                 ))
             })?;
 
-            // FX spot and vol are tracked capture leaves so the differentiate pass
-            // yields dXVA/dspot and dXVA/dvol.
+            // Report separate sensitivities to FX spot and volatility.
             let pair = format!("{}{}", fx_cfg.foreign_currency, self.domestic_currency);
             let spot_leaf = Recorded::new(spot);
             let fx_vol_leaf = Recorded::new(fx_cfg.fx_vol);
@@ -1579,7 +1576,8 @@ mod preparation_tests {
             })
             .collect()
     }
-    /// Indexes every published first-risk row for exact label comparison.
+
+    /// Indexes sensitivities by label for comparison across execution methods.
     fn risks(result: &ExposureResult) -> BTreeMap<String, f64> {
         result
             .sensitivities
@@ -1589,7 +1587,8 @@ mod preparation_tests {
             .cloned()
             .collect()
     }
-    /// Compares complete prepared and per-path numerical results in the XVA fixture.
+
+    /// Compares every path value, adjustment and labelled derivative.
     fn check(actual: &ExposureResult, expected: &ExposureResult) {
         assert_eq!(actual.cubes.len(), expected.cubes.len());
         for (actual, expected) in actual.cubes.iter().zip(&expected.cubes) {
@@ -1635,7 +1634,8 @@ mod preparation_tests {
             );
         }
     }
-    /// Evaluates the per-path compiler route independently of the prepared program.
+
+    /// Reprices each path independently of the prepared program.
     fn reference(
         engine: &mut XvaEngine,
         sets: &mut HashMap<String, NettingSet>,
@@ -1849,7 +1849,6 @@ mod preparation_tests {
         Ok(())
     }
 
-    /// Checks automatic preparation matches reference for small runs.
     #[test]
     fn automatic_preparation_matches_reference_for_small_runs() -> Result<()> {
         for margin in [false, true] {
@@ -1868,7 +1867,6 @@ mod preparation_tests {
         Ok(())
     }
 
-    /// Checks quote refresh reuses code and refreshes values and risk.
     #[test]
     fn quote_refresh_reuses_code_and_refreshes_values_and_risk() -> Result<()> {
         let (mut engine, mut sets, _) = fixture(true, 0.94)?;

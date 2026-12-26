@@ -24,7 +24,7 @@ use std::{
 
 /// Numerical execution owned and rebound by the existing `XvaEngine`.
 ///
-/// Prepared state owns numeric coefficients, first-risk maps and native code.
+/// Prepared state owns the model coefficients, their Jacobian and the compiled code.
 /// The engine invalidates changed claim/CSA bindings and refreshes market
 /// coefficients before reusing compatible native code.
 pub struct XvaExecution {
@@ -233,7 +233,7 @@ impl XvaExecution {
         self.program.shares_code_with(&previous.program)
     }
 
-    /// Executes the native path kernel in parallel and returns cubes, adjustments and first risk.
+    /// Executes the native path kernel in parallel and returns cubes, adjustments and first derivatives.
     ///
     /// Each worker owns fixed input/output buffers. Random draws match the capture
     /// model's Sobol dimensions and antithetic pairing. Path normalization is

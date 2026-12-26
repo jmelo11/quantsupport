@@ -1,11 +1,11 @@
-//! Serde-enabled model and simulation configurations.
+//! Model parameters and Monte Carlo simulation settings.
 //!
-//! [`ModelConfiguration`](crate::models::modelconfiguration::ModelConfiguration) selects the stochastic dynamics and describes how
-//! the model obtains its parameters. [`SimulationConfiguration`](crate::models::modelconfiguration::SimulationConfiguration) combines that
-//! model definition with the path count, random seed, horizon, and time-step
-//! frequency used by
+//! The [model configuration](crate::models::modelconfiguration::ModelConfiguration) selects the stochastic
+//! process and specifies which parameters are fixed or calibrated.
+//! The [simulation settings](crate::models::modelconfiguration::SimulationConfiguration) add the path count,
+//! random seed, horizon and time step used by
 //! [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)
-//! during [`PricingContext::initialize`](crate::core::pricingcontext::PricingContext::initialize).
+//! during [pricing context initialization](crate::core::pricingcontext::PricingContext::initialize).
 //!
 //! ## JSON example
 //! ```json

@@ -1,14 +1,13 @@
-//! Correlated path generation for LGM rates, FX spots, and equity spots.
+//! Correlated paths for LGM interest rates, FX rates and equity prices.
 //!
-//! `LgmMarketModel` combines the rate, FX, and equity components defined in
-//! `lgmcomponents`. It owns the simulation dates, quasi-random sequence,
-//! factor correlations, path state, and market responses consumed by pricing
-//! and exposure evaluators.
+//! `LgmMarketModel` combines the processes in `lgmcomponents` using the
+//! simulation grid, quasi-random draws and factor correlations. It supplies
+//! the simulated market values used for pricing and exposure calculations.
 //!
-//! The configured [`DayCounter`](crate::time::daycounter::DayCounter) converts
-//! each simulation date into a year fraction from `reference_date`. The
-//! domestic rate factor defines the pricing measure and path numeraire.
-//! Foreign rate drifts are transformed into that domestic measure.
+//! The [day count convention](crate::time::daycounter::DayCounter) converts each simulation date to
+//! a year fraction from `reference_date`. The domestic rate factor defines
+//! the pricing measure and numeraire. The model adjusts foreign rate drifts
+//! to express them under the same measure.
 
 use std::{collections::HashMap, f64::consts::TAU};
 

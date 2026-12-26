@@ -1,12 +1,14 @@
-//! The atomic unit of exposure computation.
+//! A [contingent claim](crate::xva::contigentclaim::ContingentClaim) describes one cashflow in an exposure calculation.
 //!
-//! A [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim) represents a single contingent cashflow that can
-//! declare its market-data requirements via [`simulation_requests`](crate::xva::contigentclaim::ContingentClaim::simulation_requests)
-//! and be valued on a simulated scenario via [`evaluate`](crate::xva::contigentclaim::ContingentClaim::evaluate).
+//! [`simulation_requests`](crate::xva::contigentclaim::ContingentClaim::simulation_requests)
+//! specifies the market observations needed to value the claim.
+//! [`evaluate`](crate::xva::contigentclaim::ContingentClaim::evaluate) uses those
+//! observations to value it on one simulated path.
 //!
-//! Trades are decomposed into one or more `ContingentClaim`s by the
-//! [`IntoContingentClaims`](crate::xva::makecontigentclaim::IntoContingentClaims) trait
-//! or the [`MakeContingentClaim`](crate::xva::makecontigentclaim::MakeContingentClaim) builder.
+//! Use [trade conversion](crate::xva::makecontigentclaim::IntoContingentClaims)
+//! to obtain all claims for a trade or the
+//! [claim builder](crate::xva::makecontigentclaim::MakeContingentClaim)
+//! to specify a single cashflow.
 
 use crate::{
     ad::{scalar::Scalar, Recorded},

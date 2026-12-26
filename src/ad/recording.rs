@@ -1,37 +1,42 @@
-//! Compiler capture lifetimes for existing pricing and market interfaces.
+//! Recording pricing operations for automatic differentiation.
 
 use super::recorded::{Recorded, SavedRecording};
 
-/// Controls construction of compiler IR. Derivatives execute as native programs.
+/// Records the operations used to calculate a price and its derivatives.
+///
+/// For a Monte Carlo valuation, build the market inputs once and call
+/// [`Self::checkpoint`]. Call [`Self::restart`] before each path to reuse the
+/// same market inputs. Each path can then add its contribution to the
+/// derivatives. Call [`Self::release_checkpoint`] after the last path.
 pub struct Recording;
 
 impl Recording {
-    /// Starts a fresh pricing capture.
+    /// Starts a new recording of arithmetic operations.
     pub fn start() {
         Recorded::begin_recording();
     }
-    /// Finishes IR construction while keeping input derivative results available.
+    /// Stops recording operations and keeps the calculated input derivatives available.
     pub fn stop() {
         Recorded::end_recording();
     }
-    /// Returns whether a compiler capture is currently recording operations.
+    /// Returns whether operations are being recorded.
     #[must_use]
     pub fn is_active() -> bool {
         Recorded::recording_enabled()
     }
-    /// Clears compiler IR while preserving the current recording state.
+    /// Clears recorded operations without changing whether recording is active.
     pub fn clear() {
         Recorded::clear_recording();
     }
-    /// Saves an immutable market/model setup prefix.
+    /// Saves the market and model calculations shared by all paths.
     pub fn checkpoint() {
         Recorded::checkpoint_recording();
     }
-    /// Discards transient per-path IR after native differentiation.
+    /// Discards the previous path’s operations and returns to the checkpoint.
     pub fn restart() {
         Recorded::restart_recording();
     }
-    /// Releases the setup checkpoint. Native gradients already include setup dependencies.
+    /// Releases the checkpoint. The accumulated derivatives include the shared calculations.
     pub fn release_checkpoint() {
         Recorded::release_recording_checkpoint();
     }
@@ -51,7 +56,7 @@ impl Recording {
     }
 }
 
-/// Preserves an enclosing compiler capture across isolated market construction.
+/// Temporarily suspends a recording while another calculation runs independently.
 pub struct RecordingScope {
     saved: Option<SavedRecording>,
 }
@@ -84,7 +89,7 @@ mod tests {
     use super::*;
     use crate::utils::errors::Result;
 
-    /// Checks native path gradients include setup dependencies once.
+    /// For a shared coefficient x² and path weights 2 and 3, the derivative is 2x(2 + 3).
     #[test]
     fn native_path_gradients_include_setup_dependencies_once() -> Result<()> {
         let _scope = RecordingScope::new();
@@ -102,7 +107,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks isolated market construction restores the enclosing capture.
     #[test]
     fn isolated_market_construction_restores_the_enclosing_capture() -> Result<()> {
         let _scope = RecordingScope::new();
@@ -121,7 +125,8 @@ mod tests {
         Ok(())
     }
 
-    /// Checks calibrated input maps are native expressions.
+    /// If the curve node changes by −0.8 per unit of the quote, the price 1/node
+    /// has derivative 0.8/node² with respect to the quote.
     #[test]
     fn calibrated_input_maps_are_native_expressions() -> Result<()> {
         let _scope = RecordingScope::new();

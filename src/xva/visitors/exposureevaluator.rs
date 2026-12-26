@@ -1,12 +1,9 @@
 //! Monte Carlo exposure evaluator.
 //!
-//! [`ExposureEvaluator`](crate::xva::visitors::exposureevaluator::ExposureEvaluator) computes per-trade NPV cubes and optionally
-//! XVA values with sensitivities through per-path capture and native gradients.
-//!
-//! Two modes:
-//! - `evaluate` -- generic `T`, returns NPV cubes only.
-//! - `evaluate_with_xva` -- `Recorded`-only free function, returns cubes
-//!   plus XVA values and sensitivities.
+//! [Trade valuation](crate::xva::visitors::exposureevaluator::ExposureEvaluator::evaluate)
+//! returns present values by trade, observation date and path.
+//! [Valuation with XVA](crate::xva::visitors::exposureevaluator::evaluate_with_xva)
+//! also computes adjustments and first derivatives.
 
 use crate::{
     ad::{scalar::Scalar, Recorded, Recording},
@@ -250,26 +247,16 @@ impl<'a, T: Scalar + 'static> ExposureEvaluator<'a, T> {
 pub type ModelCallback<'a, R> =
     dyn FnMut(&dyn MarketModel<Recorded>, &[(String, Recorded)]) -> Result<R> + 'a;
 
-/// Per-thread model construction for parallel compiler captures.
-///
-/// Each rayon thread calls [`with_model`](Self::with_model) once. The
-/// implementation creates owned `Recorded` curves, calls
-/// `register_pillars`, builds a `MarketModel<Recorded>` that borrows
-/// those curves, and invokes the callback with the model and its tracked
-/// leaves. Everything stays on the stack of `with_model`, so no
-/// self-referential struct is needed.
+/// Builds a market model and its labelled risk inputs for one recording.
 pub trait XvaModelSetup: Send + Sync {
     /// Number of Monte Carlo paths to generate.
     fn n_paths(&self) -> usize;
 
-    /// Build a per-thread model and invoke `callback` with it.
+    /// Invokes `callback` while the model's borrowed curves are available.
     ///
-    /// Must be called after `start_recording_fwd` and before
-    /// `set_mark_fwd`. The callback receives:
-    /// - `model` -- a `MarketModel<Recorded>` whose curves have pillars on
-    ///   the current thread's capture.
-    /// - `leaves` -- tracked `(label, Recorded)` pairs whose adjoints carry
-    ///   curve sensitivities after the differentiate pass.
+    /// The callback receives the model and the inputs used to differentiate
+    /// it. Each label must refer to the same recorded value used by the model.
+    ///
     /// # Errors
     /// Returns an error if model construction or callback execution fails.
     fn with_model<R>(&self, dates: &[Date], callback: &mut ModelCallback<'_, R>) -> Result<R>;
@@ -364,16 +351,11 @@ impl VariationMarginSimulation {
     }
 }
 
-/// Parallel AAD evaluation.
+/// Evaluates exposures, adjustments and first derivatives in parallel.
 ///
-/// Per rayon thread:
-/// 1. `rewind_to_init_fwd` then `start_recording_fwd`.
-/// 2. `model_setup.with_model()` creates per-thread model with pillar
-///    leaves on capture (pre-mark).
-/// 3. Inside the callback: create per-netting-set aggregators (pre-mark),
-///    `set_mark_fwd`, then path loop: `rewind_to_mark` -> `generate_path`
-///    -> evaluate claims -> aggregate -> `differentiate_accumulating`.
-/// 4. `propagate_mark_to_start` then read pillar + aggregator leaf adjoints.
+/// Each worker records the model and aggregators once for its batch of
+/// paths. It restarts at that checkpoint for each path and accumulates the
+/// sensitivities of the adjustment sum before returning the batch results.
 ///
 /// `factories` maps each netting-set id to the aggregators to apply to it
 /// (reflecting the client's CSA/credit terms). Netting sets without an
@@ -821,8 +803,7 @@ mod tests {
     use crate::{
         ad::{scalar::Scalar, Recorded},
         core::{
-            collateral::SingleCurveCSADiscountPolicy, makeinstrument::MakeInstrument,
-            pillars::Pillars, trade::Side,
+            collateral::SingleCurveCSADiscountPolicy, makeinstrument::MakeInstrument, trade::Side,
         },
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,
@@ -955,41 +936,25 @@ mod tests {
         }
 
         fn with_model<R>(&self, dates: &[Date], callback: &mut ModelCallback<'_, R>) -> Result<R> {
-            let dfs: Vec<Recorded> = self
+            // The curve must use the same recorded inputs as the risk report.
+            // The time-zero discount is fixed at one.
+            let leaves: Vec<_> = self
                 .discount_factors
                 .iter()
-                .map(|&v| Recorded::scalar(v))
+                .enumerate()
+                .skip(1)
+                .map(|(index, &discount)| (format!("DF_{index}"), Recorded::new(discount)))
                 .collect();
-
-            let n_inner = self.discount_factors.len() - 1;
-            let pillar_values: Vec<Recorded> = self.discount_factors[1..]
-                .iter()
-                .map(|&v| Recorded::scalar(v))
+            let discounts = once(Recorded::one())
+                .chain(leaves.iter().map(|(_, discount)| *discount))
                 .collect();
-            let pillar_labels: Vec<String> =
-                (0..n_inner).map(|i| format!("DF_{}", i + 1)).collect();
-
-            let mut curve = DiscountTermStructure::<Recorded>::new(
+            let curve = DiscountTermStructure::<Recorded>::new(
                 self.curve_dates.clone(),
-                dfs,
+                discounts,
                 self.dc,
                 Interpolator::LogLinear,
                 true,
-            )
-            .unwrap()
-            .with_pillar_values(pillar_values)
-            .unwrap()
-            .with_pillar_labels(pillar_labels)
-            .unwrap();
-
-            curve.register_pillars();
-
-            let leaves: Vec<(String, Recorded)> = curve
-                .pillars()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(label, &val)| (label, val))
-                .collect();
+            )?;
 
             let rate_model = LgmRateModel::new(
                 Recorded::scalar(self.lambda),
@@ -1076,246 +1041,121 @@ mod tests {
         }
     }
 
-    fn build_f64_curve(
-        curve_dates: &[Date],
-        dfs: &[f64],
-        dc: DayCounter,
-        bump_index: Option<usize>,
-        bump: f64,
-    ) -> DiscountTermStructure<f64> {
-        let mut dfs = dfs.to_vec();
-        if let Some(j) = bump_index {
-            dfs[j + 1] += bump;
-        }
-        DiscountTermStructure::<f64>::new(
-            curve_dates.to_vec(),
-            dfs,
-            dc,
-            Interpolator::LogLinear,
-            true,
-        )
-        .unwrap()
-    }
+    const PATHS: usize = 1_000;
+    const CREDIT_SPREAD: f64 = 0.01;
+    const RECOVERY: f64 = 0.40;
 
-    fn compute_cva_from_cube(
-        cube: &NpvCube,
-        credit_spread: f64,
-        recovery: f64,
-        n_paths: usize,
-        ref_date: Date,
-        dates: &[Date],
-    ) -> f64 {
-        let cva_agg = CvaAggregator::<f64>::new(credit_spread, recovery, n_paths, ref_date, dates);
+    fn cva_from_cube(cube: &NpvCube, spread: f64, recovery: f64) -> f64 {
+        let aggregator = CvaAggregator::new(
+            spread,
+            recovery,
+            cube.npvs.len(),
+            cube.dates[0],
+            &cube.dates,
+        );
         cube.npvs
             .iter()
-            .map(|npvs| cva_agg.aggregate_path(npvs, dates))
-            .sum::<f64>()
+            .map(|path| aggregator.aggregate_path(path, &cube.dates))
+            .sum()
     }
 
-    fn compute_cva_f64(
-        td: &TestData,
-        bump_index: Option<usize>,
-        bump: f64,
-        credit_spread: f64,
-        recovery: f64,
-        n_paths: usize,
-    ) -> f64 {
-        let curve = build_f64_curve(
-            &td.curve_dates,
-            &td.discount_factors,
-            td.dc,
-            bump_index,
-            bump,
-        );
-        let rate_model = LgmRateModel::new(0.05_f64, 0.01_f64, &curve);
-        let mut model = LgmMarketModel::new(Currency::USD, MarketIndex::SOFR, td.ref_date, td.dc)
-            .with_n_paths(n_paths)
-            .with_seed(42);
-        model.add_curve_model(MarketIndex::SOFR, rate_model);
-        model.set_evaluation_dates(td.sim_dates.clone());
-        model.set_requests(td.requests.clone());
-
-        let evaluator = ExposureEvaluator::<f64>::new(td.sim_dates.clone(), &model);
-        let mut trades_map = HashMap::new();
-        trades_map.insert("USD_IRS_5Y".to_string(), td.claims.as_slice());
-        let result = evaluator.evaluate(&trades_map).unwrap();
-
-        compute_cva_from_cube(
-            &result.cubes[0],
-            credit_spread,
-            recovery,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        )
+    /// Revalue from the shifted discount curve using the original Sobol draws.
+    fn bumped_cva(data: &TestData, pillar: usize, shift: f64) -> Result<f64> {
+        let mut discounts = data.discount_factors.clone();
+        discounts[pillar] += shift;
+        let curve = DiscountTermStructure::<f64>::new(
+            data.curve_dates.clone(),
+            discounts,
+            data.dc,
+            Interpolator::LogLinear,
+            true,
+        )?;
+        let mut model =
+            LgmMarketModel::new(Currency::USD, MarketIndex::SOFR, data.ref_date, data.dc)
+                .with_n_paths(PATHS)
+                .with_seed(42);
+        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.05, 0.01, &curve));
+        model.set_evaluation_dates(data.sim_dates.clone());
+        model.set_requests(data.requests.clone());
+        let evaluator = ExposureEvaluator::<f64>::new(data.sim_dates.clone(), &model);
+        let trades = HashMap::from([("USD_IRS_5Y".to_string(), data.claims.as_slice())]);
+        let result = evaluator.evaluate(&trades)?;
+        Ok(cva_from_cube(&result.cubes[0], CREDIT_SPREAD, RECOVERY))
     }
 
-    fn run_aad(td: &TestData, n_paths: usize, credit_spread: f64, recovery: f64) -> ExposureResult {
+    fn run_aad(data: &TestData) -> Result<ExposureResult> {
         let model_setup = TestModelSetup {
-            curve_dates: td.curve_dates.clone(),
-            discount_factors: td.discount_factors.clone(),
+            curve_dates: data.curve_dates.clone(),
+            discount_factors: data.discount_factors.clone(),
             lambda: 0.05,
             sigma: 0.01,
-            n_paths,
+            n_paths: PATHS,
             seed: 42,
-            ref_date: td.ref_date,
-            dc: td.dc,
-            requests: td.requests.clone(),
+            ref_date: data.ref_date,
+            dc: data.dc,
+            requests: data.requests.clone(),
         };
-        let cva_factory = CvaFactory {
-            credit_spread,
-            recovery,
-            n_paths,
+        let factory = CvaFactory {
+            credit_spread: CREDIT_SPREAD,
+            recovery: RECOVERY,
+            n_paths: PATHS,
             system_dfs: None,
         };
         let mut factories: HashMap<String, Vec<Box<dyn XvaAggregatorFactory>>> = HashMap::new();
-        factories.insert("USD_IRS_5Y".to_string(), vec![Box::new(cva_factory)]);
-        let mut trades: HashMap<String, &[_]> = HashMap::new();
-        trades.insert("USD_IRS_5Y".to_string(), td.claims.as_slice());
-        evaluate_with_xva(&td.sim_dates, &trades, &factories, &model_setup).unwrap()
+        factories.insert("USD_IRS_5Y".to_string(), vec![Box::new(factory)]);
+        let trades = HashMap::from([("USD_IRS_5Y".to_string(), data.claims.as_slice())]);
+        evaluate_with_xva(&data.sim_dates, &trades, &factories, &model_setup)
     }
 
     #[test]
-    fn cva_credit_sensitivities_vs_bump() {
-        let td = setup();
-        let n_paths: usize = 1_000;
-        let credit_spread = 0.01;
-        let recovery = 0.40;
-
-        let result = run_aad(&td, n_paths, credit_spread, recovery);
-
-        let aad_cva = result
+    fn cva_credit_and_discount_risks_match_central_bumps() -> Result<()> {
+        let data = setup();
+        let result = run_aad(&data)?;
+        let cube = &result.cubes[0];
+        let adjustment = result
             .xva_values
             .as_ref()
             .unwrap()
             .iter()
-            .find(|v| v.measure == "CVA")
+            .find(|row| row.measure == "CVA")
             .unwrap()
             .value;
-        let aad_sens: HashMap<String, f64> = result
-            .sensitivities
-            .as_ref()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
+        let base = cva_from_cube(cube, CREDIT_SPREAD, RECOVERY);
+        assert!(base > 0.0 && (base - adjustment).abs() < 1e-6 * base);
 
-        let cube = &result.cubes[0];
-        let base_cva = compute_cva_from_cube(
-            cube,
-            credit_spread,
-            recovery,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        );
-        let cva_err = ((base_cva - aad_cva) / aad_cva).abs();
-        assert!(
-            cva_err < 1e-6,
-            "Base CVA mismatch: AAD={aad_cva}, Cube={base_cva}"
-        );
-
-        let h = 1e-5;
-        let cva_cs_up = compute_cva_from_cube(
-            cube,
-            credit_spread + h,
-            recovery,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        );
-        let cva_cs_dn = compute_cva_from_cube(
-            cube,
-            credit_spread - h,
-            recovery,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        );
-        let bump_cs = (cva_cs_up - cva_cs_dn) / (2.0 * h);
-        let aad_cs = *aad_sens.get("USD_IRS_5Y.CVA.credit_spread").unwrap_or(&0.0);
-
-        let cva_rec_up = compute_cva_from_cube(
-            cube,
-            credit_spread,
-            recovery + h,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        );
-        let cva_rec_dn = compute_cva_from_cube(
-            cube,
-            credit_spread,
-            recovery - h,
-            n_paths,
-            td.ref_date,
-            &td.sim_dates,
-        );
-        let bump_rec = (cva_rec_up - cva_rec_dn) / (2.0 * h);
-        let aad_rec = *aad_sens.get("USD_IRS_5Y.CVA.recovery").unwrap_or(&0.0);
-
-        for (label, aad_val, bump_val) in [
-            ("CVA.credit_spread", aad_cs, bump_cs),
-            ("CVA.recovery", aad_rec, bump_rec),
-        ] {
-            let rel_err = if aad_val.abs() > 1e-10 {
-                ((bump_val - aad_val) / aad_val).abs()
-            } else {
-                0.0
-            };
+        let sensitivities: HashMap<_, _> = result.sensitivities.unwrap().into_iter().collect();
+        let check = |label: &str, central: f64, tolerance: f64| {
+            let recorded = sensitivities[label];
             assert!(
-                rel_err < 0.02,
-                "{label}: AAD={aad_val:.4}, Bump={bump_val:.4}, rel err={:.4}%",
-                rel_err * 100.0
+                (recorded - central).abs() <= tolerance * central.abs().max(1e-8),
+                "{label} reported {recorded}, central difference {central}"
             );
-        }
-    }
+        };
 
-    #[test]
-    fn cva_curve_sensitivities_vs_bump() {
-        let td = setup();
-        let n_paths: usize = 1_000;
-        let credit_spread = 0.01;
-        let recovery = 0.40;
-
-        let result = run_aad(&td, n_paths, credit_spread, recovery);
-
-        let aad_sens: HashMap<String, f64> = result
-            .sensitivities
-            .as_ref()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
-
-        let h = 1e-4;
-        let n_pillars = td.discount_factors.len() - 1;
-
-        let mut max_rel_err = 0.0_f64;
-        for j in 0..n_pillars {
-            let label = format!("DF_{}", j + 1);
-            let aad_val = *aad_sens.get(&label).unwrap_or(&0.0);
-            if aad_val.abs() < 1e-6 {
-                continue;
-            }
-
-            let cva_up = compute_cva_f64(&td, Some(j), h, credit_spread, recovery, n_paths);
-            let cva_dn = compute_cva_f64(&td, Some(j), -h, credit_spread, recovery, n_paths);
-            let bump_val = (cva_up - cva_dn) / (2.0 * h);
-
-            let rel_err = if aad_val.abs() > 1e-10 {
-                ((bump_val - aad_val) / aad_val).abs()
-            } else {
-                0.0
-            };
-
-            max_rel_err = max_rel_err.max(rel_err);
-        }
-
-        assert!(
-            max_rel_err < 0.05,
-            "Max relative error {:.2}% exceeds 5% tolerance",
-            max_rel_err * 100.0
+        // Credit changes only reweight the existing exposures.
+        let shift = 1e-5;
+        let spread = |change| cva_from_cube(cube, CREDIT_SPREAD + change, RECOVERY);
+        let recovery = |change| cva_from_cube(cube, CREDIT_SPREAD, RECOVERY + change);
+        check(
+            "USD_IRS_5Y.CVA.credit_spread",
+            (spread(shift) - spread(-shift)) / (2.0 * shift),
+            0.02,
         );
+        check(
+            "USD_IRS_5Y.CVA.recovery",
+            (recovery(shift) - recovery(-shift)) / (2.0 * shift),
+            0.02,
+        );
+
+        // Discount changes affect the paths themselves. A small bump limits
+        // crossings of the positive-exposure boundary.
+        let shift = 1e-7;
+        for pillar in 1..data.discount_factors.len() {
+            let central = (bumped_cva(&data, pillar, shift)? - bumped_cva(&data, pillar, -shift)?)
+                / (2.0 * shift);
+            assert!(central.abs() > 1e-6, "inactive discount DF_{pillar}");
+            check(&format!("DF_{pillar}"), central, 0.05);
+        }
+        Ok(())
     }
 }

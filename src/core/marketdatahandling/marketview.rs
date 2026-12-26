@@ -882,25 +882,31 @@ mod tests {
         Ok(())
     }
 
+    /// Both copies must retain all zero-rate pillars, even when detached.
+    fn estr_pillars(element: &DiscountCurveElement) -> Vec<Recorded> {
+        let curve = element.curve();
+        let pillars = curve.pillars().expect("ESTR zero-rate pillars");
+        assert_eq!(pillars.len(), 3);
+        pillars.into_iter().map(|(_, value)| *value).collect()
+    }
+
     #[test]
     fn unchanged_curve_copies_detach_recorded_inputs_and_preserve_base_pillars() -> Result<()> {
         let mut context = context()?;
         context.initialize()?;
+        let _scope = crate::ad::RecordingScope::new();
         Recording::start();
-        let mut element = context
+        let mut base = context
             .constructed_elements()
             .discount_curve(&MarketIndex::ESTR)
             .ok_or_else(|| QSError::NotFoundErr("ESTR".into()))?
             .clone();
-        element.curve_mut().register_pillars();
-        let base_nodes: Vec<_> = element
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, value)| value.identity())
-            .collect();
-        assert!(base_nodes.iter().all(Option::is_some));
+        base.curve_mut().register_pillars();
+        let original = estr_pillars(&base);
+        assert!(original.iter().all(Recorded::is_recorded));
+
+        // A spread shock leaves ESTR prices unchanged. Registering the copy
+        // must give it independent inputs without altering the original.
         let scenario = Scenario::new(vec![Shock::new(
             "OTHER:SPREAD",
             0.005,
@@ -908,48 +914,31 @@ mod tests {
         )]);
         let view = scenario.apply(&context)?;
         let mut market = view.handle_request(&request(MarketIndex::ESTR))?;
-        let curve = market
+        let copy = market
             .constructed_elements_mut()
             .discount_curves_mut()
             .get_mut(&MarketIndex::ESTR)
             .ok_or_else(|| QSError::NotFoundErr("ESTR view".into()))?;
-        assert!(curve
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .all(|(_, value)| value.identity().is_none()));
-        curve.curve_mut().register_pillars();
-        let view_nodes: Vec<_> = curve
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, value)| value.identity())
-            .collect();
-        assert!(view_nodes
-            .iter()
-            .zip(&base_nodes)
-            .all(|(view, base)| view != base));
-        assert_eq!(
-            element
-                .curve()
-                .pillars()
-                .unwrap_or_default()
-                .iter()
-                .map(|(_, value)| value.identity())
-                .collect::<Vec<_>>(),
-            base_nodes
-        );
-        let factor: Recorded = curve.curve().discount_factor(Date::new(2027, 2, 24))?;
+        assert!(estr_pillars(copy).iter().all(|value| !value.is_recorded()));
+        copy.curve_mut().register_pillars();
+        let registered = estr_pillars(copy);
+        for ((before, after), independent) in
+            original.iter().zip(estr_pillars(&base)).zip(&registered)
+        {
+            assert_eq!(before.identity(), after.identity());
+            assert!(independent.is_recorded());
+            assert_ne!(before.identity(), independent.identity());
+            assert_eq!(before.value(), independent.value());
+        }
+
+        let factor = copy.curve().discount_factor(Date::new(2027, 2, 24))?;
         factor.differentiate()?;
-        assert!(element
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .all(|(_, value)| value.derivative().is_ok_and(|value| value.value() == 0.0)));
-        Recording::stop();
+        assert!(registered.iter().any(|value| value
+            .derivative()
+            .is_ok_and(|risk| risk.value().abs() > 0.0)));
+        for input in original {
+            assert_eq!(input.derivative()?.value(), 0.0);
+        }
         Ok(())
     }
 
