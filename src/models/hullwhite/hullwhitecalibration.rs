@@ -67,8 +67,8 @@ impl HullWhiteTimeDependentVolatility<f64> {
 
     /// Attaches the sensitivity matrix `d(sigma_HW_i) / d(vol_quote_j)`.
     ///
-    /// The built-in calibrator supplies diagonal forward-difference estimates,
-    /// not an analytical Jacobian of a joint piecewise-volatility bootstrap.
+    /// Each row represents an interval volatility. Its end and start
+    /// variances depend on the current and preceding quotes respectively.
     #[must_use]
     pub fn with_ift_sensitivities(mut self, sens: Vec<Vec<f64>>) -> Self {
         self.ift_sensitivities = Some(sens);
@@ -508,15 +508,61 @@ fn build_calibration_instruments(
     Ok(cal_instruments)
 }
 
+type IntervalSchedule = Vec<(f64, f64)>;
+type QuoteJacobian = Vec<Vec<f64>>;
+
+/// Recover interval variance from successive expiry variances. Each input
+/// contains the expiry, equivalent constant sigma and its quote derivative.
+fn bootstrap_variances(
+    alpha: f64,
+    fits: &[(f64, f64, f64)],
+) -> Result<(IntervalSchedule, QuoteJacobian)> {
+    if fits.is_empty() {
+        return Err(QSError::InvalidValueErr(
+            "Empty Hull-White calibration basket".into(),
+        ));
+    }
+    let mut schedule = Vec::with_capacity(fits.len());
+    let mut jacobian = vec![vec![0.0; fits.len()]; fits.len()];
+    let mut start = 0.0;
+    let mut previous_variance = 0.0;
+    let mut previous_derivative = 0.0;
+    for (index, &(expiry, sigma, derivative)) in fits.iter().enumerate() {
+        if !expiry.is_finite() || expiry <= start {
+            return Err(QSError::InvalidValueErr(
+                "Select one Hull-White instrument per positive expiry".into(),
+            ));
+        }
+        let unit_variance = hull_white_piecewise_variance(alpha, &[(0.0, 1.0)], 0.0, expiry);
+        let interval_weight = hull_white_piecewise_variance(alpha, &[(0.0, 1.0)], start, expiry);
+        let variance = sigma * sigma * unit_variance;
+        let decay = (-2.0 * alpha * (expiry - start)).exp();
+        let incremental_variance = decay.mul_add(-previous_variance, variance);
+        if !incremental_variance.is_finite() || incremental_variance <= 0.0 {
+            return Err(QSError::SolverErr(format!(
+                "Hull-White quotes imply nonpositive incremental variance on [{start}, {expiry}]"
+            )));
+        }
+        let interval_sigma = (incremental_variance / interval_weight).sqrt();
+        let variance_derivative = 2.0 * sigma * unit_variance * derivative;
+        let scale = 2.0 * interval_weight * interval_sigma;
+        jacobian[index][index] = variance_derivative / scale;
+        if index > 0 {
+            jacobian[index][index - 1] = -decay * previous_derivative / scale;
+        }
+        schedule.push((start, interval_sigma));
+        start = expiry;
+        previous_variance = variance;
+        previous_derivative = variance_derivative;
+    }
+    Ok((schedule, jacobian))
+}
+
 impl HullWhite<'_, f64> {
-    /// Fits an independent constant sigma to each selected instrument and
-    /// assembles the results into a piecewise-constant schedule.
-    ///
-    /// Each fit targets its own market price. The first sigma applies from
-    /// time zero, and subsequent values take effect at their own expiries.
-    /// Diagnostics report both the independent fit and the price and signed
-    /// market residual under the assembled schedule. The latter can be
-    /// nonzero because the fits do not jointly target the basket.
+    /// Fits a constant volatility per instrument and recovers the interval
+    /// volatilities that reproduce all expiry variances. Each interval starts
+    /// at the prior expiry, with the first starting at zero. Calibration requires
+    /// one instrument per expiry and positive incremental variance.
     ///
     /// # Errors
     /// Returns an error for missing quotes, unsupported instruments or failed calibration.
@@ -537,11 +583,9 @@ impl HullWhite<'_, f64> {
     /// a constructed volatility surface or cube, as specified by the
     /// configuration's [`CalibrationSource`].
     ///
-    /// Each instrument is fitted independently with a constant sigma, then
-    /// those values form a schedule. As in [`Self::calibrate`], diagnostics
-    /// also reprice each instrument under the completed schedule. The
-    /// sensitivities of the independent sigmas to quote volatilities are
-    /// diagonal forward differences with a `1e-6` absolute volatility bump.
+    /// Reprices the basket under the final schedule. The quote sensitivity
+    /// of each constant-volatility fit uses a `1e-6` absolute bump. The chain
+    /// rule propagates it to both adjacent volatility intervals.
     ///
     /// The surface or cube provides the available option instrument
     /// identifiers. The calibration basket selects a subset of those
@@ -648,8 +692,7 @@ impl HullWhite<'_, f64> {
         self.calibrate_to_instruments(&cal_instruments, reference_date, curve)
     }
 
-    /// Fits a constant sigma separately to each instrument, then assembles
-    /// those values into a piecewise-constant schedule at instrument expiries.
+    /// Calibrates interval volatilities in expiry order and verifies the final basket.
     fn calibrate_to_instruments(
         &mut self,
         cal_instruments: &[CalibrationInstrument],
@@ -660,9 +703,7 @@ impl HullWhite<'_, f64> {
             .day_counter()
             .ok_or_else(|| QSError::InvalidValueErr("Curve has no day counter".to_string()))?;
         let instrument_count = cal_instruments.len();
-        let mut schedule = Vec::with_capacity(instrument_count);
         let mut objectives = Vec::with_capacity(instrument_count);
-
         for instrument in cal_instruments {
             let (expiry_time, ..) =
                 extract_calibration_params(instrument, reference_date, day_counter, curve)?;
@@ -674,27 +715,32 @@ impl HullWhite<'_, f64> {
                 day_counter,
                 curve,
             };
-            schedule.push((expiry_time, objective.solve_sigma()?));
-            objectives.push(objective);
+            objectives.push((expiry_time, objective));
         }
-
-        // Reprice only after the schedule is complete. Quote sensitivities
-        // still describe the independently fitted sigmas.
-        let mut records = Vec::with_capacity(instrument_count);
-        let mut labels = Vec::with_capacity(instrument_count);
-        let mut ift_matrix = vec![vec![0.0; instrument_count]; instrument_count];
+        objectives.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let mut fits = Vec::with_capacity(instrument_count);
         let quote_bump = 1e-6;
-        for (index, objective) in objectives.into_iter().enumerate() {
-            let calibrated_sigma = schedule[index].1;
-            let record = objective.calibration_record(calibrated_sigma, &schedule)?;
-            labels.push(record.identifier.clone());
-            records.push(record);
-
+        for (expiry, objective) in &objectives {
+            let sigma = objective.solve_sigma()?;
             let bumped = HwCalibrationObjective {
                 market_vol: objective.market_vol + quote_bump,
-                ..objective
+                ..*objective
             };
-            ift_matrix[index][index] = (bumped.solve_sigma()? - calibrated_sigma) / quote_bump;
+            fits.push((*expiry, sigma, (bumped.solve_sigma()? - sigma) / quote_bump));
+        }
+        let (schedule, ift_matrix) = bootstrap_variances(self.alpha(), &fits)?;
+        let mut records = Vec::with_capacity(instrument_count);
+        let mut labels = Vec::with_capacity(instrument_count);
+        for ((_, objective), (_, sigma, _)) in objectives.into_iter().zip(fits) {
+            let record = objective.calibration_record(sigma, &schedule)?;
+            if record.schedule_residual.abs() > 1e-8 {
+                return Err(QSError::SolverErr(format!(
+                    "Hull-White repricing residual {} exceeds 1e-8 per unit for {}",
+                    record.schedule_residual, record.identifier
+                )));
+            }
+            labels.push(record.identifier.clone());
+            records.push(record);
         }
 
         let result = HullWhiteTimeDependentVolatility::new(schedule)
@@ -836,32 +882,47 @@ mod tests {
                     < 1e-14
             );
         }
-        // The second sigma only starts at the one-year reset.
-        assert!(first.schedule_residual.abs() < 1e-12);
-        assert!(second.model_price.mul_add(1_000_000.0, -996.33).abs() < 0.01);
-        assert!(second.schedule_price.mul_add(1_000_000.0, -791.74).abs() < 0.01);
-
-        // At the last reset, the variance includes both preceding intervals.
-        let prior_weight = (-2.0 * model.alpha() * (third.t - second.t)).exp()
-            * (-2.0 * model.alpha() * second.t).exp_m1()
-            / (-2.0 * model.alpha() * third.t).exp_m1();
-        let effective_sigma = first
-            .calibrated_sigma
-            .powi(2)
-            .mul_add(
-                prior_weight,
-                second.calibrated_sigma.powi(2) * (1.0 - prior_weight),
-            )
-            .sqrt();
-        let expected_price = model.caplet_price(
-            third.effective_strike,
-            third.t,
-            third.big_t,
-            effective_sigma,
-            &curve,
-        )?;
-        assert!((third.schedule_price - expected_price).abs() < 1e-12);
+        for (record, expected) in [(first, 603.29), (second, 996.33), (third, 1169.17)] {
+            assert!(record.schedule_residual.abs() < 1e-12);
+            assert!(record.schedule_price.mul_add(1_000_000.0, -expected).abs() < 0.01);
+        }
+        let starts: Vec<_> = model
+            .vol_func()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.0)
+            .collect();
+        assert_eq!(starts, vec![0.0, first.t, second.t]);
         Ok(())
+    }
+
+    #[test]
+    fn interval_volatilities_include_the_previous_quote_in_risk() -> Result<()> {
+        for alpha in [0.0, 0.1] {
+            let fits = [(0.5, 0.01, 1.0), (1.0, 0.012, 1.0), (1.5, 0.012, 1.0)];
+            let (_, jacobian) = super::bootstrap_variances(alpha, &fits)?;
+            for column in 0..fits.len() {
+                let mut up = fits;
+                let mut down = fits;
+                let bump = 1e-7;
+                up[column].1 += bump;
+                down[column].1 -= bump;
+                let (high, _) = super::bootstrap_variances(alpha, &up)?;
+                let (low, _) = super::bootstrap_variances(alpha, &down)?;
+                for row in 0..fits.len() {
+                    let bumped = (high[row].1 - low[row].1) / (2.0 * bump);
+                    assert!((jacobian[row][column] - bumped).abs() < 1e-8);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impossible_expiry_variances_are_rejected() {
+        for second in [(1.0, 0.01, 1.0), (2.0, 0.001, 1.0)] {
+            assert!(super::bootstrap_variances(0.1, &[(1.0, 0.02, 1.0), second]).is_err());
+        }
     }
 
     fn smile_store(

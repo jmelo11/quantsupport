@@ -540,6 +540,42 @@ mod test {
     }
 
     #[test]
+    fn business_day_lists_apply_local_closures_and_reopenings() {
+        let closed = Date::new(2026, 3, 4);
+        let reopened = Date::new(2026, 3, 7);
+        for mut calendar in [
+            Calendar::NullCalendar(NullCalendar::new()),
+            Calendar::WeekendsOnly(WeekendsOnly::new()),
+            Calendar::TARGET(TARGET::new()),
+            Calendar::UnitedStates(UnitedStates::default()),
+            Calendar::Brazil(Brazil::default()),
+            Calendar::Chile(Chile::default()),
+            Calendar::Colombia(Colombia::default()),
+        ] {
+            calendar.add_holiday(closed);
+            calendar.remove_holiday(reopened);
+            assert!(!calendar.is_business_day(&closed));
+            assert!(calendar.is_business_day(&reopened));
+            assert_eq!(
+                calendar.business_day_list(closed, reopened),
+                [closed + 1, closed + 2, reopened],
+                "{}",
+                calendar.name()
+            );
+            assert_eq!(calendar.holiday_list(closed, reopened, true), [closed]);
+
+            // The latest instruction for a date supersedes an earlier exception.
+            calendar.remove_holiday(closed);
+            calendar.add_holiday(reopened);
+            assert_eq!(calendar.holiday_list(closed, reopened, true), [reopened]);
+            assert_eq!(
+                calendar.business_day_list(closed, reopened),
+                [closed, closed + 1, closed + 2]
+            );
+        }
+    }
+
+    #[test]
     fn test_create_calendar() {
         let calendar = Calendar::NullCalendar(NullCalendar::new());
         assert_eq!(calendar.impl_name(), "NullCalendar");

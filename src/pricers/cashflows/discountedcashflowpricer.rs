@@ -31,13 +31,33 @@ use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
 
 /// Copy legs with floating coupons so each valuation can set its own observed
 /// or projected rates without changing the trade shared by other valuations.
-fn valuation_legs(legs: &[Leg<Recorded>]) -> Cow<'_, [Leg<Recorded>]> {
+fn valuation_legs<'a>(
+    legs: &'a [Leg<Recorded>],
+    evaluation_date: Date,
+    requests: &[Request],
+) -> Cow<'a, [Leg<Recorded>]> {
     if legs
         .iter()
         .flat_map(Leg::cashflows)
         .any(|flow| matches!(flow, CashflowType::FloatingRateCoupon(_)))
     {
-        Cow::Owned(legs.to_vec())
+        let mut selected = legs.to_vec();
+        // Filter before asking for observations or calculating amounts. Only
+        // a full report or a historical accrual can require settled coupons.
+        for leg in &mut selected {
+            leg.retain_floating_coupons(|coupon| {
+                requests.iter().any(|request| match request {
+                    Request::Cashflows(false) => true,
+                    Request::AccruedAmount(start, end) => {
+                        start != end
+                            && *end > coupon.accrual_start_date()
+                            && *start < coupon.accrual_end_date()
+                    }
+                    _ => coupon.payment_date() >= evaluation_date,
+                })
+            });
+        }
+        Cow::Owned(selected)
     } else {
         Cow::Borrowed(legs)
     }
@@ -77,7 +97,9 @@ impl PricerState for DCFState<'_> {
 /// including spot FX risk.
 ///
 /// Valuation excludes payments strictly before the evaluation date and includes
-/// same-day payments. Contractual accrual dates are retained, including for
+/// same-day payments. Settled coupons need historical fixings only for full
+/// cashflow reports or an overlapping accrual request. Contractual accrual
+/// dates are retained, including for
 /// deposits whose initial advance has settled. Default cashflow reports are
 /// undiscounted and apply the same leg and disbursement signs used in NPV;
 /// their requested reporting window does not change valuation payment selection.
@@ -304,22 +326,14 @@ where
 {
     /// Collects historical observations for the coupons needed by this evaluation.
     fn fixing_requests(
-        trade: &T,
+        legs: &[Leg<Recorded>],
         evaluation_date: Date,
         anchor_fixings: bool,
-        window: Option<(Date, Date)>,
     ) -> Result<Vec<FixingRequest>> {
         let mut fixing_requests = Vec::new();
-        for leg in trade.legs() {
+        for leg in legs {
             for cashflow in leg.cashflows() {
                 if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
-                    if window.is_some_and(|(start, end)| {
-                        end <= coupon.accrual_start_date()
-                            || start >= coupon.accrual_end_date()
-                            || start == end
-                    }) {
-                        continue;
-                    }
                     if !anchor_fixings {
                         continue;
                     }
@@ -342,7 +356,7 @@ where
     }
 
     /// Resolve observations independently of discounting principal advances.
-    fn resolve_coupons(state: &DCFState<'_>, window: Option<(Date, Date)>) -> Result<()> {
+    fn resolve_coupons(state: &DCFState<'_>) -> Result<()> {
         for leg in state.legs {
             if !leg.is_linear() {
                 return Err(QSError::NotImplementedErr(format!(
@@ -367,13 +381,6 @@ where
                 let CashflowType::FloatingRateCoupon(coupon) = cashflow else {
                     continue;
                 };
-                if window.is_some_and(|(start, end)| {
-                    end <= coupon.accrual_start_date()
-                        || start >= coupon.accrual_end_date()
-                        || start == end
-                }) {
-                    continue;
-                }
                 let forward_index = leg.forward_index().ok_or_else(|| {
                     QSError::NotFoundErr(
                         "A market index must be set to price floating rate coupons.".to_string(),
@@ -470,7 +477,7 @@ where
 
         // Put pillars on capture for sensitivity calculation
         state.register_pillars()?;
-        Self::resolve_coupons(state, None)?;
+        Self::resolve_coupons(state)?;
 
         // Iterate through all legs
         for leg in state.legs {
@@ -646,25 +653,18 @@ where
         }
         let eval_date = ctx.evaluation_date();
         let identifier = trade.instrument().identifier();
-        let accrual_only = if let [Request::AccruedAmount(start, end)] = requests {
-            Some((*start, *end))
-        } else {
-            None
-        };
-
+        let legs = valuation_legs(trade.legs(), eval_date, requests);
         let mut md_request = self
             .market_data_request(trade)
             .ok_or_else(|| QSError::InvalidValueErr("Missing market data request".into()))?;
 
-        let fixing_requests =
-            Self::fixing_requests(trade, eval_date, ctx.anchor_fixings(), accrual_only)?;
+        let fixing_requests = Self::fixing_requests(&legs, eval_date, ctx.anchor_fixings())?;
 
         if !fixing_requests.is_empty() {
             md_request = md_request.with_fixings_request(fixing_requests);
         }
 
         let mut results = EvaluationResults::new(eval_date, identifier);
-        let legs = valuation_legs(trade.legs());
         let mut state = DCFState {
             value: None,
             md_response: Some(
@@ -691,7 +691,7 @@ where
             }
         } else {
             // Reporting-only requests still need the same valuation-local observations.
-            Self::resolve_coupons(&state, accrual_only)?;
+            Self::resolve_coupons(&state)?;
         }
         for request in requests {
             match request {
@@ -989,6 +989,56 @@ mod tests {
             .with_floating_leg_frequency(floating_frequency)
             .build()?;
         Ok(SwapTrade::new(swap, start, notional, Side::LongReceive))
+    }
+
+    #[test]
+    fn seasoned_swap_requires_only_unsettled_fixings_unless_history_is_requested() -> Result<()> {
+        let mut market = flat_market(&[(MarketIndex::TermSOFR3m, "term", 0.04)], None);
+        let start = Date::new(2023, 5, 15);
+        let last_reset = Date::new(2023, 11, 15);
+        let maturity = Date::new(2024, 2, 15);
+        let swap = MakeSwap::<Recorded>::default()
+            .with_identifier("seasoned".into())
+            .with_start_date(start)
+            .with_maturity_date(maturity)
+            .with_fixed_rate(0.04)
+            .with_notional(1_000_000.0)
+            .with_rate_definition(RateDefinition::default())
+            .with_currency(Currency::USD)
+            .with_market_index(MarketIndex::TermSOFR3m)
+            .with_fixed_leg_frequency(Frequency::Quarterly)
+            .with_floating_leg_frequency(Frequency::Quarterly)
+            .build()?;
+        let trade = SwapTrade::new(swap, start, 1_000_000.0, Side::LongReceive);
+        let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
+        let requests = [
+            Request::Value,
+            Request::Cashflows(true),
+            Request::Sensitivities,
+            Request::FairRate(0),
+        ];
+        let missing = pricer.evaluate(&trade, &requests, &market).err().unwrap();
+        assert!(missing.to_string().contains("2023-11-15"), "{missing}");
+        market.data = MarketData::new(
+            HashMap::from([(MarketIndex::TermSOFR3m, [(last_reset, 0.041)].into())]),
+            market.data.constructed_elements().clone(),
+        );
+        let value = pricer.evaluate(&trade, &requests, &market)?;
+        let discount = 1.0 / (1.0 + 0.04 * 45.0 / 360.0);
+        let expected = 1_000_000.0 * (0.04 - 0.041) * 92.0 / 360.0 * discount;
+        assert!((value.price().unwrap() - expected).abs() < 1e-8);
+        assert!((value.fair_rate().unwrap() - 0.041).abs() < 1e-12);
+        assert!(pricer
+            .evaluate(&trade, &[Request::Cashflows(false)], &market)
+            .is_err());
+        assert!(pricer
+            .evaluate(
+                &trade,
+                &[Request::Value, Request::AccruedAmount(start, last_reset)],
+                &market
+            )
+            .is_err());
+        Ok(())
     }
 
     #[test]

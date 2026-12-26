@@ -179,8 +179,8 @@ where
         self
     }
 
-    /// Stores a compatibility side that `build` does not use; the generated
-    /// pay/receive legs retain their prescribed directions.
+    /// Long positions pay leg 0 and receive leg 1. A short position
+    /// reverses both flows while retaining the contractual leg identifiers.
     #[must_use]
     pub const fn with_side(mut self, side: Side) -> Self {
         self.side = Some(side);
@@ -282,11 +282,16 @@ impl<T: Scalar> MakeInstrument for MakeBasisSwap<T> {
         let pay_freq = self.pay_leg_frequency.unwrap_or(Frequency::Quarterly);
         let receive_freq = self.receive_leg_frequency.unwrap_or(Frequency::Quarterly);
 
+        let receive_side = self.side.unwrap_or(Side::LongReceive);
+        let pay_side = match receive_side {
+            Side::LongReceive => Side::PayShort,
+            Side::PayShort => Side::LongReceive,
+        };
         // Pay leg
         let mut pay_leg = MakeLeg::<T>::default()
             .with_leg_id(0)
             .with_notional(notional)
-            .with_side(Side::PayShort)
+            .with_side(pay_side)
             .with_currency(currency)
             .with_forward_index(pay_market_index.clone())
             .with_start_date(start_date)
@@ -305,7 +310,7 @@ impl<T: Scalar> MakeInstrument for MakeBasisSwap<T> {
         let mut receive_leg = MakeLeg::<T>::default()
             .with_leg_id(1)
             .with_notional(notional)
-            .with_side(Side::LongReceive)
+            .with_side(receive_side)
             .with_currency(currency)
             .with_forward_index(receive_market_index.clone())
             .with_start_date(start_date)
@@ -403,6 +408,17 @@ mod tests {
         assert_eq!(swap.receive_forward_index(), MarketIndex::TermSOFR3m);
         assert!(!swap.pay_leg().cashflows().is_empty());
         assert!(!swap.receive_leg().cashflows().is_empty());
+    }
+
+    #[test]
+    fn short_position_reverses_both_legs_without_swapping_indices() -> Result<()> {
+        let long = base_builder().build()?;
+        let short = base_builder().with_side(Side::PayShort).build()?;
+        assert_eq!(long.pay_forward_index(), short.pay_forward_index());
+        assert_eq!(long.receive_forward_index(), short.receive_forward_index());
+        assert_eq!(short.pay_leg().side(), Side::LongReceive);
+        assert_eq!(short.receive_leg().side(), Side::PayShort);
+        Ok(())
     }
 
     #[test]

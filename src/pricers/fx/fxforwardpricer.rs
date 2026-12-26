@@ -183,6 +183,11 @@ impl HandleValue<FxForwardTrade, FxForwardState> for FxForwardPricer {
             .discount_factor(inst.delivery_date())?;
 
         let forward = state.forward_or_fixing(inst, &base_idx, &quote_idx)?;
+        if !forward.value().is_finite() || forward.value() <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "FX forward or fixing must be finite and positive".into(),
+            ));
+        }
         let source = inst.settlement_currency().unwrap_or(quote);
         let factor = if source == quote {
             df_quote

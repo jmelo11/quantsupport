@@ -114,11 +114,14 @@ impl HandleValue<EquityEuropeanOptionTrade, EquityOptionState> for BlackEuropean
             .day_counter()
             .year_fraction(evaluation_date, option.expiry_date());
 
+        let spot = state.get_fixing(&index, evaluation_date)?;
+        if !spot.is_finite() || spot <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Black equity spot must be finite and positive".into(),
+            ));
+        }
         Recording::start();
         Recording::checkpoint();
-
-        // get and put the spot in the capture
-        let spot = state.get_fixing(&index, evaluation_date)?;
         let mut spot_ad = Recorded::new(spot);
         spot_ad.register_input();
         state.spot = Some(spot_ad);
@@ -144,6 +147,15 @@ impl HandleValue<EquityEuropeanOptionTrade, EquityOptionState> for BlackEuropean
         };
         let forward: Recorded = spot_ad * dividend_discount / financing_discount;
         let strike = option.strike().resolve(forward.value());
+        if !forward.value().is_finite()
+            || forward.value() <= 0.0
+            || !strike.is_finite()
+            || strike <= 0.0
+        {
+            return Err(QSError::InvalidValueErr(
+                "Black equity forward and strike must be finite and positive".into(),
+            ));
+        }
         let volatility = if tau <= 0.0 {
             Recorded::zero()
         } else {
@@ -856,6 +868,24 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn invalid_equity_spots_are_rejected_before_delta_calculation() {
+        let today = Date::new(2025, 1, 2);
+        for spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(price_unit_option(
+                today,
+                today + 180,
+                spot,
+                100.0,
+                EuroOptionType::Call,
+                0.03,
+                0.01,
+                true
+            )
+            .is_err());
+        }
     }
 
     /// Prices a unit-notional option, returning the price and, optionally, the AD delta.

@@ -92,6 +92,8 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
     ///
     /// # Errors
     /// Rejects empty, mismatched, unordered or non-finite data and dates before the reference date.
+    /// Log-linear interpolation requires positive zero rates. Periodic or hybrid
+    /// compounding requires a frequency with a defined number of periods per year.
     pub fn new(
         reference_date: Date,
         dates: Vec<Date>,
@@ -113,6 +115,24 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
         if rates.iter().any(|rate| !rate.value().is_finite()) {
             return Err(QSError::InvalidValueErr(
                 "Zero curve rates must be finite".into(),
+            ));
+        }
+        if matches!(interpolator, Interpolator::LogLinear)
+            && rates.iter().any(|rate| rate.value() <= 0.0)
+        {
+            return Err(QSError::InvalidValueErr(
+                "Log-linear interpolation of zero rates requires strictly positive rates".into(),
+            ));
+        }
+        if !matches!(
+            rate_definition.compounding(),
+            Compounding::Simple | Compounding::Continuous
+        ) && matches!(
+            rate_definition.frequency(),
+            Frequency::NoFrequency | Frequency::Once | Frequency::OtherFrequency
+        ) {
+            return Err(QSError::InvalidValueErr(
+                "Periodic compounding requires a periodic frequency".into(),
             ));
         }
         let year_fractions = dates
@@ -214,7 +234,7 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
     /// Interpolates the zero rate at a year fraction from the reference date.
     ///
     /// # Errors
-    /// Returns an error for invalid times or disabled extrapolation.
+    /// Returns an error for invalid times, disabled extrapolation or non-finite rates.
     pub fn zero_rate_from_time(&self, time: f64) -> Result<T>
     where
         Interpolator: Interpolate<T>,
@@ -240,12 +260,18 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
             .iter()
             .map(|value| T::scalar(*value))
             .collect::<Vec<_>>();
-        self.interpolator.interpolate(
+        let rate = self.interpolator.interpolate(
             T::scalar(time),
             &times,
             &self.rates,
             self.enable_extrapolation,
-        )
+        )?;
+        if !rate.value().is_finite() {
+            return Err(QSError::InterpolationErr(
+                "Interpolated zero rate must be finite".into(),
+            ));
+        }
+        Ok(rate)
     }
 }
 
@@ -739,6 +765,67 @@ mod tests {
             true,
         )?;
         assert_eq!(single.zero_rate(date)?, 0.005);
+        Ok(())
+    }
+
+    #[test]
+    fn only_periodic_and_hybrid_zero_curves_require_a_periodic_frequency() -> Result<()> {
+        let start = Date::new(2026, 1, 1);
+        let end = Date::new(2027, 1, 1);
+        let curve = |compounding, frequency| {
+            ZeroRateTermStructure::new(
+                start,
+                vec![start, end],
+                vec![0.05, 0.05],
+                RateDefinition::new(DayCounter::Actual365, compounding, frequency),
+                Interpolator::Linear,
+                false,
+            )
+        };
+        for frequency in [
+            Frequency::NoFrequency,
+            Frequency::Once,
+            Frequency::OtherFrequency,
+        ] {
+            for compounding in [
+                Compounding::Compounded,
+                Compounding::SimpleThenCompounded,
+                Compounding::CompoundedThenSimple,
+            ] {
+                assert!(curve(compounding, frequency).is_err());
+            }
+            let simple = curve(Compounding::Simple, frequency)?;
+            let continuous = curve(Compounding::Continuous, frequency)?;
+            assert!((simple.discount_factor(end)? - 1.0 / 1.05).abs() < 1e-14);
+            assert!((continuous.discount_factor(end)? - (-0.05_f64).exp()).abs() < 1e-14);
+        }
+        let quarterly = curve(Compounding::Compounded, Frequency::Quarterly)?;
+        let discount = (1.0_f64 + 0.05 / 4.0).powi(-4);
+        assert!((quarterly.discount_factor(end)? - discount).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_rates_may_cross_zero_only_when_the_interpolation_permits_it() -> Result<()> {
+        let start = Date::new(2026, 1, 1);
+        let curve = |rates, interpolation| {
+            ZeroRateTermStructure::new(
+                start,
+                vec![start, start + 360],
+                rates,
+                RateDefinition::default(),
+                interpolation,
+                true,
+            )
+        };
+        for rates in [vec![0.0, 0.01], vec![-0.01, 0.01], vec![0.01, -0.01]] {
+            assert!(curve(rates, Interpolator::LogLinear).is_err());
+        }
+        let linear = curve(vec![-0.01, 0.01], Interpolator::Linear)?;
+        assert!(linear.zero_rate_from_time(0.5)?.abs() < 1e-14);
+        let logarithmic = curve(vec![0.01, 0.04], Interpolator::LogLinear)?;
+        assert!((logarithmic.zero_rate_from_time(0.5)? - 0.02).abs() < 1e-14);
+        assert!(logarithmic.zero_rate_from_time(1000.0).is_err());
         Ok(())
     }
 

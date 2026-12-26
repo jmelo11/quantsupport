@@ -112,12 +112,14 @@ where
 {
     /// Creates a new [`BasisSwapTrade`].
     #[must_use]
-    pub const fn new(
-        instrument: BasisSwap<T>,
-        trade_date: Date,
-        notional: f64,
-        side: Side,
-    ) -> Self {
+    pub fn new(mut instrument: BasisSwap<T>, trade_date: Date, notional: f64, side: Side) -> Self {
+        // Set absolute directions so a maker and a trade cannot reverse twice.
+        let first_leg = match side {
+            Side::LongReceive => Side::PayShort,
+            Side::PayShort => Side::LongReceive,
+        };
+        instrument.legs[0].set_side(first_leg);
+        instrument.legs[1].set_side(side);
         Self {
             instrument,
             trade_date,

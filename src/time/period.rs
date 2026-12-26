@@ -111,7 +111,7 @@ impl Period {
     /// ```
     #[must_use]
     pub const fn frequency(&self) -> Frequency {
-        let length = self.length.abs(); // assuming `length` is i32 or some integer type
+        let length = self.length.unsigned_abs();
 
         if length == 0 {
             match self.units {
@@ -128,22 +128,15 @@ impl Period {
                     Frequency::OtherFrequency
                 }
             }
-            TimeUnit::Months => {
-                let quotient = 12 / length;
-                if 12 % length == 0 && length <= 12 {
-                    match quotient {
-                        1 => Frequency::Annual,
-                        2 => Frequency::Semiannual,
-                        3 => Frequency::Quarterly,
-                        4 => Frequency::EveryFourthMonth,
-                        6 => Frequency::Bimonthly,
-                        12 => Frequency::Monthly,
-                        _ => Frequency::OtherFrequency,
-                    }
-                } else {
-                    Frequency::OtherFrequency
-                }
-            }
+            TimeUnit::Months => match length {
+                1 => Frequency::Monthly,
+                2 => Frequency::Bimonthly,
+                3 => Frequency::Quarterly,
+                4 => Frequency::EveryFourthMonth,
+                6 => Frequency::Semiannual,
+                12 => Frequency::Annual,
+                _ => Frequency::OtherFrequency,
+            },
             TimeUnit::Weeks => match length {
                 1 => Frequency::Weekly,
                 2 => Frequency::Biweekly,
@@ -689,6 +682,26 @@ impl MulAssign<i32> for Period {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monthly_tenors_recover_the_payment_frequency_in_either_direction() {
+        for (months, frequency) in [
+            (1, Frequency::Monthly),
+            (2, Frequency::Bimonthly),
+            (3, Frequency::Quarterly),
+            (4, Frequency::EveryFourthMonth),
+            (6, Frequency::Semiannual),
+            (12, Frequency::Annual),
+        ] {
+            let tenor = Period::new(months, TimeUnit::Months);
+            assert_eq!(tenor.frequency(), frequency);
+            assert_eq!((-tenor).frequency(), frequency);
+            assert_eq!(
+                Period::from_frequency(frequency).map(|p| p.frequency()),
+                Some(frequency)
+            );
+        }
+    }
 
     #[test]
     fn signed_tenors_apply_the_sign_to_the_whole_offset() -> Result<()> {

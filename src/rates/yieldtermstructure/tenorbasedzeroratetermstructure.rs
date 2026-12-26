@@ -27,6 +27,7 @@ impl<T: Scalar> TenorBasedZeroRateTermStructure<T> {
     ///
     /// # Errors
     /// Rejects empty, mismatched, unordered or non-finite curve data and negative tenors.
+    /// The interpolation and compounding rules are those of [`ZeroRateTermStructure::new`].
     pub fn new(
         reference_date: Date,
         tenors: Vec<Period>,
@@ -186,6 +187,26 @@ mod tests {
     use super::*;
     use crate::ad::Recording;
     use crate::time::enums::TimeUnit;
+
+    #[test]
+    fn tenor_curves_validate_rates_before_discounting() {
+        let make_curve = |interpolator, compounding| {
+            TenorBasedZeroRateTermStructure::new(
+                Date::new(2026, 1, 1),
+                vec![
+                    Period::new(0, TimeUnit::Days),
+                    Period::new(1, TimeUnit::Years),
+                ],
+                vec![0.0, 0.01],
+                RateDefinition::new(DayCounter::Actual365, compounding, Frequency::Once),
+                interpolator,
+                false,
+            )
+        };
+        assert!(make_curve(Interpolator::LogLinear, Compounding::Continuous).is_err());
+        assert!(make_curve(Interpolator::Linear, Compounding::Compounded).is_err());
+        assert!(make_curve(Interpolator::Linear, Compounding::Continuous).is_ok());
+    }
 
     #[test]
     fn tenor_curve_ad_and_roll_match_finite_differences() -> Result<()> {

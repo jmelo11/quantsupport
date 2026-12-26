@@ -55,7 +55,7 @@ pub struct CreditCurveConfiguration {
     discount_index: MarketIndex,
     /// Assumed recovery rate of the reference entity.
     recovery: f64,
-    /// Premium accrual day counter.
+    /// Survival time basis and default premium day count for quotes without one.
     #[serde(default = "default_day_counter")]
     day_counter: DayCounter,
     /// Premium payment frequency.
@@ -109,7 +109,7 @@ impl CreditCurveConfiguration {
         }
     }
 
-    /// Sets the premium day counter.
+    /// Sets the survival time basis and default premium day count.
     #[must_use]
     pub const fn with_day_counter(mut self, day_counter: DayCounter) -> Self {
         self.day_counter = day_counter;
@@ -120,6 +120,14 @@ impl CreditCurveConfiguration {
     #[must_use]
     pub const fn with_premium_frequency(mut self, frequency: Frequency) -> Self {
         self.premium_frequency = frequency;
+        self
+    }
+
+    /// Sets the interpolation of survival probabilities between maturities.
+    /// Sequential CDS calibration supports linear and log-linear interpolation.
+    #[must_use]
+    pub const fn with_interpolator(mut self, interpolator: Interpolator) -> Self {
+        self.interpolator = interpolator;
         self
     }
 
@@ -147,7 +155,7 @@ impl CreditCurveConfiguration {
         self.recovery
     }
 
-    /// Premium day counter.
+    /// Survival time basis and default premium day count.
     #[must_use]
     pub const fn day_counter(&self) -> DayCounter {
         self.day_counter

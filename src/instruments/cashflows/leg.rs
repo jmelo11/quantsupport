@@ -95,6 +95,18 @@ where
         &mut self.cashflows
     }
 
+    /// Filters floating coupons on a valuation copy. Contractual dates and
+    /// the original leg are preserved when preparing a cashflow report.
+    pub(crate) fn retain_floating_coupons(
+        &mut self,
+        required: impl Fn(&super::floatingratecoupon::FloatingRateCoupon<T>) -> bool,
+    ) {
+        self.cashflows.retain(|flow| match flow {
+            CashflowType::FloatingRateCoupon(coupon) => required(coupon),
+            _ => true,
+        });
+    }
+
     /// Sets contractual accrual on floating coupons, preserving index quoting
     /// conventions and all other cashflows.
     #[must_use]
@@ -130,6 +142,11 @@ where
     pub const fn with_side(mut self, side: Side) -> Self {
         self.side = side;
         self
+    }
+
+    /// Sets the payment direction when orienting the legs of a trade.
+    pub(crate) const fn set_side(&mut self, side: Side) {
+        self.side = side;
     }
 
     /// Returns the side of the leg (long or short).

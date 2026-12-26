@@ -69,6 +69,12 @@ impl FixingStore {
                 "Fixings of index {market_index} for date {date} not found in fixings data."
             ))
         })?;
+        if matches!(market_index, MarketIndex::FxPair(_)) && (!fixing.is_finite() || *fixing <= 0.0)
+        {
+            return Err(QSError::InvalidValueErr(format!(
+                "FX fixing for {market_index} on {date} must be finite and positive"
+            )));
+        }
         Ok(*fixing)
     }
     /// Returns a reference to the map of all fixings.

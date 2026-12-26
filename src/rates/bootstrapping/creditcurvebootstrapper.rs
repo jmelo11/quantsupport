@@ -1,6 +1,9 @@
 //! Bootstrapping survival probabilities from CDS par spreads.
 //!
-//! The bootstrap fits a constant hazard rate between consecutive CDS maturities.
+//! Each CDS fixes the survival probability at its maturity. Log-linear
+//! interpolation implies a constant hazard rate between maturities. Linear
+//! interpolation assigns default probability uniformly over each interval.
+//! The CDS premium and protection legs use the same interpolation as the curve.
 //! The resulting [term structure](crate::rates::yieldtermstructure::discounttermstructure::DiscountTermStructure) returns the probability
 //! of survival to each date through its discount factor method.
 //!
@@ -14,8 +17,14 @@ use crate::{
     ad::{scalar::Scalar, CompiledFunction, DerivativeOrder, ImplicitDerivatives, Recorded},
     core::elements::curveelement::{CreditCurveElement, DiscountCurveElement},
     indices::marketindex::MarketIndex,
-    math::solvers::{bisection::Bisection, solvertraits::ContFunc},
-    quotes::{quote::Level, quoteselector::QuoteSelector},
+    math::{
+        interpolation::interpolator::Interpolator,
+        solvers::{bisection::Bisection, solvertraits::ContFunc},
+    },
+    quotes::{
+        quote::{Level, QuoteInstrument},
+        quoteselector::QuoteSelector,
+    },
     rates::{
         bootstrapping::{
             bootstraputils::{require_convergence, CALIBRATION_TOLERANCE},
@@ -30,7 +39,7 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-const HAZARD_LOWER: f64 = 1e-12;
+const HAZARD_LOWER: f64 = 0.0;
 const HAZARD_UPPER: f64 = 20.0;
 const MAX_ITERATIONS: i64 = 200;
 
@@ -53,8 +62,8 @@ impl CreditCurveBootstrapper {
     /// multi-curve bootstrapper).
     ///
     /// # Errors
-    /// Returns an error if quotes or discount curves are missing, or if the
-    /// hazard-rate strip fails for any pillar.
+    /// Returns an error for missing market inputs, inconsistent quotes, invalid
+    /// recovery, unsupported interpolation or a failed calibration at any pillar.
     pub fn bootstrap(
         &self,
         selector: &impl QuoteSelector,
@@ -87,48 +96,18 @@ impl CreditCurveBootstrapper {
         let discount_curve = discount_element.curve();
         let discount = PrimalCurve::new(&*discount_curve);
 
-        // Keep each quote's premium day count separate from survival-curve time.
-        let mut pillars: Vec<(Date, f64, String, DayCounter)> =
-            Vec::with_capacity(spec.quotes().len());
-        for id in spec.quotes() {
-            let quote = selector
-                .select(id)
-                .ok_or_else(|| QSError::NotFoundErr(format!("CDS quote {id}")))?;
-            let tenor = quote
-                .details()
-                .tenor()
-                .ok_or_else(|| QSError::InvalidValueErr(format!("CDS quote {id} has no tenor")))?;
-            let spread = quote.levels().value(level)?;
-            let premium_dc = quote
-                .details()
-                .day_counter()
-                .unwrap_or_else(|| spec.day_counter());
-            pillars.push((ref_date + tenor, spread, id.clone(), premium_dc));
-        }
-        pillars.sort_by_key(|p| p.0);
-        if pillars.is_empty() {
-            return Err(QSError::InvalidValueErr(format!(
-                "Credit curve {} has no quotes",
-                spec.market_index()
-            )));
-        }
-        if pillars.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(QSError::InvalidValueErr(format!(
-                "Credit curve {} has duplicate pillar maturities",
-                spec.market_index()
-            )));
-        }
-
-        let pillar_dates: Vec<Date> = pillars.iter().map(|p| p.0).collect();
-        let spreads: Vec<f64> = pillars.iter().map(|p| p.1).collect();
-        let labels: Vec<String> = pillars.iter().map(|p| p.2.clone()).collect();
-        let premium_day_counters: Vec<_> = pillars.iter().map(|p| p.3).collect();
+        let pillars = CreditPillar::collect(spec, selector, level)?;
+        let pillar_dates: Vec<_> = pillars.iter().map(|p| p.maturity).collect();
+        let spreads: Vec<_> = pillars.iter().map(|p| p.spread).collect();
+        let premium_day_counters: Vec<_> = pillars.iter().map(|p| p.premium_day_counter).collect();
+        let labels: Vec<_> = pillars.into_iter().map(|p| p.label).collect();
 
         let strip_ctx = StripContext {
             discount: &discount,
             ref_date,
             day_counter: spec.day_counter(),
             frequency: spec.premium_frequency(),
+            interpolator: spec.interpolator(),
             recovery: spec.recovery(),
             pillar_dates: &pillar_dates,
             premium_day_counters: &premium_day_counters,
@@ -143,7 +122,7 @@ impl CreditCurveBootstrapper {
         // Residual and survival derivatives come from the same scalar-generic
         // equations used by the numeric strip. Only the implicit linear solve
         // is separate; there is no quote bump or repeated recalibration.
-        let n = pillars.len();
+        let n = pillar_dates.len();
         let jacobian = strip_ctx.quote_jacobian(&base_hazards, &spreads)?;
 
         // Survival curve: node 0 is the reference date with S = 1.
@@ -175,19 +154,108 @@ impl CreditCurveBootstrapper {
     }
 }
 
+/// A CDS quote with its own premium day count and maturity date.
+struct CreditPillar {
+    maturity: Date,
+    spread: f64,
+    label: String,
+    premium_day_counter: DayCounter,
+}
+
+impl CreditPillar {
+    /// Resolve and validate all CDS inputs before solving the first maturity.
+    fn collect(
+        spec: &CreditCurveConfiguration,
+        selector: &impl QuoteSelector,
+        level: Level,
+    ) -> Result<Vec<Self>> {
+        if !(0.0..1.0).contains(&spec.recovery()) {
+            return Err(QSError::InvalidValueErr(format!(
+                "CDS recovery must be in [0, 1), got {}",
+                spec.recovery()
+            )));
+        }
+        if matches!(spec.premium_frequency(), Frequency::OtherFrequency) {
+            return Err(QSError::InvalidValueErr(
+                "Invalid CDS premium frequency".into(),
+            ));
+        }
+        if matches!(spec.interpolator(), Interpolator::CubicSpline) {
+            return Err(QSError::InvalidValueErr(
+                "Sequential CDS calibration requires Linear or LogLinear interpolation. Cubic splines depend on later maturities.".into(),
+            ));
+        }
+        if spec.quotes().is_empty() {
+            return Err(QSError::InvalidValueErr(format!(
+                "Credit curve {} has no quotes",
+                spec.market_index()
+            )));
+        }
+        let reference = selector.reference_date();
+        let mut pillars = Vec::with_capacity(spec.quotes().len());
+        for id in spec.quotes() {
+            let quote = selector
+                .select(id)
+                .ok_or_else(|| QSError::NotFoundErr(format!("CDS quote {id}")))?;
+            let details = quote.details();
+            if !matches!(details.instrument(), QuoteInstrument::Cds)
+                || !matches!(spec.market_index(), MarketIndex::Credit(_))
+                || details.market_index() != Some(spec.market_index())
+                || details.currency() != Some(spec.currency())
+            {
+                return Err(QSError::InvalidValueErr(format!(
+                    "Quote {id} must be a CDS for {} in {}",
+                    spec.market_index(),
+                    spec.currency()
+                )));
+            }
+            let tenor = details
+                .tenor()
+                .filter(|tenor| tenor.length() > 0)
+                .ok_or_else(|| {
+                    QSError::InvalidValueErr(format!("CDS quote {id} requires a positive tenor"))
+                })?;
+            let spread = quote.levels().value(level)?;
+            if !spread.is_finite() || spread < 0.0 {
+                return Err(QSError::InvalidValueErr(format!(
+                    "CDS quote {id} requires a finite non-negative spread, got {spread}"
+                )));
+            }
+            pillars.push(Self {
+                maturity: reference.advance(tenor.length(), tenor.units())?,
+                spread,
+                label: id.clone(),
+                premium_day_counter: details.day_counter().unwrap_or_else(|| spec.day_counter()),
+            });
+        }
+        pillars.sort_by_key(|pillar| pillar.maturity);
+        if pillars
+            .windows(2)
+            .any(|pair| pair[0].maturity == pair[1].maturity)
+        {
+            return Err(QSError::InvalidValueErr(format!(
+                "Credit curve {} has duplicate pillar maturities",
+                spec.market_index()
+            )));
+        }
+        Ok(pillars)
+    }
+}
+
 /// Shared data for stripping the hazards of one credit curve.
 struct StripContext<'a> {
     discount: &'a dyn InterestRatesTermStructure<f64>,
     ref_date: Date,
     day_counter: DayCounter,
     frequency: Frequency,
+    interpolator: Interpolator,
     recovery: f64,
     pillar_dates: &'a [Date],
     premium_day_counters: &'a [DayCounter],
 }
 
 impl StripContext<'_> {
-    /// Sequentially strips one piecewise-constant hazard per pillar.
+    /// Fits each maturity using its average hazard since the previous pillar.
     fn strip(&self, spreads: &[f64]) -> Result<Vec<f64>> {
         self.strip_with_budget(spreads, MAX_ITERATIONS)
     }
@@ -195,13 +263,6 @@ impl StripContext<'_> {
     fn strip_with_budget(&self, spreads: &[f64], max_iterations: i64) -> Result<Vec<f64>> {
         let mut hazards: Vec<f64> = Vec::with_capacity(spreads.len());
         for (pillar, spread) in spreads.iter().enumerate() {
-            // Boundary case: a non-positive spread implies a (near) riskless
-            // entity for this bucket; the bisection bracket has no sign change
-            // there, so assign the minimal hazard directly.
-            if *spread <= 0.0 {
-                hazards.push(HAZARD_LOWER);
-                continue;
-            }
             let schedule = MakeSchedule::new(self.ref_date, self.pillar_dates[pillar])
                 .with_frequency(self.frequency)
                 .build()?;
@@ -220,6 +281,18 @@ impl StripContext<'_> {
                     self.pillar_dates[pillar]
                 ))
             };
+            // Earlier defaults still enter the protection leg of a zero-spread CDS.
+            // Accept zero hazard only when both legs already balance.
+            let residual = objective.call(&HAZARD_LOWER).map_err(failure)?;
+            if residual.abs() <= CALIBRATION_TOLERANCE {
+                hazards.push(HAZARD_LOWER);
+                continue;
+            }
+            if residual < 0.0 {
+                return Err(failure(QSError::SolverErr(format!(
+                    "CDS spread {spread} requires a negative hazard (residual at zero hazard: {residual})"
+                ))));
+            }
             let solution = solver.solve(&objective).map_err(failure)?;
             require_convergence(&solution).map_err(failure)?;
             hazards.push(solution.x);
@@ -236,17 +309,32 @@ impl StripContext<'_> {
     /// candidate hazard `last` beyond the last known pillar.
     fn survival<S: Scalar>(&self, t: f64, hazards: &[S], last: S) -> S {
         let mut integral = S::zero();
-        let mut prev = 0.0;
-        for (j, hazard) in hazards.iter().enumerate() {
-            let boundary = self.time(self.pillar_dates[j]);
-            if t <= boundary {
-                integral = integral.add_val(hazard.mul_val(S::scalar((t - prev).max(0.0))));
-                return integral.neg_val().exp();
+        let mut start = 0.0;
+        let intervals = hazards.iter().copied().chain(std::iter::once(last));
+        for (maturity, hazard) in self.pillar_dates.iter().zip(intervals) {
+            let end = self.time(*maturity);
+            let span = end - start;
+            if t < end {
+                let elapsed = (t - start).max(0.0);
+                if matches!(self.interpolator, Interpolator::Linear) {
+                    let left = integral.neg_val().exp();
+                    let right = integral
+                        .add_val(hazard.mul_val(S::scalar(span)))
+                        .neg_val()
+                        .exp();
+                    return left.add_val(right.sub_val(left).mul_val(S::scalar(elapsed / span)));
+                }
+                return integral
+                    .add_val(hazard.mul_val(S::scalar(elapsed)))
+                    .neg_val()
+                    .exp();
             }
-            integral = integral.add_val(hazard.mul_val(S::scalar(boundary - prev)));
-            prev = boundary;
+            integral = integral.add_val(hazard.mul_val(S::scalar(span)));
+            if t <= end {
+                break;
+            }
+            start = end;
         }
-        integral = integral.add_val(last.mul_val(S::scalar((t - prev).max(0.0))));
         integral.neg_val().exp()
     }
 
@@ -340,8 +428,8 @@ impl StripContext<'_> {
                         schedule.dates(),
                         self.premium_day_counters[index],
                     )?;
-                    // Nonpositive quotes use the strip's active lower-bound constraint.
-                    values.push(spreads[index].select_greater(
+                    // At zero hazard, differentiate the active lower-bound constraint.
+                    values.push(hazards[index].select_greater(
                         0.0.into(),
                         residual,
                         hazards[index] - HAZARD_LOWER,
@@ -394,7 +482,6 @@ mod tests {
         },
         currencies::currency::Currency,
         instruments::credit::creditdefaultswap::{CdsTrade, CreditDefaultSwap},
-        math::interpolation::interpolator::Interpolator,
         pricers::credit::cdspricer::CdsPricer,
         quotes::quote::{Quote, QuoteDetails, QuoteLevels},
         time::enums::TimeUnit,
@@ -438,12 +525,8 @@ mod tests {
     fn flat_discount_element(ref_date: Date, rate: f64) -> Result<DiscountCurveElement> {
         let dc = DayCounter::Actual360;
         let dates: Vec<Date> = (0..=10)
-            .map(|i| {
-                ref_date
-                    .advance(i, TimeUnit::Years)
-                    .expect("valid date advancement")
-            })
-            .collect();
+            .map(|i| ref_date.advance(i, TimeUnit::Years))
+            .collect::<Result<_>>()?;
         let dfs: Vec<Recorded> = dates
             .iter()
             .map(|d| Recorded::scalar((-rate * dc.year_fraction(ref_date, *d)).exp()))
@@ -474,6 +557,25 @@ mod tests {
         HashMap<MarketIndex, CreditCurveElement>,
         DiscountCurveElement,
     )> {
+        bootstrap_with_conventions(
+            ref_date,
+            spreads,
+            recovery,
+            Frequency::Quarterly,
+            Interpolator::LogLinear,
+        )
+    }
+
+    fn bootstrap_with_conventions(
+        ref_date: Date,
+        spreads: &[(&str, f64)],
+        recovery: f64,
+        frequency: Frequency,
+        interpolator: Interpolator,
+    ) -> Result<(
+        HashMap<MarketIndex, CreditCurveElement>,
+        DiscountCurveElement,
+    )> {
         let quote_ids: Vec<String> = spreads.iter().map(|(id, _)| (*id).to_string()).collect();
         let mut quotes = HashMap::new();
         for (id, spread) in spreads {
@@ -492,7 +594,9 @@ mod tests {
             MarketIndex::SOFR,
             recovery,
             quote_ids,
-        );
+        )
+        .with_premium_frequency(frequency)
+        .with_interpolator(interpolator);
         let curves = CreditCurveBootstrapper::new(vec![spec]).bootstrap(
             &selector,
             Level::Mid,
@@ -566,9 +670,7 @@ mod tests {
             MarketIndex::SOFR,
             Currency::USD,
             ref_date,
-            ref_date
-                .advance(years, TimeUnit::Years)
-                .expect("valid date advancement"),
+            ref_date.advance(years, TimeUnit::Years)?,
             contract_spread,
             recovery,
             Frequency::Quarterly,
@@ -630,9 +732,7 @@ mod tests {
             MarketIndex::SOFR,
             Currency::USD,
             ref_date,
-            ref_date
-                .advance(5, TimeUnit::Years)
-                .expect("valid date advancement"),
+            ref_date.advance(5, TimeUnit::Years)?,
             quoted_spread,
             0.4,
             Frequency::Quarterly,
@@ -676,6 +776,51 @@ mod tests {
         Ok(())
     }
 
+    /// Quarterly premiums fall between the annual calibration dates. Both
+    /// curves must recover the market spreads under their own interpolation.
+    #[test]
+    fn quarterly_cds_reprice_under_each_supported_interpolator() -> Result<()> {
+        let reference = Date::new(2026, 2, 24);
+        for interpolator in [Interpolator::Linear, Interpolator::LogLinear] {
+            for (short, long) in [(0.01, 0.015), (0.02, 0.04), (0.05, 0.10)] {
+                let (curves, discount) = bootstrap_with_conventions(
+                    reference,
+                    &[
+                        ("Cds_CORPORATE-A_USD_1Y", short),
+                        ("Cds_CORPORATE-A_USD_2Y", long),
+                    ],
+                    0.4,
+                    Frequency::Quarterly,
+                    interpolator,
+                )?;
+                for (years, spread) in [(1, short), (2, long)] {
+                    let result = price_cds(
+                        &curves,
+                        &discount,
+                        reference,
+                        years,
+                        spread,
+                        0.4,
+                        Side::LongReceive,
+                        &[Request::Value, Request::FairRate(0)],
+                    )?;
+                    let price = result.price().ok_or_else(|| {
+                        QSError::UnexpectedErr("missing CDS present value".into())
+                    })?;
+                    let fair = result
+                        .fair_rate()
+                        .ok_or_else(|| QSError::UnexpectedErr("missing CDS fair spread".into()))?;
+                    assert!(price.abs() < 0.01, "{interpolator:?} {years}Y: {price}");
+                    assert!(
+                        (fair - spread).abs() < 1e-8,
+                        "{interpolator:?} {years}Y: {fair}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn individual_cds_quote_day_counts_reprice_at_par() -> Result<()> {
         let ref_date = Date::new(2026, 10, 2);
@@ -711,9 +856,7 @@ mod tests {
                 MarketIndex::SOFR,
                 Currency::USD,
                 ref_date,
-                ref_date
-                    .advance(years, TimeUnit::Years)
-                    .expect("valid date advancement"),
+                ref_date.advance(years, TimeUnit::Years)?,
                 spread,
                 0.4,
                 Frequency::Quarterly,
@@ -721,7 +864,10 @@ mod tests {
             )?;
             let trade = CdsTrade::new(cds, ref_date, 1_000_000.0, Side::LongReceive);
             let result = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
-            assert!(result.price().unwrap().abs() < 0.01, "{years}Y {dc:?}");
+            assert!(
+                result.price().is_some_and(|price| price.abs() < 0.01),
+                "{years}Y {dc:?}"
+            );
         }
         Ok(())
     }
@@ -761,7 +907,77 @@ mod tests {
         Ok(())
     }
 
-    /// Zero spread is a riskless entity: survival stays at ~1.
+    /// A zero 2Y premium cannot cover the protection already owed in year one.
+    #[test]
+    fn annual_cds_reject_spreads_requiring_negative_hazard() {
+        for spread in [0.0, 0.0001] {
+            let result = bootstrap_with_conventions(
+                Date::new(2026, 2, 24),
+                &[
+                    ("Cds_CORPORATE-A_USD_1Y", 0.01),
+                    ("Cds_CORPORATE-A_USD_2Y", spread),
+                ],
+                0.4,
+                Frequency::Annual,
+                Interpolator::LogLinear,
+            );
+            let Err(error) = result else {
+                panic!("unexpected fit for 2Y spread {spread}");
+            };
+            assert!(matches!(error.root_cause(), QSError::SolverErr(_)));
+            assert!(error.to_string().contains("negative hazard"), "{error}");
+        }
+    }
+
+    #[test]
+    fn credit_pillars_must_match_instrument_reference_entity_and_currency() {
+        let reference = Date::new(2026, 2, 24);
+        for id in [
+            "ZeroRate_USD_TermSOFR3m_1Y",
+            "Cds_OTHER_USD_1Y",
+            "Cds_CORPORATE-A_EUR_1Y",
+        ] {
+            let Err(error) = bootstrap_with(reference, &[(id, 0.01)], 0.4) else {
+                panic!("unexpectedly accepted {id}");
+            };
+            assert!(error.to_string().contains("must be a CDS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn calibration_rejects_invalid_recoveries_and_spreads() {
+        let reference = Date::new(2026, 2, 24);
+        let id = "Cds_CORPORATE-A_USD_1Y";
+        for recovery in [-0.20, 1.0, f64::NAN, f64::INFINITY] {
+            let Err(error) = bootstrap_with(reference, &[(id, 0.01)], recovery) else {
+                panic!("unexpectedly accepted recovery {recovery}");
+            };
+            assert!(error.to_string().contains("recovery"), "{error}");
+        }
+        for spread in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(bootstrap_with(reference, &[(id, spread)], 0.4).is_err());
+        }
+    }
+
+    #[test]
+    fn sequential_credit_calibration_rejects_cubic_splines() {
+        let result = bootstrap_with_conventions(
+            Date::new(2026, 2, 24),
+            &[
+                ("Cds_CORPORATE-A_USD_1Y", 0.01),
+                ("Cds_CORPORATE-A_USD_2Y", 0.015),
+            ],
+            0.4,
+            Frequency::Quarterly,
+            Interpolator::CubicSpline,
+        );
+        let Err(error) = result else {
+            panic!("cubic interpolation depends on maturities that are still unknown");
+        };
+        assert!(error.to_string().contains("Linear or LogLinear"), "{error}");
+    }
+
+    /// A curve of zero CDS spreads implies full survival at every maturity.
     #[test]
     fn zero_spread_gives_full_survival() -> Result<()> {
         let ref_date = Date::new(2025, 1, 2);
@@ -775,8 +991,8 @@ mod tests {
         )?;
         for (_, survival) in node_survivals(get_corporate_curve(&curves)?)? {
             assert!(
-                (survival - 1.0).abs() < 1e-9,
-                "zero spread must imply ~full survival, got {survival}"
+                (survival - 1.0).abs() < f64::EPSILON,
+                "zero spread must imply full survival, got {survival}"
             );
         }
         Ok(())
@@ -928,6 +1144,13 @@ mod tests {
     /// Checks ad survival quote jacobian matches central rebootstrap bumps.
     #[test]
     fn ad_survival_quote_jacobian_matches_central_rebootstrap_bumps() -> Result<()> {
+        for interpolator in [Interpolator::Linear, Interpolator::LogLinear] {
+            check_survival_jacobian(interpolator)?;
+        }
+        Ok(())
+    }
+
+    fn check_survival_jacobian(interpolator: Interpolator) -> Result<()> {
         let reference = Date::new(2025, 1, 2);
         let spreads = [
             ("Cds_CORPORATE-A_USD_1Y", 0.010),
@@ -935,7 +1158,10 @@ mod tests {
             ("Cds_CORPORATE-A_USD_5Y", 0.020),
         ];
         let index = MarketIndex::Credit("CORPORATE-A".into());
-        let (curves, _) = bootstrap_with(reference, &spreads, 0.4)?;
+        let calibrate = |quotes: &[(&str, f64)]| {
+            bootstrap_with_conventions(reference, quotes, 0.4, Frequency::Quarterly, interpolator)
+        };
+        let (curves, _) = calibrate(&spreads)?;
         let curve = curves[&index].curve();
         let jacobian = curve
             .ift_sensitivities()
@@ -946,8 +1172,8 @@ mod tests {
             let mut down = spreads;
             up[column].1 += bump;
             down[column].1 -= bump;
-            let (up_curves, _) = bootstrap_with(reference, &up, 0.4)?;
-            let (down_curves, _) = bootstrap_with(reference, &down, 0.4)?;
+            let (up_curves, _) = calibrate(&up)?;
+            let (down_curves, _) = calibrate(&down)?;
             let up_nodes = up_curves[&index]
                 .curve()
                 .nodes()
@@ -979,6 +1205,7 @@ mod tests {
             ref_date: reference,
             day_counter: DayCounter::Actual365,
             frequency: Frequency::Quarterly,
+            interpolator: Interpolator::LogLinear,
             recovery: 0.4,
             pillar_dates: &[Date::new(2026, 1, 2)],
             premium_day_counters: &[DayCounter::Actual360],
@@ -1008,6 +1235,7 @@ mod tests {
             ref_date: reference,
             day_counter: DayCounter::Actual365,
             frequency: Frequency::Quarterly,
+            interpolator: Interpolator::LogLinear,
             recovery: 0.4,
             pillar_dates: &dates,
             premium_day_counters: &day_counters,
@@ -1020,7 +1248,9 @@ mod tests {
         for (actual, expected) in derivatives.jacobian().iter().zip(first.jacobian()) {
             assert!((actual - expected).abs() < 1e-12);
         }
-        let hessians = derivatives.hessians().unwrap();
+        let hessians = derivatives
+            .hessians()
+            .ok_or_else(|| QSError::UnexpectedErr("missing CDS Hessian".into()))?;
         let bump = 2e-6;
         for column in 0..2 {
             let mut up = spreads;

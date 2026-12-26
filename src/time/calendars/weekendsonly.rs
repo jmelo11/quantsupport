@@ -46,19 +46,13 @@ impl ImplCalendar for WeekendsOnly {
     }
 
     fn add_holiday(&mut self, date: Date) {
+        self.removed_holidays.remove(&date);
         self.added_holidays.insert(date);
     }
 
     fn remove_holiday(&mut self, date: Date) {
+        self.added_holidays.remove(&date);
         self.removed_holidays.insert(date);
-    }
-
-    fn holiday_list(&self, _from: Date, _to: Date, _include_weekends: bool) -> Vec<Date> {
-        vec![]
-    }
-
-    fn business_day_list(&self, _from: Date, _to: Date) -> Vec<Date> {
-        vec![]
     }
 }
 

@@ -44,16 +44,13 @@ fn previous_twentieth(date: Date, rule: DateGenerationRule) -> Date {
         || rule == DateGenerationRule::CDS
         || rule == DateGenerationRule::CDS2015
     {
-        let month = result.month();
-        if !month.is_multiple_of(3) {
-            let months_to_shift = match month % 3 {
-                0 => 3_i32,
-                1 => 2_i32,
-                2 => 1_i32,
-                _ => unreachable!(),
-            };
-            result = result - Period::new(months_to_shift, TimeUnit::Months);
-        }
+        // A January roll goes back one month to December, a February roll two.
+        let months_back = match result.month() % 3 {
+            1 => 1,
+            2 => 2,
+            _ => return result,
+        };
+        result = result - Period::new(months_back, TimeUnit::Months);
     }
     result
 }
@@ -725,6 +722,31 @@ mod tests {
             assert_eq!(previous_twentieth(date, rule), Date::new(2021, 12, 20));
             assert_eq!(next_twentieth(date, rule), next);
         }
+    }
+
+    #[test]
+    fn cds_accrual_starts_on_the_most_recent_quarterly_twentieth() -> Result<()> {
+        let maturity = Date::new(2027, 12, 20);
+        for rule in [DateGenerationRule::CDS, DateGenerationRule::CDS2015] {
+            let mut start = Date::new(2026, 1, 1);
+            let mut previous_roll = Date::new(2025, 12, 20);
+            while start < Date::new(2027, 1, 1) {
+                if start.day() == 20 && matches!(start.month(), 3 | 6 | 9 | 12) {
+                    previous_roll = start;
+                }
+                let schedule = MakeSchedule::new(start, maturity)
+                    .with_frequency(Frequency::Quarterly)
+                    .with_rule(rule)
+                    .build()?;
+                assert_eq!(schedule.dates()[0], previous_roll, "{rule:?} on {start}");
+                assert_eq!(
+                    schedule.dates()[1],
+                    previous_roll + Period::new(3, TimeUnit::Months)
+                );
+                start += 1;
+            }
+        }
+        Ok(())
     }
 
     #[test]

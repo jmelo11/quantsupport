@@ -4,6 +4,7 @@ use crate::{
         trade::Side,
     },
     currencies::currency::Currency,
+    indices::fxpair::FxPair,
     instruments::fx::fxforward::{FxForward, FxForwardSettlement},
     time::{
         calendars::{nullcalendar::NullCalendar, traits::IsCalendar},
@@ -202,6 +203,7 @@ impl MakeInstrument for MakeFxForward {
             .quote_currency
             .ok_or_else(|| QSError::ValueNotSetErr("Quote currency".into()))?;
 
+        FxPair::new(base_currency, quote_currency)?;
         let day_counter = self.day_counter.unwrap_or(DayCounter::Actual360);
         let settlement = self.settlement.unwrap_or(FxForwardSettlement::Deliverable);
 
@@ -274,6 +276,18 @@ mod tests {
         instruments::fx::fxforward::FxForwardSettlement,
         time::{date::Date, daycounter::DayCounter},
     };
+
+    #[test]
+    fn forward_requires_distinct_currencies() {
+        let result = MakeFxForward::default()
+            .with_identifier("USDUSD".into())
+            .with_delivery_date(Date::new(2026, 4, 6))
+            .with_forward_price(1.09)
+            .with_base_currency(Currency::USD)
+            .with_quote_currency(Currency::USD)
+            .build();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn builds_deliverable_outright_forward() {

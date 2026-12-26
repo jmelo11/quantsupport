@@ -24,18 +24,17 @@ use crate::{
 ///
 /// The fixing date determines when the payoff becomes intrinsic. For a
 /// future fixing, the bond option expires at the accrual start and the bond
-/// matures on the payment date. The index day-count convention measures
-/// both times from valuation. The standard bond-option identity assumes
-/// fixing at accrual start and payment at accrual end.
+/// matures at the accrual end. For delayed settlement the payment-forward
+/// measure changes the expected rate through the covariance of the accrual
+/// and payment bonds. Model times use the index day-count convention.
 ///
 /// A relative strike `p` means `forward * (1 + p)`. Mean reversion `alpha`
 /// is positive and measured in inverse years. Short-rate volatility `sigma`
 /// is nonnegative and measured in absolute rate units per square-root year.
 /// Both must be finite. Zero volatility gives discounted intrinsic value.
 ///
-/// When [`DiscountPolicy`] selects another payment curve, the pricer scales
-/// the result by the payment-date discount factor on that curve divided by
-/// the corresponding factor on the projection curve.
+/// The projection curve determines the forward. A [`DiscountPolicy`] can
+/// select another curve to discount the payoff on its payment date.
 ///
 /// Use a positive notional in the trade currency. The trade side determines
 /// the sign of both value and sensitivities.
@@ -58,17 +57,23 @@ impl ClosedFormHullWhiteCapletPricer {
     }
 }
 
-/// Standard deviation of the log forward bond price at option expiry.
-/// `exp_m1` retains precision at small positive mean reversion.
-fn bond_volatility(
+/// Returns the log bond standard deviation and the adjustment to the
+/// expected gross accrual factor under the payment-forward measure.
+/// With identical accrual end and payment dates the adjustment is one.
+fn payment_measure_parameters(
     alpha: f64,
     sigma: f64,
-    time_to_accrual_start: f64,
-    time_to_payment: f64,
-) -> f64 {
-    let bond_loading = -(-alpha * (time_to_payment - time_to_accrual_start)).exp_m1() / alpha;
-    let variance_time = -(-2.0 * alpha * time_to_accrual_start).exp_m1() / (2.0 * alpha);
-    sigma * bond_loading * variance_time.sqrt()
+    reset: f64,
+    accrual_end: f64,
+    payment: f64,
+) -> (f64, f64) {
+    let loading = |maturity: f64| -(-alpha * (maturity - reset)).exp_m1() / alpha;
+    let variance_time = -(-2.0 * alpha * reset).exp_m1() / (2.0 * alpha);
+    let state_std_dev = sigma * variance_time.sqrt();
+    let bond_volatility = loading(accrual_end) * state_std_dev;
+    let payment_volatility = loading(payment) * state_std_dev;
+    let adjustment = (bond_volatility * (bond_volatility - payment_volatility)).exp();
+    (bond_volatility, adjustment)
 }
 
 fn bond_option_value(
@@ -76,11 +81,11 @@ fn bond_option_value(
     strike_factor: f64,
     volatility: f64,
     discount_at_start: Recorded,
-    discount_at_payment: Recorded,
+    discount_at_end: Recorded,
 ) -> Recorded {
     let bond_strike = 1.0 / strike_factor;
     let discounted_strike = Recorded::from(bond_strike) * discount_at_start;
-    let d1 = ((discount_at_payment / discounted_strike).ln()
+    let d1 = ((discount_at_end / discounted_strike).ln()
         + Recorded::from(0.5 * volatility * volatility))
         / Recorded::from(volatility);
     let d2 = d1 - Recorded::from(volatility);
@@ -88,10 +93,10 @@ fn bond_option_value(
         // A caplet is a put on the underlying zero-coupon bond.
         CapletFloorletType::Caplet => {
             discounted_strike * norm_cdf(Recorded::zero() - d2)
-                - discount_at_payment * norm_cdf(Recorded::zero() - d1)
+                - discount_at_end * norm_cdf(Recorded::zero() - d1)
         }
         CapletFloorletType::Floorlet => {
-            discount_at_payment * norm_cdf(d1) - discounted_strike * norm_cdf(d2)
+            discount_at_end * norm_cdf(d1) - discounted_strike * norm_cdf(d2)
         }
     };
     Recorded::from(strike_factor) * price
@@ -111,12 +116,21 @@ pub(super) fn hull_white_value(
     if time_to_accrual_start <= 0.0 || sigma == 0.0 {
         return inputs.intrinsic_value(market);
     }
-    let volatility = bond_volatility(alpha, sigma, time_to_accrual_start, time_to_payment);
+    let end_date = coupon.end_accrual_date();
+    let (volatility, adjustment) = payment_measure_parameters(
+        alpha,
+        sigma,
+        time_to_accrual_start,
+        index_day_counter.year_fraction(market.today, end_date),
+        time_to_payment,
+    );
     let index_accrual_fraction =
         index_day_counter.year_fraction(start_date, coupon.end_accrual_date());
     let strike_factor = index_accrual_fraction.mul_add(inputs.strike, 1.0);
     if index_accrual_fraction <= 0.0
         || strike_factor <= 0.0
+        || !adjustment.is_finite()
+        || adjustment <= 0.0
         || !volatility.is_finite()
         || volatility < 0.0
     {
@@ -131,18 +145,18 @@ pub(super) fn hull_white_value(
         .get_discount_curve_element(&market.projection_index)?
         .curve();
     let discount_at_start = projection.discount_factor(start_date)?;
-    let discount_at_payment = projection.discount_factor(coupon.payment_date())?;
+    let discount_at_end = projection.discount_factor(end_date)?;
     let value = bond_option_value(
         coupon.payoff_type(),
         strike_factor,
         volatility,
-        discount_at_start,
-        discount_at_payment,
+        discount_at_start * adjustment,
+        discount_at_end,
     ) * (inputs.coupon_accrual_fraction / index_accrual_fraction);
-    if market.projection_index == market.discount_index {
+    if market.projection_index == market.discount_index && coupon.payment_date() == end_date {
         Ok(value)
     } else {
-        Ok(value * market.payment_discount(coupon)? / discount_at_payment)
+        Ok(value * market.payment_discount(coupon)? / discount_at_end)
     }
 }
 
@@ -233,6 +247,48 @@ mod tests {
         assert!(
             (price(CapletFloorletType::Floorlet, 0.03)? - NOTIONAL_USD * floorlet).abs() < 1e-6
         );
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_payment_preserves_accrual_and_adjusts_the_forward() -> Result<()> {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 4, 2);
+        let payment = Date::new(2026, 4, 7);
+        let strike = 0.03;
+        let price = |sigma, kind| -> Result<f64> {
+            let option = CapletFloorlet::new(
+                "delayed".into(),
+                MarketIndex::TermSOFR3m,
+                Currency::USD,
+                start,
+                start,
+                end,
+                payment,
+                kind,
+                Strike::Absolute(strike),
+            );
+            let trade = CapletFloorletTrade::new(option, today(), NOTIONAL_USD, Side::LongReceive);
+            let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, sigma);
+            Ok(engine
+                .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
+                .price()
+                .unwrap())
+        };
+        let gross = discount(start) / discount(end);
+        let repayment = 1.0 + strike * 90.0 / 360.0;
+        let pv = NOTIONAL_USD * discount(payment);
+        for sigma in [0.0, 1e-8] {
+            let cap = price(sigma, CapletFloorletType::Caplet)?;
+            assert!((cap - pv * (gross - repayment)).abs() < 1e-6);
+        }
+        // The extra bond loading over the five-day lag changes the expected gross rate.
+        let loading = |days: f64| (1.0 - (-MEAN_REVERSION * days / 360.0).exp()) / MEAN_REVERSION;
+        let variance = SHORT_RATE_VOL.powi(2) * loading(730.0) / 2.0;
+        let adjustment = (-variance * loading(90.0) * (loading(95.0) - loading(90.0))).exp();
+        let cap = price(SHORT_RATE_VOL, CapletFloorletType::Caplet)?;
+        let floor = price(SHORT_RATE_VOL, CapletFloorletType::Floorlet)?;
+        assert!((cap - floor - pv * (gross * adjustment - repayment)).abs() < 1e-6);
         Ok(())
     }
 

@@ -22,6 +22,8 @@ use crate::{
 /// measures the accrual fraction between the contractual start and end dates.
 /// It defaults to the index convention and affects only the payoff amount.
 /// Rates, strikes and annualized lognormal volatilities are decimals.
+/// For a future fixing, unshifted Black requires nonnegative forwards and
+/// strikes. At either zero boundary the payoff equals discounted intrinsic value.
 ///
 /// For a past fixing, the pricer uses the observed rate when historical
 /// fixings are enabled. On the fixing date it uses the projected rate.
@@ -85,6 +87,15 @@ pub(super) fn black_value(
     if time_to_fixing <= 0.0 {
         return inputs.intrinsic_value(market);
     }
+    if !inputs.rate.value().is_finite()
+        || inputs.rate.value() < 0.0
+        || !inputs.strike.is_finite()
+        || inputs.strike < 0.0
+    {
+        return Err(QSError::InvalidValueErr(
+            "Unshifted Black requires a finite nonnegative forward and strike".into(),
+        ));
+    }
     let surface = market
         .get_volatility_surface_element(&market.projection_index)?
         .surface();
@@ -94,7 +105,15 @@ pub(super) fn black_value(
             market.projection_index
         )));
     }
+    if inputs.rate.value() == 0.0 || inputs.strike == 0.0 {
+        return inputs.intrinsic_value(market);
+    }
     let volatility = surface.volatility_from_date(fixing_date, inputs.strike)?;
+    if !volatility.value().is_finite() || volatility.value() < 0.0 {
+        return Err(QSError::InvalidValueErr(
+            "Black volatility must be finite and nonnegative".into(),
+        ));
+    }
     if volatility.value().abs() < f64::EPSILON {
         return inputs.intrinsic_value(market);
     }
@@ -150,6 +169,36 @@ mod tests {
             .evaluate(trade, &[Request::Value], &market)?
             .price()
             .unwrap())
+    }
+
+    #[test]
+    fn unshifted_black_handles_zero_and_rejects_negative_forwards_and_strikes() -> Result<()> {
+        let engine = ClosedFormBlackCapletPricer::new();
+        let requests = [Request::Value, Request::Sensitivities];
+        for kind in [CapletFloorletType::Caplet, CapletFloorletType::Floorlet] {
+            for (rate, strike) in [(-0.01, 0.04), (0.04, -0.01)] {
+                let option = trade(kind, Strike::Absolute(strike));
+                let market = black_market(rate, BLACK_VOL);
+                assert!(matches!(
+                    engine.evaluate(&option, &requests, &market),
+                    Err(QSError::InvalidValueErr(_))
+                ));
+            }
+            let option = trade(kind, Strike::Absolute(0.04));
+            let result = engine.evaluate(&option, &requests, &black_market(0.0, BLACK_VOL))?;
+            let expected = match kind {
+                CapletFloorletType::Caplet => 0.0,
+                CapletFloorletType::Floorlet => NOTIONAL_USD * 0.04 * 92.0 / 360.0,
+            };
+            assert!((result.price().unwrap() - expected).abs() < 1e-8);
+            assert!(result
+                .sensitivities()
+                .unwrap()
+                .exposure()
+                .iter()
+                .all(|risk| risk.is_finite()));
+        }
+        Ok(())
     }
 
     #[test]
