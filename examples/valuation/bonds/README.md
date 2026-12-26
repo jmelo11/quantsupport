@@ -10,22 +10,32 @@ continuously compounded SOFR curve and fixed Hull–White parameters
 spread and compares PVs within USD 1,500, or 15 bp of the USD 1 million
 face amount. This tolerance applies to the selected numerical grids.
 
-Run from the repository root:
+## Grid refinement
+
+Run the following commands from the repository root, from the smallest
+grid to the default grid. The default may take several minutes and several
+GB of memory. All runs keep the trade, market, OAS and Fourier range fixed.
 
 ```bash
-cargo run -p valuation-bonds
+cargo run --release -p valuation-bonds -- --quick
+cargo run --release -p valuation-bonds -- --intermediate
+cargo run --release -p valuation-bonds
 ```
 
-The default grid targets 12 time steps per year with 128 Fourier points.
-For a grid refinement check, rerun with 96 steps per year and 512 Fourier
-points. The finer grid may take several minutes and several GB of memory.
+The example produced the following present values in USD. The last column
+is the absolute difference between the two engines on the same grid.
 
-```bash
-cargo run --release -p valuation-bonds -- --fine
-```
+| Grid | Steps per year | Fourier points | Tree PV | Fourier PV | Gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Quick | 12 | 128 | 980,480.16 | 980,433.08 | 47.08 |
+| Intermediate | 24 | 256 | 979,554.85 | 979,536.45 | 18.41 |
+| Default | 96 | 512 | 978,868.59 | 978,855.56 | 13.03 |
 
-Compare each engine's PV across both grids as well as the gap between
-engines on the same grid. Agreement between engines alone does not establish
-convergence. The trade, market, spread and Fourier range remain unchanged.
+The quick grid overstates the default tree value by USD 1,611.58 and
+the default Fourier value by USD 1,577.53. Even the intermediate grid
+differs from the default by USD 686.27 and USD 680.89, respectively.
+All three grids pass the agreement check. That check alone cannot establish
+numerical convergence. For a required pricing accuracy, refine the grids
+further and compare each engine's values and sensitivities across runs.
 
 Return to the [valuation catalog](../README.md).

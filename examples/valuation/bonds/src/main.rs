@@ -106,6 +106,18 @@ fn report_engine(name: &str, results: &EvaluationResults) -> Result<f64> {
     Ok(value)
 }
 
+/// Keep the reference grid unless a smaller calculation is requested explicitly.
+fn grid_dimensions(arguments: &[String]) -> Result<(usize, usize)> {
+    match arguments {
+        [] => Ok((96, 512)),
+        [option] if option == "--quick" => Ok((12, 128)),
+        [option] if option == "--intermediate" => Ok((24, 256)),
+        _ => Err(QSError::InvalidValueErr(
+            "Usage: valuation-bonds [--quick | --intermediate]".into(),
+        )),
+    }
+}
+
 /// Compares tree and Fourier bond values, OAS, and sensitivities on a shared market.
 ///
 /// # Errors
@@ -113,16 +125,9 @@ fn report_engine(name: &str, results: &EvaluationResults) -> Result<f64> {
 /// outside the example's numerical tolerance.
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
-    let (steps_per_year, fourier_points) = match arguments.as_slice() {
-        [] => (12, 128),
-        [flag] if flag == "--fine" => (96, 512),
-        _ => {
-            return Err(QSError::InvalidValueErr(
-                "Usage: valuation-bonds [--fine]".into(),
-            ))
-        }
-    };
+    let (steps_per_year, fourier_points) = grid_dimensions(&arguments)?;
     println!("Grid: {steps_per_year} time steps per year, {fourier_points} Fourier points");
+    println!("The price gap compares engines on this grid. Refine the grid to test convergence.");
     let trade = trade()?;
     let time_grid = TimeGridConfiguration::new(steps_per_year, 4096, DayCounter::Actual365);
     let tree_context = context(PricerImplementation::TreeBased { time_grid });
@@ -155,4 +160,19 @@ fn main() -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_pricing_grids_require_an_explicit_choice() -> Result<()> {
+        assert_eq!(grid_dimensions(&[])?, (96, 512));
+        assert_eq!(grid_dimensions(&["--quick".into()])?, (12, 128));
+        assert_eq!(grid_dimensions(&["--intermediate".into()])?, (24, 256));
+        assert!(grid_dimensions(&["--quick".into(), "--intermediate".into()]).is_err());
+        assert!(grid_dimensions(&["--unknown".into()]).is_err());
+        Ok(())
+    }
 }
