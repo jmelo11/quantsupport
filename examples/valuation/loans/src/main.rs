@@ -63,7 +63,7 @@ fn default_loan_terms(reference: Date, identifier: &str) -> Result<MakeLoan<Reco
 
 /// Selects ESTR discounting for EUR loan valuations.
 fn estr_loan_pricer() -> LoanPricer {
-    let mut pricer = LoanPricer::new();
+    let mut pricer = LoanPricer::default();
     pricer.set_discount_policy(Box::new(
         FixedIncomeDiscountPolicy::new(false)
             .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),
@@ -94,20 +94,20 @@ fn floating_mortgage_terms(reference: Date) -> Result<MakeLoan<Recorded>> {
             0.01,
             None,
             None,
-        )])
+        )?])
         .with_initial_amortization_rate(0.05))
 }
 
 /// Vary the coupon, borrower credit and prepayment terms on a common principal schedule.
 fn example_mortgages(reference: Date) -> Result<[Loan<Recorded>; 5]> {
     let fixed = default_loan_terms(reference, "FIXED")?;
-    let mut mixed_coupons = vec![CashflowType::fixed(0.04); 60];
+    let mut mixed_coupons = vec![CashflowType::fixed(0.04, DayCounter::Actual365); 60];
     mixed_coupons.push(CashflowType::floating(
         MarketIndex::EURIBOR12m,
         0.01,
         None,
         None,
-    ));
+    )?);
     Ok([
         fixed.clone().build()?,
         floating_mortgage_terms(reference)?.build()?,
@@ -164,15 +164,15 @@ fn prepaid_principal(result: &EvaluationResults) -> Result<f64> {
     // The prepayment leg has index one. Leg zero contains scheduled payments.
     Ok(table
         .rows()
-        .filter(|row| row.leg_index == 1)
-        .map(|row| row.amount)
+        .filter(|row| row.leg_index() == 1)
+        .map(|row| row.amount())
         .sum())
 }
 
 fn report_prepayment(context: &PricingContext) -> Result<()> {
     let reference = context.evaluation_date();
     let prepaying = default_loan_terms(reference, "CPR")?
-        .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.25))
+        .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.25))
         .build()?;
     let result = estr_loan_pricer().evaluate(
         &LoanTrade::new(prepaying, reference, Side::LongReceive),
@@ -243,7 +243,7 @@ fn funding_market(context: PricingContext) -> Result<(PricingContext, LoanPricer
     let funding_context = context
         .with_quote_store(quotes)
         .with_curve_configurations(configurations);
-    let mut funding_pricer = LoanPricer::new();
+    let mut funding_pricer = LoanPricer::default();
     funding_pricer.set_discount_policy(Box::new(
         FixedIncomeDiscountPolicy::new(false)
             .with_discount_curve_index(Currency::EUR, funding_index),
@@ -372,7 +372,7 @@ mod tests {
         let original = builder.clone().build()?;
         let prepaying = builder
             .with_identifier("CPR".into())
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.25))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.25))
             .build()?;
         assert_eq!(
             contractual_redemptions(&original)?,
@@ -425,7 +425,7 @@ mod tests {
     ) -> Result<f64> {
         let reference = context.evaluation_date();
         let coupon = if floating {
-            CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)
+            CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)?
         } else {
             fixed_mortgage_coupon(reference, fair)
         };

@@ -1,6 +1,9 @@
 //! Bond pricing, quote anchoring, settlement and request handling.
+
+use std::collections::HashSet;
+
 use super::bondanalytics::{
-    bracketed_root, quoted_dirty_price, solve_yield, yield_price_and_derivative,
+    bracketed_root, quoted_dirty_price, solve_yield, yield_price_and_derivative, BondRoot,
 };
 use crate::{
     ad::{scalar::Scalar, Recorded, Recording},
@@ -11,7 +14,7 @@ use crate::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
             forwardraterequest::ForwardRateRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -33,7 +36,6 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
-use std::collections::HashSet;
 
 /// Resolves the bond leg discount index through the required discount policy.
 fn discount_index(
@@ -45,10 +47,31 @@ fn discount_index(
         .accept(trade.bond_leg())
 }
 
+/// Coupon or principal payment in the bond currency after resolving any fixing.
 #[derive(Clone, Copy)]
 pub(super) struct ResolvedCashflow<T> {
-    pub(super) payment_date: Date,
-    pub(super) amount: T,
+    payment_date: Date,
+    amount: T,
+}
+
+impl<T: Scalar> ResolvedCashflow<T> {
+    /// Associates an amount in the bond currency with its contractual payment date.
+    pub const fn new(payment_date: Date, amount: T) -> Self {
+        Self {
+            payment_date,
+            amount,
+        }
+    }
+
+    /// Returns the contractual payment date.
+    pub const fn payment_date(&self) -> Date {
+        self.payment_date
+    }
+
+    /// Returns the payment before discounting or applying the trade direction.
+    pub const fn amount(&self) -> T {
+        self.amount
+    }
 }
 
 pub(super) struct BondState {
@@ -195,32 +218,20 @@ fn remaining_cashflows(
     for cashflow in leg.cashflows() {
         let resolved = match cashflow {
             CashflowType::FixedRateCoupon(coupon) if coupon.payment_date() > settlement_date => {
-                Some(ResolvedCashflow {
-                    payment_date: coupon.payment_date(),
-                    amount: coupon.amount()?,
-                })
+                Some(ResolvedCashflow::new(coupon.payment_date(), coupon.amount()?))
             }
             CashflowType::FloatingRateCoupon(coupon)
                 if coupon.payment_date() > settlement_date =>
             {
-                Some(ResolvedCashflow {
-                    payment_date: coupon.payment_date(),
-                    amount: coupon.amount()?,
-                })
+                Some(ResolvedCashflow::new(coupon.payment_date(), coupon.amount()?))
             }
             CashflowType::OptionEmbeddedCoupon(coupon)
                 if coupon.payment_date() > settlement_date =>
             {
-                Some(ResolvedCashflow {
-                    payment_date: coupon.payment_date(),
-                    amount: coupon.amount()?,
-                })
+                Some(ResolvedCashflow::new(coupon.payment_date(), coupon.amount()?))
             }
             CashflowType::Redemption(redemption) if redemption.payment_date() > settlement_date => {
-                Some(ResolvedCashflow {
-                    payment_date: redemption.payment_date(),
-                    amount: Recorded::scalar(redemption.amount()?),
-                })
+                Some(ResolvedCashflow::new(redemption.payment_date(), Recorded::scalar(redemption.amount()?)))
             }
             CashflowType::FixedRateCoupon(_)
             | CashflowType::FloatingRateCoupon(_)
@@ -267,11 +278,9 @@ fn outstanding_principal(leg: &Leg<Recorded>, settlement_date: Date) -> Result<f
 }
 
 /// Engine-specific preparation and valuation. Analytics do not dispatch by method.
-pub(super) trait BondPricingEngine {
+pub(super) trait BondPricingEngine: Pricer<Policy = dyn DiscountPolicy> {
     const INSTRUMENT_TYPE: InstrumentType;
     type Model<T: Scalar>;
-    /// Returns the discount policy used by this bond pricing engine.
-    fn policy(&self) -> Option<&dyn DiscountPolicy>;
     /// Loads the market inputs and scalar model required by this engine.
     fn prepare(
         &self,
@@ -293,7 +302,9 @@ pub(super) trait BondPricingEngine {
         valuation: &BondValuation<'_, f64>,
         target: f64,
     ) -> Result<f64> {
-        solve_spread(target, |spread| self.value(model, valuation, spread))
+        bracketed_root(BondRoot::Spread, target, |spread| {
+            self.value(model, valuation, spread)
+        })
     }
 
     /// Values the resolved bond cashflows and issuer calls with the supplied model and spread.
@@ -305,112 +316,140 @@ pub(super) trait BondPricingEngine {
     ) -> Result<T>;
 }
 
-pub(super) fn solve_spread(target: f64, mut price: impl FnMut(f64) -> Result<f64>) -> Result<f64> {
-    bracketed_root(|spread| Ok(price(spread)? - target), -0.05, 0.05, -10.0)
-}
-
+/// Remaining contractual payments and market inputs for one bond valuation.
 pub(super) struct BondValuation<'a, T: Scalar> {
-    pub(super) curve: &'a dyn InterestRatesTermStructure<T>,
-    pub(super) cashflows: &'a [ResolvedCashflow<T>],
-    pub(super) leg: &'a Leg<Recorded>,
-    pub(super) units: f64,
-    pub(super) calls: &'a [CallScheduleEntry],
-    pub(super) reference_date: Date,
-    pub(super) spread_day_counter: DayCounter,
+    curve: &'a dyn InterestRatesTermStructure<T>,
+    cashflows: &'a [ResolvedCashflow<T>],
+    leg: &'a Leg<Recorded>,
+    units: f64,
+    calls: &'a [CallScheduleEntry],
+    reference_date: Date,
+    spread_day_counter: DayCounter,
 }
 
-/// Discounts contractual cashflows for a bond without issuer exercise.
-pub(super) fn discounted_value<T: Scalar>(
-    valuation: &BondValuation<'_, T>,
-    spread: T,
-) -> Result<T> {
-    let reference_discount = valuation.curve.discount_factor(valuation.reference_date)?;
-    if reference_discount.value() <= 0.0 {
-        return Err(QSError::InvalidValueErr(
-            "Discount factor at valuation date must be positive".into(),
-        ));
+impl<T: Scalar> BondValuation<'_, T> {
+    /// Returns the discount curve selected by the trade's collateral policy.
+    pub const fn curve(&self) -> &dyn InterestRatesTermStructure<T> {
+        self.curve
     }
-    valuation
-        .cashflows
-        .iter()
-        .try_fold(T::zero(), |value, cashflow| {
-            let time = valuation
-                .spread_day_counter
-                .year_fraction(valuation.reference_date, cashflow.payment_date);
-            let discount = valuation
-                .curve
-                .discount_factor(cashflow.payment_date)?
-                .div_val(reference_discount);
-            let spread_discount = spread.mul_val(T::scalar(-time)).exp();
-            let discounted_amount = cashflow.amount.mul_val(discount).mul_val(spread_discount);
-            Ok(value.add_val(discounted_amount))
-        })
-}
 
-/// Requests contractual discount/forward curves and past coupon fixings.
-pub(super) fn contractual_market_request(
-    trade: &impl BondTerms<Recorded>,
-    discount_index: Option<&MarketIndex>,
-    evaluation_date: Date,
-    anchor_fixings: bool,
-    window: Option<(Date, Date)>,
-) -> Result<MarketDataRequest> {
-    let mut indices = HashSet::new();
-    let mut elements = Vec::new();
-    if let Some(index) = discount_index {
-        indices.insert(index.clone());
-        elements.push(ConstructedElementRequest::DiscountCurve {
-            market_index: index.clone(),
-        });
+    /// Returns the contractual cashflows remaining after settlement.
+    pub const fn cashflows(&self) -> &[ResolvedCashflow<T>] {
+        self.cashflows
     }
-    let mut fixings = Vec::new();
-    for cashflow in trade.bond_leg().cashflows() {
-        let (index, start, end, fixing_date) = match cashflow {
-            CashflowType::FloatingRateCoupon(coupon) => (
-                coupon.market_index(),
-                coupon.accrual_start_date(),
-                coupon.accrual_end_date(),
-                coupon.fixing_date(),
-            ),
-            CashflowType::OptionEmbeddedCoupon(coupon) => (
-                coupon.market_index(),
-                coupon.accrual_start_date(),
-                coupon.accrual_end_date(),
-                coupon.fixing_date(),
-            ),
-            _ => continue,
-        };
-        if window.is_some_and(|(left, right)| left == right || right <= start || left >= end) {
-            continue;
+
+    /// Returns the payment leg used to determine remaining principal at exercise.
+    pub const fn leg(&self) -> &Leg<Recorded> {
+        self.leg
+    }
+
+    /// Returns the face amount to which the quoted call price applies.
+    pub const fn units(&self) -> f64 {
+        self.units
+    }
+
+    /// Returns the issuer's exercise schedule.
+    pub const fn calls(&self) -> &[CallScheduleEntry] {
+        self.calls
+    }
+
+    /// Returns the date at which the discounted payments are valued.
+    pub const fn reference_date(&self) -> Date {
+        self.reference_date
+    }
+
+    /// Discounts contractual cashflows for a bond without issuer exercise.
+    pub fn discounted_value(&self, spread: T) -> Result<T> {
+        let reference_discount = self.curve.discount_factor(self.reference_date)?;
+        if reference_discount.value() <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Discount factor at valuation date must be positive".into(),
+            ));
         }
-        if indices.insert(index.clone()) {
+        self.cashflows
+            .iter()
+            .try_fold(T::zero(), |value, cashflow| {
+                let time = self
+                    .spread_day_counter
+                    .year_fraction(self.reference_date, cashflow.payment_date);
+                let discount = self
+                    .curve
+                    .discount_factor(cashflow.payment_date)?
+                    .div_val(reference_discount);
+                let spread_discount = spread.mul_val(T::scalar(-time)).exp();
+                let discounted_amount = cashflow.amount.mul_val(discount).mul_val(spread_discount);
+                Ok(value.add_val(discounted_amount))
+            })
+    }
+}
+
+impl BondState {
+    /// Requests contractual discount/forward curves and past coupon fixings.
+    pub fn contractual_market_request(
+        trade: &impl BondTerms<Recorded>,
+        discount_index: Option<&MarketIndex>,
+        evaluation_date: Date,
+        anchor_fixings: bool,
+        window: Option<(Date, Date)>,
+    ) -> Result<MarketDataRequest> {
+        let mut indices = HashSet::new();
+        let mut elements = Vec::new();
+        if let Some(index) = discount_index {
+            indices.insert(index.clone());
             elements.push(ConstructedElementRequest::DiscountCurve {
                 market_index: index.clone(),
             });
         }
-        if anchor_fixings {
-            if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
-                if coupon.overnight_conventions().is_some() {
-                    fixings.extend(
-                        coupon
-                            .overnight_fixing_dates(evaluation_date)?
-                            .into_iter()
-                            .filter(|date| *date < evaluation_date)
-                            .map(|date| FixingRequest::new(index.clone(), date)),
-                    );
-                    continue;
+        let mut fixings = Vec::new();
+        for cashflow in trade.bond_leg().cashflows() {
+            let (index, start, end, fixing_date) = match cashflow {
+                CashflowType::FloatingRateCoupon(coupon) => (
+                    coupon.market_index(),
+                    coupon.accrual_start_date(),
+                    coupon.accrual_end_date(),
+                    coupon.fixing_date(),
+                ),
+                CashflowType::OptionEmbeddedCoupon(coupon) => (
+                    coupon.market_index(),
+                    coupon.accrual_start_date(),
+                    coupon.accrual_end_date(),
+                    coupon.fixing_date(),
+                ),
+                _ => continue,
+            };
+            if window.is_some_and(|(left, right)| left == right || right <= start || left >= end) {
+                continue;
+            }
+            if indices.insert(index.clone()) {
+                elements.push(ConstructedElementRequest::DiscountCurve {
+                    market_index: index.clone(),
+                });
+            }
+            if anchor_fixings {
+                if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
+                    if coupon.overnight_conventions().is_some() {
+                        fixings.extend(
+                            coupon
+                                .overnight_fixing_dates(evaluation_date)?
+                                .into_iter()
+                                .filter(|date| *date < evaluation_date)
+                                .map(|date| FixingRequest::new(index.clone(), date)),
+                        );
+                        continue;
+                    }
+                }
+                if fixing_date < evaluation_date {
+                    fixings.push(FixingRequest::new(index.clone(), fixing_date));
                 }
             }
-            if fixing_date < evaluation_date {
-                fixings.push(FixingRequest::new(index.clone(), fixing_date));
-            }
         }
+        Ok(MarketDataRequest::default()
+            .with_constructed_elements_request(elements)
+            .with_fixings_request(fixings)
+            .with_fx_request(vec![FXRequest::single(trade.bond_leg().currency())]))
     }
-    Ok(MarketDataRequest::default()
-        .with_constructed_elements_request(elements)
-        .with_fixings_request(fixings)
-        .with_fx_request(vec![FxRequest::single(trade.bond_leg().currency())]))
 }
+
 /// Records the engine valuation and the trade's spread as an independent risk factor.
 fn build_ad_value<E: BondPricingEngine>(
     engine: &E,
@@ -527,265 +566,274 @@ fn sensitivities(state: &BondState) -> Result<SensitivityMap> {
         .aggregate()
 }
 
-/// Runs quote conversion, spread solving, valuation, analytics, and risk for
-/// either callable-bond numerical engine.
-#[allow(clippy::too_many_lines)]
-pub(super) fn evaluate_bond<E, T>(
-    engine: &E,
-    trade: &T,
-    requests: &[Request],
-    context: &impl MarketDataProvider,
-) -> Result<EvaluationResults>
-where
-    T: BondTerms<Recorded>,
-    E: BondPricingEngine + HandleCashflows<T, BondState>,
-{
-    let callable = !trade.call_schedule().is_empty();
-    let supported: Vec<Request> = requests
-        .iter()
-        .copied()
-        .filter(|request| match request {
-            Request::Value
-            | Request::Sensitivities
-            | Request::Cashflows(_)
-            | Request::AccruedAmount(_, _) => true,
-            Request::YieldToMaturity | Request::ModifiedDuration => {
-                E::INSTRUMENT_TYPE == InstrumentType::FixedRateBond
-            }
-            Request::OAS => callable,
-            Request::ZSpread => !callable,
-            Request::FairRate(_) => false,
-        })
-        .collect();
-    let requests = supported.as_slice();
-    Request::validate(requests)?;
-    if requests.is_empty() {
-        return Ok(EvaluationResults::new(
-            context.evaluation_date(),
-            trade.bond_identifier(),
-        ));
-    }
-    if let [Request::AccruedAmount(start, end)] = requests {
-        let evaluation_date = context.evaluation_date();
-        let request = contractual_market_request(
-            trade,
-            None,
-            evaluation_date,
-            context.anchor_fixings(),
-            Some((*start, *end)),
-        )?;
-        let market = context
-            .handle_request(&request)?
-            .with_anchor_fixings(context.anchor_fixings());
-        return Ok(
-            EvaluationResults::new(evaluation_date, trade.bond_identifier()).with_accrued_amount(
-                bond_accrued_amount(trade, &market, evaluation_date, *start, *end)?,
-            ),
-        );
-    }
-    let anchor = trade.pricing_anchor();
-    anchor.validate()?;
-    if callable && matches!(anchor, BondPricingAnchor::ZSpread(_)) {
-        return Err(QSError::InvalidValueErr(
-            "An issuer-call bond must be anchored by clean price, dirty price, or OAS".into(),
-        ));
-    }
-    if !callable && matches!(anchor, BondPricingAnchor::OAS(_)) {
-        return Err(QSError::InvalidValueErr(
-            "OAS requires a bond with an issuer call schedule".into(),
-        ));
-    }
-    let evaluation_date = context.evaluation_date();
-    let settlement_date = trade.settlement_date().unwrap_or(evaluation_date);
-    if settlement_date < evaluation_date {
-        return Err(QSError::InvalidValueErr(
-            "Bond settlement date cannot precede the evaluation date".into(),
-        ));
-    }
-    if callable && settlement_date != evaluation_date {
-        return Err(QSError::InvalidValueErr(
-            "Callable-bond lattice settlement must equal the context evaluation date".into(),
-        ));
-    }
-
-    let discount_index = discount_index(engine.policy(), trade)?;
-    let (market_data, model) = engine.prepare(trade, &discount_index, context)?;
-    let market_data = market_data.with_anchor_fixings(context.anchor_fixings());
-    let element = market_data
-        .constructed_elements()
-        .discount_curve(&discount_index)
-        .ok_or_else(|| {
-            QSError::NotFoundErr(format!(
-                "Discount curve not found for index {discount_index}"
-            ))
-        })?;
-    let curve = element.curve();
-    let spread_day_counter = trade
-        .spread_day_counter()
-        .or_else(|| curve.day_counter())
-        .unwrap_or(DayCounter::Actual365);
-    let resolved_leg = resolve_leg(trade.bond_leg(), &market_data, evaluation_date, None)?;
-    let resolved_cashflows = remaining_cashflows(&resolved_leg, settlement_date)?;
-    let cashflows = resolved_cashflows
-        .iter()
-        .map(|cashflow| ResolvedCashflow {
-            payment_date: cashflow.payment_date,
-            amount: cashflow.amount.value(),
-        })
-        .collect::<Vec<_>>();
-    let primal_curve = PrimalCurve::new(&*curve);
-    let valuation = BondValuation {
-        curve: &primal_curve,
-        cashflows: &cashflows,
-        leg: &resolved_leg,
-        units: trade.units(),
-        calls: trade.call_schedule(),
-        reference_date: settlement_date,
-        spread_day_counter,
-    };
-    let principal = outstanding_principal(&resolved_leg, settlement_date)?;
-    let dirty_quote = quoted_dirty_price(
-        anchor,
-        &resolved_leg,
-        trade.units(),
-        settlement_date,
-        principal,
-    )?;
-    let target_settlement_value = dirty_quote.map(|price| price * principal / trade.units());
-    let resolved_spread = match anchor {
-        BondPricingAnchor::CleanPrice(_) | BondPricingAnchor::DirtyPrice(_) => {
-            let target = target_settlement_value
-                .ok_or_else(|| QSError::ValueNotSetErr("Dirty settlement value".into()))?;
-            engine.implied_spread(&model, &valuation, target)?
+impl BondState {
+    /// Runs quote conversion, spread solving, valuation, analytics, and risk for
+    /// the selected bond pricing engine.
+    #[allow(clippy::too_many_lines)]
+    pub fn evaluate<E, T>(
+        engine: &E,
+        trade: &T,
+        requests: &[Request],
+        context: &impl MarketDataProvider,
+    ) -> Result<EvaluationResults>
+    where
+        T: BondTerms<Recorded>,
+        E: BondPricingEngine + HandleCashflows<T, Self>,
+    {
+        let callable = !trade.call_schedule().is_empty();
+        let supported: Vec<Request> = requests
+            .iter()
+            .copied()
+            .filter(|request| match request {
+                Request::Value
+                | Request::Sensitivities
+                | Request::Cashflows(_)
+                | Request::AccruedAmount(_, _) => true,
+                Request::YieldToMaturity | Request::ModifiedDuration => {
+                    E::INSTRUMENT_TYPE == InstrumentType::FixedRateBond
+                }
+                Request::OAS => callable,
+                Request::ZSpread => !callable,
+                Request::FairRate(_) => false,
+            })
+            .collect();
+        let requests = supported.as_slice();
+        Request::validate(requests)?;
+        if requests.is_empty() {
+            return Ok(EvaluationResults::new(
+                context.evaluation_date(),
+                trade.bond_identifier(),
+            ));
         }
-        BondPricingAnchor::ZSpread(spread) | BondPricingAnchor::OAS(spread) => spread,
-    };
-    let model_settlement_value = engine.value(&model, &valuation, resolved_spread)?;
-    let needs_yield = requests.iter().any(|request| {
-        matches!(
-            request,
-            Request::YieldToMaturity | Request::ModifiedDuration
-        )
-    });
-    let rate_definition = needs_yield
-        .then(|| trade.yield_rate_definition())
-        .transpose()?;
-    drop(curve);
+        if let [Request::AccruedAmount(start, end)] = requests {
+            let evaluation_date = context.evaluation_date();
+            let request = Self::contractual_market_request(
+                trade,
+                None,
+                evaluation_date,
+                context.anchor_fixings(),
+                Some((*start, *end)),
+            )?;
+            let market = context
+                .handle_request(&request)?
+                .with_anchor_fixings(context.anchor_fixings());
+            return Ok(
+                EvaluationResults::new(evaluation_date, trade.bond_identifier())
+                    .with_accrued_amount(bond_accrued_amount(
+                        trade,
+                        &market,
+                        evaluation_date,
+                        *start,
+                        *end,
+                    )?),
+            );
+        }
+        let anchor = trade.pricing_anchor();
+        anchor.validate()?;
+        if callable && matches!(anchor, BondPricingAnchor::ZSpread(_)) {
+            return Err(QSError::InvalidValueErr(
+                "An issuer-call bond must be anchored by clean price, dirty price, or OAS".into(),
+            ));
+        }
+        if !callable && matches!(anchor, BondPricingAnchor::OAS(_)) {
+            return Err(QSError::InvalidValueErr(
+                "OAS requires a bond with an issuer call schedule".into(),
+            ));
+        }
+        let evaluation_date = context.evaluation_date();
+        let settlement_date = trade.settlement_date().unwrap_or(evaluation_date);
+        if settlement_date < evaluation_date {
+            return Err(QSError::InvalidValueErr(
+                "Bond settlement date cannot precede the evaluation date".into(),
+            ));
+        }
+        if callable && settlement_date != evaluation_date {
+            return Err(QSError::InvalidValueErr(
+                "Callable-bond lattice settlement must equal the context evaluation date".into(),
+            ));
+        }
 
-    let identifier = trade.bond_identifier();
-    let mut state = BondState {
-        value: None,
-        market_data: Some(market_data),
-        legs: vec![trade.bond_leg().clone()],
-        evaluation_date,
-        settlement_date,
-        discount_index,
-        spread_day_counter,
-        resolved_spread,
-        spread_node: None,
-        spread_label: if callable {
-            format!("{identifier}.OAS")
-        } else {
-            format!("{identifier}.ZSpread")
-        },
-    };
-    let value = build_ad_value(engine, trade, &mut state, &model)?;
-
-    let yield_to_maturity = needs_yield
-        .then(|| {
-            solve_yield(
-                &cashflows,
-                settlement_date,
-                rate_definition
-                    .ok_or_else(|| QSError::ValueNotSetErr("Fixed bond rate definition".into()))?,
-                model_settlement_value,
-            )
-        })
-        .transpose()?;
-
-    let mut results = EvaluationResults::new(evaluation_date, identifier);
-    for request in Request::distinct(requests) {
-        match request {
-            Request::Value => results = results.with_price(value),
-            Request::YieldToMaturity => {
-                results = results.with_ytm(
-                    yield_to_maturity
-                        .ok_or_else(|| QSError::ValueNotSetErr("Yield to maturity".into()))?,
-                );
+        let discount_index = discount_index(engine.discount_policy(), trade)?;
+        let (market_data, model) = engine.prepare(trade, &discount_index, context)?;
+        let market_data = market_data.with_anchor_fixings(context.anchor_fixings());
+        let element = market_data
+            .constructed_elements()
+            .discount_curve(&discount_index)
+            .ok_or_else(|| {
+                QSError::NotFoundErr(format!(
+                    "Discount curve not found for index {discount_index}"
+                ))
+            })?;
+        let curve = element.curve();
+        let spread_day_counter = trade
+            .spread_day_counter()
+            .or_else(|| curve.day_counter())
+            .ok_or_else(|| {
+                QSError::ValueNotSetErr(format!(
+                    "Spread day count missing on bond {} and discount curve {discount_index}",
+                    trade.bond_identifier()
+                ))
+            })?;
+        let resolved_leg = resolve_leg(trade.bond_leg(), &market_data, evaluation_date, None)?;
+        let resolved_cashflows = remaining_cashflows(&resolved_leg, settlement_date)?;
+        let cashflows = resolved_cashflows
+            .iter()
+            .map(|cashflow| ResolvedCashflow::new(cashflow.payment_date, cashflow.amount.value()))
+            .collect::<Vec<_>>();
+        let primal_curve = PrimalCurve::new(&*curve);
+        let valuation = BondValuation {
+            curve: &primal_curve,
+            cashflows: &cashflows,
+            leg: &resolved_leg,
+            units: trade.units(),
+            calls: trade.call_schedule(),
+            reference_date: settlement_date,
+            spread_day_counter,
+        };
+        let principal = outstanding_principal(&resolved_leg, settlement_date)?;
+        let dirty_quote = quoted_dirty_price(
+            anchor,
+            &resolved_leg,
+            trade.units(),
+            settlement_date,
+            principal,
+        )?;
+        let target_settlement_value = dirty_quote.map(|price| price * principal / trade.units());
+        let resolved_spread = match anchor {
+            BondPricingAnchor::CleanPrice(_) | BondPricingAnchor::DirtyPrice(_) => {
+                let target = target_settlement_value
+                    .ok_or_else(|| QSError::ValueNotSetErr("Dirty settlement value".into()))?;
+                engine.implied_spread(&model, &valuation, target)?
             }
-            Request::ModifiedDuration => {
-                let yield_rate = yield_to_maturity
-                    .ok_or_else(|| QSError::ValueNotSetErr("Yield to maturity".into()))?;
-                let (yield_price, derivative) = yield_price_and_derivative(
+            BondPricingAnchor::ZSpread(spread) | BondPricingAnchor::OAS(spread) => spread,
+        };
+        let model_settlement_value = engine.value(&model, &valuation, resolved_spread)?;
+        let needs_yield = requests.iter().any(|request| {
+            matches!(
+                request,
+                Request::YieldToMaturity | Request::ModifiedDuration
+            )
+        });
+        let rate_definition = needs_yield
+            .then(|| trade.yield_rate_definition())
+            .transpose()?;
+        drop(curve);
+
+        let identifier = trade.bond_identifier();
+        let mut state = Self {
+            value: None,
+            market_data: Some(market_data),
+            legs: vec![trade.bond_leg().clone()],
+            evaluation_date,
+            settlement_date,
+            discount_index,
+            spread_day_counter,
+            resolved_spread,
+            spread_node: None,
+            spread_label: if callable {
+                format!("{identifier}.OAS")
+            } else {
+                format!("{identifier}.ZSpread")
+            },
+        };
+        let value = build_ad_value(engine, trade, &mut state, &model)?;
+
+        let yield_to_maturity = needs_yield
+            .then(|| {
+                solve_yield(
                     &cashflows,
                     settlement_date,
                     rate_definition.ok_or_else(|| {
                         QSError::ValueNotSetErr("Fixed bond rate definition".into())
                     })?,
-                    yield_rate,
-                )?;
-                if yield_price.abs() < f64::EPSILON {
-                    return Err(QSError::InvalidValueErr(
-                        "Cannot compute duration for a zero bond price".into(),
-                    ));
-                }
-                results = results.with_modified_duration(-derivative / yield_price);
-            }
-            Request::ZSpread => results = results.with_z_spread(resolved_spread),
-            Request::OAS => results = results.with_oas(resolved_spread),
-            Request::Sensitivities => {
-                results = results.with_sensitivities(sensitivities(&state)?);
-            }
-            Request::Cashflows(from_evaluation_date) => {
-                results = results.with_cashflows(
-                    engine
-                        .handle_cashflows(trade, &mut state)?
-                        .with_payment_cutoff(from_evaluation_date.then_some(evaluation_date)),
-                );
-            }
-            Request::AccruedAmount(start, end) => {
-                results = results.with_accrued_amount(
-                    engine.handle_accrued_amount(trade, &mut state, *start, *end)?,
-                );
-            }
-            Request::FairRate(_) => {}
-        }
-    }
-    Ok(results)
-}
+                    model_settlement_value,
+                )
+            })
+            .transpose()?;
 
-/// Requests contractual curves and the engine configuration. Evaluation adds
-/// historical fixings and any dependencies required by model preparation.
-pub(super) fn bond_market_data_request(
-    policy: Option<&dyn DiscountPolicy>,
-    trade: &impl BondTerms<Recorded>,
-    instrument_type: InstrumentType,
-) -> Option<MarketDataRequest> {
-    let index = discount_index(policy, trade).ok()?;
-    let mut indices = HashSet::from([index.clone()]);
-    let mut elements = vec![ConstructedElementRequest::DiscountCurve {
-        market_index: index,
-    }];
-    for cashflow in trade.bond_leg().cashflows() {
-        let coupon_index = match cashflow {
-            CashflowType::FloatingRateCoupon(coupon) => Some(coupon.market_index()),
-            CashflowType::OptionEmbeddedCoupon(coupon) => Some(coupon.market_index()),
-            _ => None,
-        };
-        if let Some(coupon_index) = coupon_index {
-            if indices.insert(coupon_index.clone()) {
-                elements.push(ConstructedElementRequest::DiscountCurve {
-                    market_index: coupon_index.clone(),
-                });
+        let mut results = EvaluationResults::new(evaluation_date, identifier);
+        for request in Request::distinct(requests) {
+            match request {
+                Request::Value => results = results.with_price(value),
+                Request::YieldToMaturity => {
+                    results = results.with_ytm(
+                        yield_to_maturity
+                            .ok_or_else(|| QSError::ValueNotSetErr("Yield to maturity".into()))?,
+                    );
+                }
+                Request::ModifiedDuration => {
+                    let yield_rate = yield_to_maturity
+                        .ok_or_else(|| QSError::ValueNotSetErr("Yield to maturity".into()))?;
+                    let (yield_price, derivative) = yield_price_and_derivative(
+                        &cashflows,
+                        settlement_date,
+                        rate_definition.ok_or_else(|| {
+                            QSError::ValueNotSetErr("Fixed bond rate definition".into())
+                        })?,
+                        yield_rate,
+                    )?;
+                    if yield_price.abs() < f64::EPSILON {
+                        return Err(QSError::InvalidValueErr(
+                            "Cannot compute duration for a zero bond price".into(),
+                        ));
+                    }
+                    results = results.with_modified_duration(-derivative / yield_price);
+                }
+                Request::ZSpread => results = results.with_z_spread(resolved_spread),
+                Request::OAS => results = results.with_oas(resolved_spread),
+                Request::Sensitivities => {
+                    results = results.with_sensitivities(sensitivities(&state)?);
+                }
+                Request::Cashflows(from_evaluation_date) => {
+                    results = results.with_cashflows(
+                        engine
+                            .handle_cashflows(trade, &mut state)?
+                            .with_payment_cutoff(from_evaluation_date.then_some(evaluation_date)),
+                    );
+                }
+                Request::AccruedAmount(start, end) => {
+                    results = results.with_accrued_amount(
+                        engine.handle_accrued_amount(trade, &mut state, *start, *end)?,
+                    );
+                }
+                Request::FairRate(_) => {}
             }
         }
+        Ok(results)
     }
-    let mut request = MarketDataRequest::default().with_constructed_elements_request(elements);
-    if !trade.call_schedule().is_empty() {
-        request = request.with_pricer_configuration_request(vec![instrument_type]);
+
+    /// Requests contractual curves and the engine configuration. Evaluation adds
+    /// historical fixings and any dependencies required by model preparation.
+    pub fn market_data_request<E: BondPricingEngine>(
+        engine: &E,
+        trade: &impl BondTerms<Recorded>,
+    ) -> Option<MarketDataRequest> {
+        let index = discount_index(engine.discount_policy(), trade).ok()?;
+        let mut indices = HashSet::from([index.clone()]);
+        let mut elements = vec![ConstructedElementRequest::DiscountCurve {
+            market_index: index,
+        }];
+        for cashflow in trade.bond_leg().cashflows() {
+            let coupon_index = match cashflow {
+                CashflowType::FloatingRateCoupon(coupon) => Some(coupon.market_index()),
+                CashflowType::OptionEmbeddedCoupon(coupon) => Some(coupon.market_index()),
+                _ => None,
+            };
+            if let Some(coupon_index) = coupon_index {
+                if indices.insert(coupon_index.clone()) {
+                    elements.push(ConstructedElementRequest::DiscountCurve {
+                        market_index: coupon_index.clone(),
+                    });
+                }
+            }
+        }
+        let mut request = MarketDataRequest::default().with_constructed_elements_request(elements);
+        if !trade.call_schedule().is_empty() {
+            request = request.with_pricer_configuration_request(vec![E::INSTRUMENT_TYPE]);
+        }
+        request = request.with_fx_request(vec![FXRequest::single(trade.bond_leg().currency())]);
+        Some(request)
     }
-    request = request.with_fx_request(vec![FxRequest::single(trade.bond_leg().currency())]);
-    Some(request)
 }
 
 /// Prices a fixed-rate bond from its clean price, dirty price or Z-spread.
@@ -793,7 +841,8 @@ pub(super) fn bond_market_data_request(
 /// A price quote applies to the specified amount of face value, usually 100.
 /// The Z-spread is added to continuously compounded zero rates. For example,
 /// `0.0125` adds 125 basis points. The reported present value includes the
-/// position size and direction.
+/// position size and direction. Spread accrual uses the trade's day count
+/// when specified and otherwise requires a day count on the discount curve.
 #[derive(Default)]
 pub struct BondPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
@@ -801,23 +850,22 @@ pub struct BondPricer {
 impl BondPricer {
     /// Creates a pricer that reads quote and settlement terms from each trade.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            discount_policy: None,
+        }
     }
 }
 impl BondPricingEngine for BondPricer {
     const INSTRUMENT_TYPE: InstrumentType = InstrumentType::FixedRateBond;
     type Model<T: Scalar> = ();
-    fn policy(&self) -> Option<&dyn DiscountPolicy> {
-        self.discount_policy.as_deref()
-    }
     fn prepare(
         &self,
         trade: &impl BondTerms<Recorded>,
         index: &MarketIndex,
         context: &impl MarketDataProvider,
     ) -> Result<(MarketData, ())> {
-        let request = contractual_market_request(
+        let request = BondState::contractual_market_request(
             trade,
             Some(index),
             context.evaluation_date(),
@@ -831,7 +879,7 @@ impl BondPricingEngine for BondPricer {
         Ok(())
     }
     fn value<T: Scalar>(&self, (): &(), valuation: &BondValuation<'_, T>, spread: T) -> Result<T> {
-        discounted_value(valuation, spread)
+        valuation.discounted_value(spread)
     }
 }
 impl<T: BondTerms<Recorded>> HandleCashflows<T, BondState> for BondPricer {}
@@ -846,10 +894,10 @@ impl Pricer for BondPricer {
         context: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
         trade.validate_notional()?;
-        evaluate_bond(self, trade, requests, context)
+        BondState::evaluate(self, trade, requests, context)
     }
     fn market_data_request(&self, trade: &Self::Item) -> Option<MarketDataRequest> {
-        bond_market_data_request(self.policy(), trade, Self::INSTRUMENT_TYPE)
+        BondState::market_data_request(self, trade)
     }
     fn set_discount_policy(&mut self, policy: Box<Self::Policy>) {
         self.discount_policy = Some(policy);
@@ -914,9 +962,26 @@ pub mod test_support {
     #[derive(Clone)]
     pub struct TestProvider {
         /// Valuation date reported to pricers.
-        pub evaluation_date: Date,
+        evaluation_date: Date,
         /// Market data returned for each request.
-        pub market_data: MarketData,
+        market_data: MarketData,
+    }
+
+    impl TestProvider {
+        /// Pairs a valuation date with the market used to price test bonds.
+        #[must_use]
+        pub const fn new(evaluation_date: Date, market_data: MarketData) -> Self {
+            Self {
+                evaluation_date,
+                market_data,
+            }
+        }
+
+        /// Returns the fixed market used for pricing and calibration.
+        #[must_use]
+        pub const fn market_data(&self) -> &MarketData {
+            &self.market_data
+        }
     }
 
     impl MarketDataProvider for TestProvider {
@@ -927,15 +992,6 @@ pub mod test_support {
         fn evaluation_date(&self) -> Date {
             self.evaluation_date
         }
-    }
-
-    /// Creates a market provider with tree controls and a benchmark flat curve.
-    #[must_use]
-    pub fn provider(
-        evaluation_date: Date,
-        steps_per_year: usize,
-    ) -> (TestProvider, FlatForwardTermStructure<f64>) {
-        provider_with_method(evaluation_date, steps_per_year, false)
     }
 
     /// Creates a market provider with tree or Fourier controls and a benchmark curve.
@@ -985,29 +1041,17 @@ pub mod test_support {
                 (InstrumentType::SteppedCouponBond, configuration),
             ]));
         (
-            TestProvider {
-                evaluation_date,
-                market_data,
-            },
+            TestProvider::new(evaluation_date, market_data),
             benchmark_curve,
         )
     }
 
-    /// Creates a semiannual USD bullet bond with a zero-spread anchor.
+    /// Builds a semiannual USD bullet bond with prices quoted per 100 of principal.
     ///
     /// # Panics
     /// Panics if the fixture dates or coupon prevent construction of the bond.
     #[must_use]
     pub fn fixed_bond(
-        evaluation_date: Date,
-        maturity_date: Date,
-        coupon: f64,
-    ) -> FixedRateBondTrade<Recorded> {
-        fixed_bond_with_face(evaluation_date, maturity_date, coupon, FACE)
-    }
-
-    /// Builds cashflows for the full face amount with prices quoted per 100 of principal.
-    pub(super) fn fixed_bond_with_face(
         evaluation_date: Date,
         maturity_date: Date,
         coupon: f64,
@@ -1061,17 +1105,90 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
     use super::{test_support::*, BondPricer};
     use crate::prelude::*;
+
+    // A flat discount of one isolates the effect of the bond's spread.
+    // This market supplies dated discounts without an annualization basis.
+    struct DatedDiscounts(Date);
+
+    impl InterestRatesTermStructure<Recorded> for DatedDiscounts {
+        fn reference_date(&self) -> Date {
+            self.0
+        }
+
+        fn discount_factor(&self, _: Date) -> Result<Recorded> {
+            Ok(Recorded::one())
+        }
+
+        fn nodes(&self) -> Option<Vec<(Date, Recorded)>> {
+            None
+        }
+
+        fn day_counter(&self) -> Option<DayCounter> {
+            None
+        }
+
+        fn discount_factor_from_time(&self, _: f64) -> Result<Recorded> {
+            Err(QSError::ValueNotSetErr("Discount time basis".into()))
+        }
+
+        fn forward_rate_from_time(&self, _: f64, _: f64) -> Result<Recorded> {
+            Err(QSError::ValueNotSetErr("Forward time basis".into()))
+        }
+    }
+
+    impl Pillars<Recorded> for DatedDiscounts {
+        fn pillars(&self) -> Option<Vec<(String, &Recorded)>> {
+            None
+        }
+
+        fn pillar_labels(&self) -> Option<Vec<String>> {
+            None
+        }
+
+        fn register_pillars(&mut self) {}
+    }
+
+    impl ADCurveElement for DatedDiscounts {}
+
+    #[test]
+    fn spread_requires_an_explicit_basis_when_curve_only_supplies_dated_discounts() -> Result<()> {
+        let issue = Date::new(2025, 1, 1);
+        let mut elements = ConstructedElementStore::default();
+        elements.discount_curves_mut().insert(
+            MarketIndex::SOFR,
+            DiscountCurveElement::new(
+                MarketIndex::SOFR,
+                Rc::new(RefCell::new(DatedDiscounts(issue))),
+            ),
+        );
+        let provider = TestProvider::new(issue, MarketData::new(HashMap::new(), elements));
+        let trade = fixed_bond(issue, Date::new(2026, 1, 1), 0.0, FACE)
+            .with_pricing_anchor(BondPricingAnchor::ZSpread(0.01));
+        let pricer = fixed_pricer();
+        assert!(matches!(
+            pricer.evaluate(&trade, &[Request::Value], &provider),
+            Err(QSError::ValueNotSetErr(_))
+        ));
+
+        let trade = trade.with_spread_day_counter(DayCounter::Actual360);
+        let price = pricer
+            .evaluate(&trade, &[Request::Value], &provider)?
+            .price()
+            .ok_or_else(|| QSError::ValueNotSetErr("Bond price".into()))?;
+        let expected = FACE * (-0.01_f64 * 365.0 / 360.0).exp();
+        assert!((price - expected).abs() < 1e-10);
+        Ok(())
+    }
 
     #[test]
     fn unsupported_bond_requests_are_ignored_before_validating_scalar_targets() -> Result<()> {
         let date = Date::new(2025, 1, 1);
-        let trade = fixed_bond(date, Date::new(2027, 1, 1), 0.06);
-        let provider = TestProvider {
-            evaluation_date: date,
-            market_data: MarketData::default(),
-        };
+        let trade = fixed_bond(date, Date::new(2027, 1, 1), 0.06, FACE);
+        let provider = TestProvider::new(date, MarketData::default());
         let result = BondPricer::new().evaluate(
             &trade,
             &[Request::OAS, Request::FairRate(0), Request::FairRate(1)],
@@ -1085,9 +1202,9 @@ mod tests {
     fn fixed_bond_rejects_a_trade_amount_that_disagrees_with_redemptions() {
         use crate::xva::makecontigentclaim::IntoContingentClaims;
         let issue = Date::new(2025, 1, 1);
-        let bond = fixed_bond(issue, Date::new(2026, 1, 1), 0.0)
+        let bond = fixed_bond(issue, Date::new(2026, 1, 1), 0.0, FACE)
             .with_pricing_anchor(BondPricingAnchor::DirtyPrice(95.0));
-        let (market, _) = provider(issue, 12);
+        let (market, _) = provider_with_method(issue, 12, false);
         let pricer = fixed_pricer();
         assert!((fixed_value(&pricer, &bond, &market) - 95.0).abs() < 1e-8);
         let mismatch = FixedRateBondTrade::new(
@@ -1109,10 +1226,10 @@ mod tests {
     fn fixed_bond_face_scales_cash_amounts_and_risk_once() -> crate::TestResult {
         let issue = Date::new(2025, 1, 1);
         let maturity = Date::new(2026, 1, 1);
-        let (market, _) = provider(issue, 12);
+        let (market, _) = provider_with_method(issue, 12, false);
         let pricer = fixed_pricer();
         let evaluate = |face| {
-            let trade = fixed_bond_with_face(issue, maturity, 0.06, face)
+            let trade = fixed_bond(issue, maturity, 0.06, face)
                 .with_pricing_anchor(BondPricingAnchor::DirtyPrice(95.0));
             pricer.evaluate(
                 &trade,
@@ -1163,11 +1280,8 @@ mod tests {
     #[test]
     fn bond_accrual_reports_paid_coupon_interest_without_pv_or_capture() -> Result<()> {
         let origin = Date::new(2025, 1, 1);
-        let template = fixed_bond(origin, Date::new(2026, 1, 1), 0.06);
-        let provider = TestProvider {
-            evaluation_date: Date::new(2026, 3, 1),
-            market_data: MarketData::default(),
-        };
+        let template = fixed_bond(origin, Date::new(2026, 1, 1), 0.06, FACE);
+        let provider = TestProvider::new(Date::new(2026, 3, 1), MarketData::default());
         let start = Date::new(2025, 1, 15);
         let end = Date::new(2025, 2, 15);
         Recording::stop();
@@ -1221,10 +1335,7 @@ mod tests {
             0.06,
             vec![CallScheduleEntry::new(Date::new(2026, 1, 1), FACE)],
         );
-        let provider = TestProvider {
-            evaluation_date: origin,
-            market_data: MarketData::default(),
-        };
+        let provider = TestProvider::new(origin, MarketData::default());
         let request = Request::AccruedAmount(Date::new(2026, 2, 1), Date::new(2026, 3, 1));
         let tree = TreeBasedBondPricer::new().evaluate(
             &trade,
@@ -1264,13 +1375,13 @@ mod tests {
         use std::collections::{BTreeMap, HashMap};
         let origin = Date::new(2025, 1, 1);
         let reset = Date::new(2025, 7, 1);
-        let provider = TestProvider {
-            evaluation_date: Date::new(2025, 8, 1),
-            market_data: MarketData::new(
+        let provider = TestProvider::new(
+            Date::new(2025, 8, 1),
+            MarketData::new(
                 HashMap::from([(MarketIndex::EURIBOR3m, BTreeMap::from([(reset, 0.04)]))]),
                 ConstructedElementStore::default(),
             ),
-        };
+        );
         for (cap, rate) in [(None, 0.05), (Some(0.02), 0.02)] {
             let bond = MakeSteppedCouponBond::<Recorded>::default()
                 .with_identifier("COUPON-ACCRUAL".into())
@@ -1286,7 +1397,7 @@ mod tests {
                     0.01,
                     None,
                     cap,
-                )])
+                )?])
                 .build()?;
             let trade = SteppedCouponBondTrade::new(
                 bond,
@@ -1298,7 +1409,7 @@ mod tests {
             let result = TreeBasedBondPricer::new().evaluate(
                 &trade,
                 &[Request::AccruedAmount(
-                    provider.evaluation_date,
+                    provider.evaluation_date(),
                     Date::new(2025, 9, 1),
                 )],
                 &provider,
@@ -1314,13 +1425,13 @@ mod tests {
     #[test]
     fn native_base_currency_changes_value_and_risk_but_preserves_bond_analytics() -> Result<()> {
         let date = Date::new(2025, 1, 1);
-        let trade = fixed_bond(date, Date::new(2030, 1, 1), 0.04);
-        let (provider, _) = provider(date, 12);
-        let mut fx = FxStore::new();
+        let trade = fixed_bond(date, Date::new(2030, 1, 1), 0.04, FACE);
+        let (provider, _) = provider_with_method(date, 12, false);
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(0.9));
         let context = PricingContext::new()
             .with_quote_store(QuoteStore::new(date))
-            .with_constructed_elements(provider.market_data.constructed_elements().clone())
+            .with_constructed_elements(provider.market_data().constructed_elements().clone())
             .with_fx_store(fx);
         let requests = [
             Request::Value,
@@ -1402,8 +1513,8 @@ mod tests {
     #[test]
     fn z_spread_price_anchor_round_trip_duration_and_risk() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (provider, _) = provider(evaluation_date, 48);
-        let trade = fixed_bond(evaluation_date, Date::new(2030, 1, 1), 0.04);
+        let (provider, _) = provider_with_method(evaluation_date, 48, false);
+        let trade = fixed_bond(evaluation_date, Date::new(2030, 1, 1), 0.04, FACE);
         let spread = 0.0125;
         let direct = fixed_pricer();
         let direct_results = direct.evaluate(
@@ -1475,8 +1586,8 @@ mod tests {
         let evaluation = Date::new(2025, 1, 1);
         let settlement = Date::new(2025, 7, 1);
         let maturity = Date::new(2027, 1, 1);
-        let (provider, _) = provider(evaluation, 12);
-        let base = fixed_bond(evaluation, maturity, 0.0);
+        let (provider, _) = provider_with_method(evaluation, 12, false);
+        let base = fixed_bond(evaluation, maturity, 0.0, FACE);
         let long = FixedRateBondTrade::new(
             base.instrument().clone(),
             evaluation,
@@ -1570,7 +1681,7 @@ mod tests {
     #[test]
     fn csa_policy_resolves_collateral_curve_for_foreign_bond() -> Result<()> {
         let date = Date::new(2025, 1, 1);
-        let trade = fixed_bond(date, Date::new(2027, 1, 1), 0.0);
+        let trade = fixed_bond(date, Date::new(2027, 1, 1), 0.0, FACE);
         let mut pricer = BondPricer::new();
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::Other("EUR-COLLATERAL".into()),

@@ -1,9 +1,13 @@
-use quantsupport::prelude::*;
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+//! Market observations and simulation inputs for potential future exposure in USD.
 
+use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
+
+use quantsupport::prelude::*;
+
+/// Reads one market or simulation input from a JSON file.
+///
+/// # Errors
+/// Reports the file path when opening the file or decoding its contents fails.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let file = File::open(path)
         .map_err(|error| QSError::NotFoundErr(format!("{}: {error}", path.display())))?;
@@ -12,7 +16,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 #[derive(serde::Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<CurveConfiguration>,
 }
 
@@ -21,11 +25,15 @@ struct VolSpecs {
     volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
 }
 
+/// Builds the overnight discount curves and volatility surfaces at mid quotes.
+///
+/// # Errors
+/// Propagates missing quotes, invalid market inputs and calibration failures.
 pub fn market(data_dir: &Path) -> Result<(QuoteStore, ConstructedElementStore)> {
     let quotes = QuoteStore::try_from(read_json::<QuoteStoreRecords>(
         &data_dir.join("quotes.json"),
     )?)?;
-    let curves: JsonCurveSpecs = read_json(&data_dir.join("curve_specs.json"))?;
+    let curves: JSONCurveSpecs = read_json(&data_dir.join("curve_specs.json"))?;
     let volatilities: VolSpecs = read_json(&data_dir.join("vol_specs.json"))?;
     let mut store = ConstructedElementStore::default();
 
@@ -51,6 +59,10 @@ struct FixingRecord {
     rate: f64,
 }
 
+/// Loads the historical benchmark rates for coupons fixed before valuation.
+///
+/// # Errors
+/// Returns an error if the fixing history cannot be read or decoded.
 pub fn load_fixings(path: &Path) -> Result<FixingStore> {
     let history: HashMap<MarketIndex, Vec<FixingRecord>> = read_json(path)?;
     let mut store = FixingStore::default();
@@ -62,33 +74,49 @@ pub fn load_fixings(path: &Path) -> Result<FixingStore> {
     Ok(store)
 }
 
-/// A rate model entry in `models.json`.
+/// Interest rate dynamics assigned to one discount curve.
 #[derive(serde::Deserialize)]
 struct RateModelSpec {
-    pub market_index: MarketIndex,
-    pub model: ModelConfiguration,
+    market_index: MarketIndex,
+    model: ModelConfiguration,
 }
 
-/// An FX model entry in `models.json`.
+/// Lognormal FX dynamics and spot in USD per unit of foreign currency.
 #[derive(serde::Deserialize)]
-struct FxModelSpec {
-    pub currency: Currency,
-    pub parameter_source: LognormalParameterSource,
-    pub spot: f64,
-    pub rho: f64,
+struct FXModelSpec {
+    currency: Currency,
+    parameter_source: LognormalParameterSource,
+    spot: f64,
+    rho: f64,
 }
 
-/// LGM market-model configuration loaded from `models.json`.
+/// Linear Gaussian Markov (LGM) rate models and FX dynamics used for the exposure paths.
+/// The path count and random seed apply to all currencies in the portfolio.
 #[derive(serde::Deserialize)]
-pub struct LgmMarketConfig {
-    pub n_paths: usize,
-    pub seed: u64,
+pub struct LGMMarketConfig {
+    n_paths: usize,
+    seed: u64,
     rate_models: Vec<RateModelSpec>,
-    fx_models: Vec<FxModelSpec>,
+    fx_models: Vec<FXModelSpec>,
 }
 
-impl LgmMarketConfig {
-    /// Returns the model configuration registered under `index`.
+impl LGMMarketConfig {
+    /// Number of market paths used to estimate potential future exposure.
+    #[must_use]
+    pub const fn n_paths(&self) -> usize {
+        self.n_paths
+    }
+
+    /// Random seed shared by the simulated interest rates and exchange rates.
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Returns the rate dynamics for a discount curve.
+    ///
+    /// # Errors
+    /// Returns an error when the requested index has no model in the configuration.
     pub fn rate_model(
         &self,
         index: &MarketIndex,
@@ -101,7 +129,11 @@ impl LgmMarketConfig {
         Ok(&spec.model)
     }
 
-    /// Returns (fx_vol, spot, rho) for the FX model of `currency`.
+    /// Returns annual lognormal volatility, USD per unit of foreign currency
+    /// and the model correlation parameter for the requested exchange rate.
+    ///
+    /// # Errors
+    /// Rejects missing FX models and missing or invalid fixed volatility inputs.
     pub fn fx_params(
         &self,
         currency: Currency,
@@ -115,6 +147,6 @@ impl LgmMarketConfig {
             return Err("The PFE FX model requires fixed lognormal parameters".into());
         };
         parameters.validate()?;
-        Ok((parameters.volatility, spec.spot, spec.rho))
+        Ok((parameters.volatility(), spec.spot, spec.rho))
     }
 }

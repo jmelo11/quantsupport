@@ -1,4 +1,4 @@
-"""Measure existing XvaEngine.run across old/new branches, including preparation and quote refresh."""
+"""Measure existing XVAEngine.run across old/new branches, including preparation and quote refresh."""
 
 import argparse
 import hashlib

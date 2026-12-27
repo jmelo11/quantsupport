@@ -18,7 +18,7 @@ use crate::{
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -26,7 +26,7 @@ use crate::{
         request::{HandleFairRate, HandleSensitivities, HandleValue, Request},
         trade::Trade,
     },
-    instruments::credit::creditdefaultswap::CdsTrade,
+    instruments::credit::creditdefaultswap::CDSTrade,
     time::{date::Date, schedule::MakeSchedule},
     utils::errors::{QSError, Result},
 };
@@ -34,12 +34,12 @@ use std::collections::HashSet;
 
 /// Prices a credit default swap using survival probabilities from a
 /// bootstrapped credit curve.
-pub struct CdsPricer {
+pub struct CDSPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
-impl CdsPricer {
-    /// Creates a new [`CdsPricer`].
+impl CDSPricer {
+    /// Creates a new [`CDSPricer`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -48,7 +48,7 @@ impl CdsPricer {
     }
 }
 
-impl Default for CdsPricer {
+impl Default for CDSPricer {
     fn default() -> Self {
         Self::new()
     }
@@ -56,12 +56,12 @@ impl Default for CdsPricer {
 
 /// State for CDS pricing.
 #[derive(Default)]
-struct CdsState {
+struct CDSState {
     value: Option<Recorded>,
     market_data: Option<MarketData>,
 }
 
-impl PricerState for CdsState {
+impl PricerState for CDSState {
     fn get_market_data_reponse(&self) -> Option<&MarketData> {
         self.market_data.as_ref()
     }
@@ -71,11 +71,11 @@ impl PricerState for CdsState {
     }
 }
 
-impl CdsPricer {
+impl CDSPricer {
     /// Selects the policy discount curve or the CDS contract discount index.
     fn resolve_discount_index(
         &self,
-        trade: &CdsTrade,
+        trade: &CDSTrade,
     ) -> Result<crate::indices::marketindex::MarketIndex> {
         let cds = trade.instrument();
         self.discount_policy.as_ref().map_or_else(
@@ -86,7 +86,7 @@ impl CdsPricer {
 
     /// Computes the premium annuity (risky PV01 including accrual-on-default,
     /// per unit spread) and protection leg PV (per unit notional) as AD values.
-    fn legs(&self, trade: &CdsTrade, state: &CdsState) -> Result<(Recorded, Recorded)> {
+    fn legs(&self, trade: &CDSTrade, state: &CDSState) -> Result<(Recorded, Recorded)> {
         let cds = trade.instrument();
         let discount_index = self.resolve_discount_index(trade)?;
         let discount_curve = state.get_discount_curve_element(&discount_index)?;
@@ -127,8 +127,8 @@ impl CdsPricer {
     }
 }
 
-impl HandleValue<CdsTrade, CdsState> for CdsPricer {
-    fn handle_value(&self, trade: &CdsTrade, state: &mut CdsState) -> Result<f64> {
+impl HandleValue<CDSTrade, CDSState> for CDSPricer {
+    fn handle_value(&self, trade: &CDSTrade, state: &mut CDSState) -> Result<f64> {
         let cds = trade.instrument();
 
         Recording::start();
@@ -156,11 +156,11 @@ impl HandleValue<CdsTrade, CdsState> for CdsPricer {
     }
 }
 
-impl HandleFairRate<CdsTrade, CdsState> for CdsPricer {
+impl HandleFairRate<CDSTrade, CDSState> for CDSPricer {
     fn handle_fair_rate(
         &self,
-        trade: &CdsTrade,
-        state: &mut CdsState,
+        trade: &CDSTrade,
+        state: &mut CDSState,
         target: usize,
     ) -> Result<f64> {
         if target != 0 {
@@ -184,11 +184,11 @@ impl HandleFairRate<CdsTrade, CdsState> for CdsPricer {
     }
 }
 
-impl HandleSensitivities<CdsTrade, CdsState> for CdsPricer {
+impl HandleSensitivities<CDSTrade, CDSState> for CDSPricer {
     fn handle_sensitivities(
         &self,
-        trade: &CdsTrade,
-        state: &mut CdsState,
+        trade: &CDSTrade,
+        state: &mut CDSState,
     ) -> Result<SensitivityMap> {
         let value = if let Some(v) = state.value {
             v
@@ -243,13 +243,13 @@ impl HandleSensitivities<CdsTrade, CdsState> for CdsPricer {
     }
 }
 
-impl Pricer for CdsPricer {
-    type Item = CdsTrade;
+impl Pricer for CDSPricer {
+    type Item = CDSTrade;
     type Policy = dyn DiscountPolicy;
 
     fn evaluate(
         &self,
-        trade: &CdsTrade,
+        trade: &CDSTrade,
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
@@ -279,7 +279,7 @@ impl Pricer for CdsPricer {
             .ok_or_else(|| QSError::InvalidValueErr("Missing market data request".into()))?;
 
         let mut results = EvaluationResults::new(eval_date, identifier);
-        let mut state = CdsState {
+        let mut state = CDSState {
             value: None,
             market_data: Some(ctx.handle_request(&md_request)?),
         };
@@ -305,7 +305,7 @@ impl Pricer for CdsPricer {
         Ok(results)
     }
 
-    fn market_data_request(&self, trade: &CdsTrade) -> Option<MarketDataRequest> {
+    fn market_data_request(&self, trade: &CDSTrade) -> Option<MarketDataRequest> {
         let cds = trade.instrument();
         let mut elements = vec![
             ConstructedElementRequest::DiscountCurve {
@@ -331,7 +331,7 @@ impl Pricer for CdsPricer {
 
         let mut request = MarketDataRequest::default().with_constructed_elements_request(elements);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -430,7 +430,7 @@ mod tests {
         recovery: f64,
         side: Side,
         notional: f64,
-    ) -> Result<CdsTrade> {
+    ) -> Result<CDSTrade> {
         let cds = CreditDefaultSwap::new(
             format!("CDS_CORPORATE-A_{years}Y"),
             MarketIndex::Credit("CORPORATE-A".to_string()),
@@ -443,14 +443,14 @@ mod tests {
             Frequency::Quarterly,
             DC,
         )?;
-        Ok(CdsTrade::new(cds, ref_date, notional, side))
+        Ok(CDSTrade::new(cds, ref_date, notional, side))
     }
 
     #[test]
     fn repeated_credit_risk_does_not_repeat_the_reverse_pass() -> Result<()> {
         let date = Date::new(2025, 1, 2);
         let provider = flat_provider(date, 0.03, 0.05)?;
-        let pricer = CdsPricer::new();
+        let pricer = CDSPricer::new();
         let risk = |notional, requests: &[Request]| -> Result<Vec<f64>> {
             let trade = make_trade(date, 5, 0.02, 0.4, Side::LongReceive, notional)?;
             let result = pricer.evaluate(&trade, requests, &provider)?;
@@ -503,7 +503,7 @@ mod tests {
             Side::LongReceive,
             notional,
         )?;
-        let results = CdsPricer::new().evaluate(
+        let results = CDSPricer::new().evaluate(
             &trade,
             &[Request::Value, Request::FairRate(0)],
             &provider,
@@ -538,7 +538,7 @@ mod tests {
             Side::PayShort,
             notional,
         )?;
-        let seller_value = CdsPricer::new().evaluate(&seller, &[Request::Value], &provider)?;
+        let seller_value = CDSPricer::new().evaluate(&seller, &[Request::Value], &provider)?;
         assert!((price + seller_value.price().ok_or("missing price")?).abs() < 1e-8);
         Ok(())
     }
@@ -561,8 +561,8 @@ mod tests {
             Frequency::Quarterly,
             DC,
         )?;
-        let trade = CdsTrade::new(contract, trade_date, notional, Side::LongReceive);
-        let price = CdsPricer::new()
+        let trade = CDSTrade::new(contract, trade_date, notional, Side::LongReceive);
+        let price = CDSPricer::new()
             .evaluate(&trade, &[Request::Value], &provider)?
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("missing CDS price".into()))?;
@@ -586,7 +586,7 @@ mod tests {
         let (discount_rate, notional, spread) = (0.03, 1_000_000.0, 0.01);
         let provider = flat_provider(ref_date, discount_rate, 0.0)?;
         let trade = make_trade(ref_date, 5, spread, 0.4, Side::LongReceive, notional)?;
-        let results = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
+        let results = CDSPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
         let price = results
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;
@@ -618,7 +618,7 @@ mod tests {
         let (notional, recovery) = (1_000_000.0, 0.4);
         let provider = flat_provider(ref_date, 0.03, 50.0)?;
         let trade = make_trade(ref_date, 5, 0.01, recovery, Side::LongReceive, notional)?;
-        let results = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
+        let results = CDSPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
         let price = results
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;
@@ -637,7 +637,7 @@ mod tests {
         let ref_date = Date::new(2025, 1, 2);
         let provider = flat_provider(ref_date, 0.03, 0.05)?;
         let trade = make_trade(ref_date, 5, 0.0, 0.999_999, Side::LongReceive, 1_000_000.0)?;
-        let results = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
+        let results = CDSPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
         let price = results
             .price()
             .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;
@@ -656,7 +656,7 @@ mod tests {
         for hazard_rate in [0.001, 0.01, 0.05, 0.10, 0.25] {
             let provider = flat_provider(ref_date, 0.03, hazard_rate)?;
             let trade = make_trade(ref_date, 5, 0.02, 0.4, Side::LongReceive, 1_000_000.0)?;
-            let price = CdsPricer::new()
+            let price = CDSPricer::new()
                 .evaluate(&trade, &[Request::Value], &provider)?
                 .price()
                 .ok_or_else(|| QSError::UnexpectedErr("missing price".into()))?;

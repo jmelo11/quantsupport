@@ -281,7 +281,7 @@ mod tests {
             coupon.accrual_start_date(),
             coupon.accrual_end_date(),
             coupon.payment_date(),
-        ));
+        )?);
         floating_leg.cashflows_mut()[0] = regular_coupon;
         assert!(OvernightIndexSwap::new(
             "INVALID_OIS".into(),

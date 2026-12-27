@@ -394,7 +394,7 @@ mod tests {
         let cache = Mutex::new(HashMap::new());
         let graph = Graph::trace(&[2.0], |x| x[0] * x[0])?;
         assert!(shared_native_in(&cache, &graph, &[], 1, || {
-            Err(CompileError::Jit("injected compilation failure".into()))
+            Err(CompileError::JIT("injected compilation failure".into()))
         })
         .is_err());
         let kernel = shared_native_in(&cache, &graph, &[], 1, || {

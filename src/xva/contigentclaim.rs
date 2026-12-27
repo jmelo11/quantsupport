@@ -16,7 +16,7 @@ use crate::{
         collateral::Discountable,
         instrument::AssetClass,
         marketdatahandling::{
-            forwardraterequest::ForwardRateRequest, fxrequest::FxRequest,
+            forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
             pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
         },
         trade::Side,
@@ -72,7 +72,7 @@ pub struct ContingentClaim {
 }
 
 /// Either all of the coupon is fixed or only its remaining interval is projected.
-pub(crate) enum Fixing {
+enum Fixing {
     Realized(f64),
     Partial {
         details: PartialFixing,
@@ -84,9 +84,23 @@ pub(crate) enum Fixing {
 /// reference date: the realized portion is locked in, the rest is forecast.
 pub struct PartialFixing {
     /// Compound accrual factor for the realized portion: `P₀(start)/P₀(ref_date)`.
-    pub realized_accrual_factor: f64,
+    realized_accrual_factor: f64,
     /// Original accrual start date (before adjustment to `ref_date`).
-    pub original_accrual_start: Date,
+    original_accrual_start: Date,
+}
+
+impl PartialFixing {
+    /// Returns the compound factor earned over the observed part of the coupon.
+    #[must_use]
+    pub const fn realized_accrual_factor(&self) -> f64 {
+        self.realized_accrual_factor
+    }
+
+    /// Returns the contractual start before the forecast interval was shortened.
+    #[must_use]
+    pub const fn original_accrual_start(&self) -> Date {
+        self.original_accrual_start
+    }
 }
 
 impl ContingentClaim {
@@ -214,8 +228,9 @@ impl ContingentClaim {
         self.idx = Some(idx);
     }
 
-    /// Discards the previous response binding and any history-dependent fixing.
-    pub(crate) const fn reset_preparation(&mut self) {
+    /// Discards the previous response binding and any historical fixing.
+    /// Explicit fixings supplied by the caller remain in effect.
+    pub const fn reset_preparation(&mut self) {
         self.idx = None;
         if self.fixing_from_history {
             self.fixing = None;
@@ -223,10 +238,29 @@ impl ContingentClaim {
         }
     }
 
-    /// Retains an explicit caller-supplied fixing in preference to history.
-    pub(crate) const fn set_historical_fixing(&mut self, fixing: Fixing) {
+    /// Applies a historical annual rate when the coupon has no fixing.
+    /// The next preparation discards this observation.
+    pub const fn apply_historical_rate(&mut self, rate: f64) {
         if self.fixing.is_none() {
-            self.fixing = Some(fixing);
+            self.set_realized_fixing(rate);
+            self.fixing_from_history = true;
+        }
+    }
+
+    /// Applies the observed compound factor up to `forecast_start` when the
+    /// coupon has no fixing. The next preparation discards this observation.
+    pub const fn apply_historical_accrual(
+        &mut self,
+        realized_accrual_factor: f64,
+        original_accrual_start: Date,
+        forecast_start: Date,
+    ) {
+        if self.fixing.is_none() {
+            self.set_partial_fixing(
+                realized_accrual_factor,
+                original_accrual_start,
+                forecast_start,
+            );
             self.fixing_from_history = true;
         }
     }
@@ -273,8 +307,10 @@ impl ContingentClaim {
         }
     }
 
-    /// First date of the remaining projection, for both request and binding identity.
-    pub(crate) const fn forecast_start(&self) -> Option<Date> {
+    /// Returns the first date of the remaining projection for a partially
+    /// fixed coupon, or the contractual accrual start otherwise.
+    #[must_use]
+    pub const fn forecast_start(&self) -> Option<Date> {
         match &self.fixing {
             Some(Fixing::Partial { forecast_start, .. }) => Some(*forecast_start),
             _ => self.accrual_start,
@@ -288,95 +324,43 @@ impl ContingentClaim {
     /// currencies, forward rates, spot observations, or path-dependent observations.
     #[must_use]
     pub fn simulation_request(&self) -> SimulationRequest {
-        let fx_request = Some(self.foreign_currency.map_or_else(
-            || FxRequest::single(self.currency),
-            |quote| FxRequest::pair(self.currency, quote),
-        ));
-
-        match &self.evaluation_strategy {
-            ClaimEvaluationStrategy::Deterministic { .. }
-            | ClaimEvaluationStrategy::Scripted { .. } => SimulationRequest {
-                expiration_date: None,
-                discount_request: None,
-                forward_rate_request: None,
-                fx_request,
-                spot_request: None,
-                path_dependent_request: None,
-            },
-
-            ClaimEvaluationStrategy::LinearRate { .. }
-            | ClaimEvaluationStrategy::NonLinearRate { .. } => {
-                // If the fixing is fully realized, no forward rate simulation needed.
-                let forward_request = if self.realized_fixing().is_some() {
-                    None
-                } else {
-                    let forward_index = self.index.clone();
-                    let fixing_date = self.fixing_date.unwrap_or(self.payment_date);
-                    forward_index.map(|idx| {
-                        ForwardRateRequest::new(idx, fixing_date)
-                            .with_start_date(self.forecast_start().unwrap_or(fixing_date))
-                            .with_end_date(self.accrual_end.unwrap_or(self.payment_date))
-                    })
-                };
-
-                SimulationRequest {
-                    expiration_date: None,
-                    discount_request: None,
-                    forward_rate_request: forward_request,
-                    fx_request,
-                    spot_request: None,
-                    path_dependent_request: None,
-                }
+        let fx_request = self.foreign_currency.map_or_else(
+            || FXRequest::single(self.currency),
+            |quote| FXRequest::pair(self.currency, quote),
+        );
+        let request = match (&self.evaluation_strategy, &self.index) {
+            (
+                ClaimEvaluationStrategy::LinearRate { .. }
+                | ClaimEvaluationStrategy::NonLinearRate { .. },
+                Some(index),
+            ) if self.realized_fixing().is_none() => {
+                let fixing_date = self.fixing_date.unwrap_or(self.payment_date);
+                let forward = ForwardRateRequest::new(index.clone(), fixing_date)
+                    .with_start_date(self.forecast_start().unwrap_or(fixing_date))
+                    .with_end_date(self.accrual_end.unwrap_or(self.payment_date));
+                SimulationRequest::default().with_forward_rate_request(forward)
             }
-
-            ClaimEvaluationStrategy::SpotPayoff {
-                observation_date, ..
-            } => {
-                let spot_request = self
-                    .index
-                    .clone()
-                    .map(|idx| SpotRequest::new(idx, *observation_date));
-
-                SimulationRequest {
-                    expiration_date: None,
-                    discount_request: None,
-                    forward_rate_request: None,
-                    fx_request,
-                    spot_request,
-                    path_dependent_request: None,
-                }
+            (
+                ClaimEvaluationStrategy::SpotPayoff {
+                    observation_date, ..
+                },
+                Some(index),
+            ) => SimulationRequest::default()
+                .with_spot_request(SpotRequest::new(index.clone(), *observation_date)),
+            (
+                ClaimEvaluationStrategy::PathDependent {
+                    observation_dates, ..
+                },
+                Some(index),
+            ) => SimulationRequest::default().with_path_dependent_request(
+                PathDependentRequest::new(observation_dates.clone(), index.clone()),
+            ),
+            (ClaimEvaluationStrategy::ExerciseContingent { inner, .. }, _) => {
+                inner.simulation_request()
             }
-
-            ClaimEvaluationStrategy::PathDependent {
-                observation_dates, ..
-            } => {
-                let path_request = self
-                    .index
-                    .clone()
-                    .map(|idx| PathDependentRequest::new(observation_dates.clone(), idx));
-
-                SimulationRequest {
-                    expiration_date: None,
-                    discount_request: None,
-                    forward_rate_request: None,
-                    fx_request,
-                    spot_request: None,
-                    path_dependent_request: path_request,
-                }
-            }
-
-            ClaimEvaluationStrategy::ExerciseContingent { inner, .. } => {
-                let inner_request = inner.simulation_request();
-                SimulationRequest {
-                    expiration_date: None,
-                    discount_request: None,
-                    forward_rate_request: inner_request.forward_rate_request,
-                    fx_request,
-                    spot_request: inner_request.spot_request,
-                    path_dependent_request: inner_request.path_dependent_request,
-                }
-            }
-        }
+            _ => SimulationRequest::default(),
+        };
+        request.with_fx_request(fx_request)
     }
 
     /// Builds the complete response block needed to evaluate this claim.
@@ -407,7 +391,7 @@ impl ContingentClaim {
         }
 
         let forward = response
-            .forward_rates
+            .forward_rates()
             .ok_or_else(|| self.missing_observation("forward rate"))?;
         let Some(partial) = self.partial_fixing() else {
             return Ok((forward.add_val(T::scalar(spread)), remaining_fraction));
@@ -427,8 +411,21 @@ impl ContingentClaim {
         ))
     }
 
-    /// Rejects exercise metadata until an exercise policy supplies the decision.
-    pub(crate) fn unsupported_exercise(&self) -> QSError {
+    /// Checks that the claim's payoff can be simulated without an exercise decision.
+    ///
+    /// # Errors
+    /// Returns an error for exercise-contingent claims, which require an exercise policy.
+    pub fn validate_for_simulation(&self) -> Result<()> {
+        if matches!(
+            self.evaluation_strategy,
+            ClaimEvaluationStrategy::ExerciseContingent { .. }
+        ) {
+            return Err(self.unsupported_exercise());
+        }
+        Ok(())
+    }
+
+    fn unsupported_exercise(&self) -> QSError {
         QSError::NotImplementedErr(format!(
             "exercise policy required for contingent claim '{}'",
             self.trade_id
@@ -438,9 +435,9 @@ impl ContingentClaim {
     /// Applies discount, FX, direction and notional once to a unit payoff.
     fn payment_value<T: Scalar>(&self, raw: T, response: &SimulationResponse<T>) -> Result<T> {
         let discount = response
-            .discounts
+            .discounts()
             .ok_or_else(|| self.missing_observation("discount factor"))?;
-        let fx = match response.fx_rates {
+        let fx = match response.fx_rates() {
             Some(rate) => rate,
             // Stand-alone, single-currency valuation can stay in payment currency.
             None if self.idx.is_none() && self.foreign_currency.is_none() => T::one(),
@@ -483,13 +480,13 @@ impl ContingentClaim {
             }
             ClaimEvaluationStrategy::SpotPayoff { payoff_ops, .. } => {
                 let spot = response
-                    .spots
+                    .spots()
                     .ok_or_else(|| self.missing_observation("spot"))?;
                 payoff_ops.eval(spot)?
             }
             ClaimEvaluationStrategy::PathDependent { payoff_ops, .. } => {
                 let observation = response
-                    .path_dependent_observations
+                    .path_dependent_observations()
                     .ok_or_else(|| self.missing_observation("path observation"))?;
                 payoff_ops.eval(observation)?
             }
@@ -563,9 +560,18 @@ impl Discountable for ContingentClaim {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::instruments::cashflows::payoffops::PayoffOps;
-    use crate::xva::claimevaluationstrategy::PathAggregator;
+    use super::ContingentClaim;
+    use crate::{
+        core::trade::Side,
+        currencies::currency::Currency,
+        instruments::cashflows::payoffops::PayoffOps,
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+        xva::{
+            claimevaluationstrategy::{ClaimEvaluationStrategy, PathAggregator},
+            visitors::marketmodel::SimulationResponse,
+        },
+    };
 
     fn payment(strategy: ClaimEvaluationStrategy, side: Side) -> ContingentClaim {
         ContingentClaim::new(
@@ -585,6 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn preparation_discards_history_and_preserves_explicit_fixings() {
+        let start = Date::new(2025, 1, 1);
+        let mut coupon = payment(
+            ClaimEvaluationStrategy::LinearRate {
+                day_counter: DayCounter::Actual360,
+                spread: 0.0,
+            },
+            Side::LongReceive,
+        );
+        coupon.apply_historical_accrual(1.002, start, start + 30);
+        assert_eq!(coupon.forecast_start(), Some(start + 30));
+        coupon.set_idx(2);
+        coupon.reset_preparation();
+        assert_eq!(coupon.idx(), None);
+        assert_eq!(coupon.forecast_start(), Some(start));
+
+        coupon.apply_historical_rate(0.0);
+        assert_eq!(coupon.realized_fixing(), Some(0.0));
+        coupon.reset_preparation();
+        assert_eq!(coupon.realized_fixing(), None);
+
+        coupon.set_realized_fixing(0.03);
+        coupon.apply_historical_rate(0.04);
+        coupon.apply_historical_accrual(1.002, start, start + 30);
+        coupon.reset_preparation();
+        assert_eq!(coupon.realized_fixing(), Some(0.03));
+    }
+
+    #[test]
     fn exercise_needs_a_decision_before_valuing_the_child() -> Result<()> {
         for side in [Side::LongReceive, Side::PayShort] {
             for conversion in [1.0, 1.2] {
@@ -592,11 +627,9 @@ mod tests {
                     ClaimEvaluationStrategy::Deterministic { amount: 100.0 },
                     side,
                 );
-                let response = SimulationResponse {
-                    discounts: Some(0.95),
-                    fx_rates: Some(conversion),
-                    ..SimulationResponse::default()
-                };
+                let mut response = SimulationResponse::new();
+                response.set_discounts(Some(0.95));
+                response.set_fx_rates(Some(conversion));
                 assert!(
                     f64::mul_add(95.0 * conversion, -side.sign(), child.evaluate(&response)?).abs()
                         < 1e-12
@@ -610,6 +643,10 @@ mod tests {
                     side,
                 );
                 assert!(matches!(
+                    wrapper.validate_for_simulation(),
+                    Err(QSError::NotImplementedErr(_))
+                ));
+                assert!(matches!(
                     wrapper.evaluate(&response),
                     Err(QSError::NotImplementedErr(_))
                 ));
@@ -620,28 +657,20 @@ mod tests {
 
     #[test]
     fn unit_discount_and_zero_observations_must_be_explicit() -> Result<()> {
-        let payment_terms = SimulationResponse {
-            discounts: Some(1.0),
-            fx_rates: Some(1.0),
-            ..SimulationResponse::<f64>::default()
-        };
+        let mut payment_terms = SimulationResponse::<f64>::new();
+        payment_terms.set_discounts(Some(1.0));
+        payment_terms.set_fx_rates(Some(1.0));
         let mut fixed = payment(
             ClaimEvaluationStrategy::Deterministic { amount: 100.0 },
             Side::LongReceive,
         );
         assert!((fixed.evaluate(&payment_terms)? - 100.0).abs() < 1e-12);
-        assert!(fixed
-            .evaluate(&SimulationResponse {
-                discounts: None,
-                fx_rates: Some(1.0),
-                ..SimulationResponse::<f64>::default()
-            })
-            .is_err());
+        let mut missing_discount = SimulationResponse::<f64>::new();
+        missing_discount.set_fx_rates(Some(1.0));
+        assert!(fixed.evaluate(&missing_discount).is_err());
 
-        let domestic = SimulationResponse {
-            discounts: Some(0.95),
-            ..SimulationResponse::<f64>::default()
-        };
+        let mut domestic = SimulationResponse::<f64>::new();
+        domestic.set_discounts(Some(0.95));
         assert!((fixed.evaluate(&domestic)? - 95.0).abs() < 1e-12);
         fixed.set_idx(0);
         assert!(fixed.evaluate(&domestic).is_err());
@@ -674,12 +703,12 @@ mod tests {
                 claim.evaluate(&payment_terms),
                 Err(QSError::EvaluationErr(_))
             ));
-            let observed_zero = SimulationResponse {
-                forward_rates: Some(0.0),
-                spots: Some(0.0),
-                path_dependent_observations: Some(0.0),
-                ..payment_terms
-            };
+            let mut observed_zero = SimulationResponse::<f64>::new();
+            observed_zero.set_discounts(Some(1.0));
+            observed_zero.set_fx_rates(Some(1.0));
+            observed_zero.set_forward_rates(Some(0.0));
+            observed_zero.set_spots(Some(0.0));
+            observed_zero.set_path_dependent_observations(Some(0.0));
             assert!(claim.evaluate(&observed_zero)?.abs() < f64::EPSILON);
         }
         Ok(())

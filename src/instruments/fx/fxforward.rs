@@ -5,7 +5,7 @@ use crate::{
         trade::{Side, Trade},
     },
     currencies::currency::Currency,
-    indices::fxpair::FxPair,
+    indices::fxpair::FXPair,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::Result,
     xva::{
@@ -14,9 +14,9 @@ use crate::{
     },
 };
 
-/// Settlement convention for an [`FxForward`].
+/// Settlement convention for an [`FXForward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FxForwardSettlement {
+pub enum FXForwardSettlement {
     /// Physical delivery of the two currencies on the delivery date.
     Deliverable,
     /// Cash settlement against a fixing observed before settlement.
@@ -28,13 +28,13 @@ pub enum FxForwardSettlement {
     },
 }
 
-/// An [`FxForward`] represents a contract to exchange a notional amount of one currency
+/// An [`FXForward`] represents a contract to exchange a notional amount of one currency
 /// for another on a specified delivery date.
 ///
 /// The contract can be quoted either as an outright forward price or as forward points,
 /// and can settle physically or as a non-deliverable forward (NDF).
 #[derive(Debug, Clone)]
-pub struct FxForward {
+pub struct FXForward {
     identifier: String,
     delivery_date: Date,
     forward_price: Option<f64>,
@@ -42,11 +42,11 @@ pub struct FxForward {
     base_currency: Currency,
     quote_currency: Currency,
     day_counter: DayCounter,
-    settlement: FxForwardSettlement,
+    settlement: FXForwardSettlement,
 }
 
-impl FxForward {
-    /// Creates a new [`FxForward`].
+impl FXForward {
+    /// Creates a new [`FXForward`].
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -57,7 +57,7 @@ impl FxForward {
         base_currency: Currency,
         quote_currency: Currency,
         day_counter: DayCounter,
-        settlement: FxForwardSettlement,
+        settlement: FXForwardSettlement,
     ) -> Self {
         Self {
             identifier,
@@ -103,7 +103,7 @@ impl FxForward {
 
     /// Returns the settlement convention.
     #[must_use]
-    pub const fn settlement(&self) -> FxForwardSettlement {
+    pub const fn settlement(&self) -> FXForwardSettlement {
         self.settlement
     }
 
@@ -111,8 +111,8 @@ impl FxForward {
     #[must_use]
     pub const fn is_deliverable(&self) -> bool {
         match self.settlement {
-            FxForwardSettlement::Deliverable => true,
-            FxForwardSettlement::NonDeliverable { .. } => false,
+            FXForwardSettlement::Deliverable => true,
+            FXForwardSettlement::NonDeliverable { .. } => false,
         }
     }
 
@@ -126,8 +126,8 @@ impl FxForward {
     #[must_use]
     pub const fn fixing_date(&self) -> Option<Date> {
         match self.settlement {
-            FxForwardSettlement::Deliverable => None,
-            FxForwardSettlement::NonDeliverable { fixing_date, .. } => Some(fixing_date),
+            FXForwardSettlement::Deliverable => None,
+            FXForwardSettlement::NonDeliverable { fixing_date, .. } => Some(fixing_date),
         }
     }
 
@@ -135,8 +135,8 @@ impl FxForward {
     #[must_use]
     pub const fn settlement_currency(&self) -> Option<Currency> {
         match self.settlement {
-            FxForwardSettlement::Deliverable => None,
-            FxForwardSettlement::NonDeliverable {
+            FXForwardSettlement::Deliverable => None,
+            FXForwardSettlement::NonDeliverable {
                 settlement_currency,
                 ..
             } => Some(settlement_currency),
@@ -161,46 +161,46 @@ impl FxForward {
         &self.day_counter
     }
 
-    /// Returns an [`FxPair`] derived from base/quote currencies.
+    /// Returns an [`FXPair`] derived from base/quote currencies.
     ///
     /// # Errors
     /// Returns an error if base and quote currencies are the same (should never
     /// happen for a well-formed forward).
-    pub fn pair(&self) -> Result<FxPair> {
-        FxPair::new(self.base_currency, self.quote_currency)
+    pub fn pair(&self) -> Result<FXPair> {
+        FXPair::new(self.base_currency, self.quote_currency)
     }
 }
 
-impl Instrument for FxForward {
+impl Instrument for FXForward {
     fn identifier(&self) -> String {
         self.identifier.clone()
     }
 }
 
-impl Discountable for FxForward {
+impl Discountable for FXForward {
     fn currency(&self) -> Currency {
         self.quote_currency
     }
 
     fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
+        AssetClass::FX
     }
 }
 
 /// Represents a trade of an FX forward.
-pub struct FxForwardTrade {
-    instrument: FxForward,
+pub struct FXForwardTrade {
+    instrument: FXForward,
     trade_date: Date,
     notional: f64,
     side: Side,
 }
 
-impl FxForwardTrade {
-    /// Creates a new [`FxForwardTrade`].
+impl FXForwardTrade {
+    /// Creates a new [`FXForwardTrade`].
     ///
     /// `notional` is in base-currency terms.
     #[must_use]
-    pub const fn new(instrument: FxForward, trade_date: Date, notional: f64, side: Side) -> Self {
+    pub const fn new(instrument: FXForward, trade_date: Date, notional: f64, side: Side) -> Self {
         Self {
             instrument,
             trade_date,
@@ -216,8 +216,8 @@ impl FxForwardTrade {
     }
 }
 
-impl Trade<FxForward> for FxForwardTrade {
-    fn instrument(&self) -> &FxForward {
+impl Trade<FXForward> for FXForwardTrade {
+    fn instrument(&self) -> &FXForward {
         &self.instrument
     }
 
@@ -230,7 +230,7 @@ impl Trade<FxForward> for FxForwardTrade {
     }
 }
 
-impl FxForwardTrade {
+impl FXForwardTrade {
     /// Decomposes the FX forward trade into contingent claims.
     ///
     /// A deliverable FX forward produces two deterministic claims:

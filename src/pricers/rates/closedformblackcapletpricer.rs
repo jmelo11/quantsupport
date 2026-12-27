@@ -56,6 +56,7 @@ use crate::{
 /// let request = ClosedFormBlackCapletPricer::new().market_data_request(&trade).unwrap();
 /// assert_eq!(request.constructed_elements_request().unwrap().len(), 2);
 /// ```
+#[derive(Default)]
 pub struct ClosedFormBlackCapletPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
@@ -63,69 +64,61 @@ pub struct ClosedFormBlackCapletPricer {
 impl ClosedFormBlackCapletPricer {
     /// Creates a new [`ClosedFormBlackCapletPricer`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             discount_policy: None,
         }
     }
 }
 
-impl Default for ClosedFormBlackCapletPricer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub(super) fn black_value(
-    inputs: &OptionletInputs<'_>,
-    market: &OptionletMarket,
-) -> Result<Recorded> {
-    let fixing_date = inputs.coupon.fixing_date();
-    let time_to_fixing = inputs
-        .index_day_counter
-        .year_fraction(market.today, fixing_date);
-    if time_to_fixing <= 0.0 {
-        return inputs.intrinsic_value(market);
-    }
-    if !inputs.rate.value().is_finite()
-        || inputs.rate.value() < 0.0
-        || !inputs.strike.is_finite()
-        || inputs.strike < 0.0
-    {
-        return Err(QSError::InvalidValueErr(
-            "Unshifted Black requires a finite nonnegative forward and strike".into(),
-        ));
-    }
-    let surface = market
-        .get_volatility_surface_element(&market.projection_index)?
-        .surface();
-    if surface.volatility_type() != VolatilityType::Black {
-        return Err(QSError::InvalidValueErr(format!(
-            "Black rate options require lognormal volatility for {}",
-            market.projection_index
-        )));
-    }
-    if inputs.rate.value() == 0.0 || inputs.strike == 0.0 {
-        return inputs.intrinsic_value(market);
-    }
-    let volatility = surface.volatility_from_date(fixing_date, inputs.strike)?;
-    if !volatility.value().is_finite() || volatility.value() < 0.0 {
-        return Err(QSError::InvalidValueErr(
-            "Black volatility must be finite and nonnegative".into(),
-        ));
-    }
-    if volatility.value().abs() < f64::EPSILON {
-        return inputs.intrinsic_value(market);
-    }
-    let payoff = match inputs.coupon.payoff_type() {
-        CapletFloorletType::Caplet => {
-            black_call_ad(inputs.rate, inputs.strike, volatility, time_to_fixing)?
+impl OptionletInputs<'_> {
+    /// Returns the discounted Black payoff per unit of notional.
+    pub fn black_value(&self, market: &OptionletMarket) -> Result<Recorded> {
+        let coupon = self.coupon();
+        let rate = self.rate();
+        let strike = self.strike();
+        let fixing_date = coupon.fixing_date();
+        let time_to_fixing = self
+            .index_day_counter()
+            .year_fraction(market.today(), fixing_date);
+        if time_to_fixing <= 0.0 {
+            return self.intrinsic_value(market);
         }
-        CapletFloorletType::Floorlet => {
-            black_put_ad(inputs.rate, inputs.strike, volatility, time_to_fixing)?
+        if !rate.value().is_finite() || rate.value() < 0.0 || !strike.is_finite() || strike < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Unshifted Black requires a finite nonnegative forward and strike".into(),
+            ));
         }
-    };
-    Ok(market.payment_discount(inputs.coupon)? * payoff * inputs.coupon_accrual_fraction)
+        let surface = market
+            .get_volatility_surface_element(market.projection_index())?
+            .surface();
+        if surface.volatility_type() != VolatilityType::Black {
+            return Err(QSError::InvalidValueErr(format!(
+                "Black rate options require lognormal volatility for {}",
+                market.projection_index()
+            )));
+        }
+        if rate.value() == 0.0 || strike == 0.0 {
+            return self.intrinsic_value(market);
+        }
+        let volatility = surface.volatility_from_date(fixing_date, strike)?;
+        if !volatility.value().is_finite() || volatility.value() < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Black volatility must be finite and nonnegative".into(),
+            ));
+        }
+        if volatility.value().abs() < f64::EPSILON {
+            return self.intrinsic_value(market);
+        }
+        let payoff = match coupon.payoff_type() {
+            CapletFloorletType::Caplet => black_call_ad(rate, strike, volatility, time_to_fixing)?,
+            CapletFloorletType::Floorlet => black_put_ad(rate, strike, volatility, time_to_fixing)?,
+        };
+        Ok(
+            market.discount_payment(coupon.payment_date(), payoff)?
+                * self.coupon_accrual_fraction(),
+        )
+    }
 }
 
 impl Pricer for ClosedFormBlackCapletPricer {
@@ -220,7 +213,7 @@ mod tests {
 
     #[test]
     fn atm_and_relative_strikes_are_proportional_to_the_forward() -> Result<()> {
-        for (strike, multiple) in [(Strike::Atm, 1.0), (Strike::Relative(0.01), 1.01)] {
+        for (strike, multiple) in [(Strike::ATM, 1.0), (Strike::Relative(0.01), 1.01)] {
             let caplet = trade(CapletFloorletType::Caplet, strike);
             let coupon = caplet.instrument();
             let (expected, _) = black_price_and_vega(coupon, multiple * forward(coupon));
@@ -249,7 +242,7 @@ mod tests {
             (DayCounter::Actual360, 0.04),
             (DayCounter::Actual365, 0.04 * 365.0 / 360.0),
         ] {
-            let market = flat_market_with_day_counter(curve_rate, curve_day_counter);
+            let market = flat_market(curve_rate, curve_day_counter);
             let result =
                 ClosedFormBlackCapletPricer::new().evaluate(&trade, &[Request::Value], &market)?;
             let price = result.price().ok_or("discounted caplet payoff")?;
@@ -381,13 +374,8 @@ mod lifecycle_tests {
     };
 
     fn optionlet_provider() -> FlatMarket {
-        let mut provider = black_market(SIMPLE_RATE, BLACK_VOL);
-        let fx = FxStore::from_records([FxRateRecord::new(Currency::USD, Currency::EUR, 0.9)]);
-        provider.market_data = provider
-            .market_data
-            .with_base_currency(Currency::EUR)
-            .with_fx_store(fx);
-        provider
+        let fx = FXStore::from_records([FXRateRecord::new(Currency::USD, Currency::EUR, 0.9)]);
+        black_market(SIMPLE_RATE, BLACK_VOL).with_reporting_currency(Currency::EUR, fx)
     }
 
     fn optionlet(kind: CapletFloorletType, fixing_date: Date) -> CapletFloorlet {
@@ -517,8 +505,8 @@ mod lifecycle_tests {
         let today_value = pricer.evaluate(&today_trade, &requests, &provider)?;
         // The simple 4% curve projects a rate below the 4% strike.
         assert_eq!(today_value.price(), Some(0.0));
-        let data = &provider.market_data;
-        provider.market_data = MarketData::new(
+        let data = provider.market_data();
+        *provider.market_data_mut() = MarketData::new(
             HashMap::from([(MarketIndex::TermSOFR3m, BTreeMap::from([(past, 0.06)]))]),
             data.constructed_elements().clone(),
         )
@@ -532,7 +520,7 @@ mod lifecycle_tests {
         let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment_date) * 0.9;
         let fixed_value = fixed.price().ok_or("missing fixed caplet price")?;
         assert!((fixed_value - expected_eur).abs() < 1e-8);
-        provider.evaluation_date = Date::new(2025, 10, 3);
+        provider.set_evaluation_date(Date::new(2025, 10, 3));
         let settled = pricer.evaluate(&long, &requests, &provider)?;
         assert_eq!(settled.price(), Some(0.0));
         let settled_risk = settled
@@ -600,7 +588,7 @@ mod lifecycle_tests {
             SmileType::Strike,
         );
         provider
-            .market_data
+            .market_data_mut()
             .constructed_elements_mut()
             .volatility_surfaces_mut()
             .insert(
@@ -618,7 +606,7 @@ mod lifecycle_tests {
         let coupon = optionlet(CapletFloorletType::Caplet, Date::new(2025, 7, 2));
         let index = coupon.market_index();
         let curve = provider
-            .market_data
+            .market_data()
             .constructed_elements()
             .discount_curves()[&index]
             .curve();

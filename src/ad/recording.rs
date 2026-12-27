@@ -10,52 +10,6 @@ use super::recorded::{Recorded, SavedRecording};
 /// derivatives. Call [`Self::release_checkpoint`] after the last path.
 pub struct Recording;
 
-impl Recording {
-    /// Starts a new recording of arithmetic operations.
-    pub fn start() {
-        Recorded::begin_recording();
-    }
-    /// Stops recording operations and keeps the calculated input derivatives available.
-    pub fn stop() {
-        Recorded::end_recording();
-    }
-    /// Returns whether operations are being recorded.
-    #[must_use]
-    pub fn is_active() -> bool {
-        Recorded::recording_enabled()
-    }
-    /// Clears recorded operations without changing whether recording is active.
-    pub fn clear() {
-        Recorded::clear_recording();
-    }
-    /// Saves the market and model calculations shared by all paths.
-    pub fn checkpoint() {
-        Recorded::checkpoint_recording();
-    }
-    /// Discards the previous path’s operations and returns to the checkpoint.
-    pub fn restart() {
-        Recorded::restart_recording();
-    }
-    /// Releases the checkpoint. The accumulated derivatives include the shared calculations.
-    pub fn release_checkpoint() {
-        Recorded::release_recording_checkpoint();
-    }
-    /// Clears the input derivatives from prior native executions.
-    pub fn reset_derivatives() {
-        Recorded::reset_derivatives();
-    }
-    /// Returns the operation count, checkpoint position and recording state.
-    #[must_use]
-    pub fn state() -> (usize, usize, bool) {
-        Recorded::recording_state()
-    }
-    /// Returns the number of operations in the current capture.
-    #[must_use]
-    pub fn operation_count() -> usize {
-        Recorded::recording_operation_count()
-    }
-}
-
 /// Temporarily suspends a recording while another calculation runs independently.
 pub struct RecordingScope {
     saved: Option<SavedRecording>,
@@ -86,8 +40,44 @@ impl Drop for RecordingScope {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::utils::errors::Result;
+    use super::{Recording, RecordingScope};
+    use crate::{
+        ad::{CompileError, Graph, Recorded},
+        utils::errors::Result,
+    };
+
+    #[test]
+    fn graph_capture_restores_the_market_checkpoint() -> std::result::Result<(), CompileError> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.03);
+        Recording::checkpoint();
+        let before = Recording::state();
+        let graph = Graph::trace(&[2.0], |x| x[0] * x[0])?;
+        assert_eq!(graph.input_count(), 1);
+        assert_eq!(Recording::state(), before);
+
+        let failed = Graph::trace(&[2.0], |x| Recorded::from(x[0].value()));
+        assert!(matches!(failed, Err(CompileError::DynamicControlFlow)));
+        assert_eq!(Recording::state(), before);
+        assert!(quote.is_recorded());
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_market_inputs_preserves_recording_status() {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.03);
+        Recording::checkpoint();
+        Recording::clear();
+        assert_eq!(Recording::state(), (0, 0, true));
+        assert!(!quote.is_recorded());
+        Recording::stop();
+        Recording::clear();
+        assert!(!Recording::is_active());
+        assert_eq!(Recording::operation_count(), 0);
+    }
 
     /// For a shared coefficient x² and path weights 2 and 3, the derivative is 2x(2 + 3).
     #[test]

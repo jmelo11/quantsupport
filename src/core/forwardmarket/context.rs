@@ -113,12 +113,12 @@ impl MarketView<'_> {
             .clone()
             .with_quote_store(quotes)
             .advance_to(configuration)?;
-        let details = MarketAdvancementDetails {
-            source_date: base.evaluation_date(),
-            source_timestamp: base.snapshot_timestamp(),
-            source_scenario: Some(self.applied_scenario().clone()),
-            configuration: configuration.clone(),
-        };
+        let details = MarketAdvancementDetails::new(
+            base.evaluation_date(),
+            base.snapshot_timestamp(),
+            Some(self.applied_scenario().clone()),
+            configuration.clone(),
+        );
         Ok(future.with_market_advancement_details(details))
     }
 }
@@ -150,15 +150,15 @@ mod tests {
             trade::Side,
         },
         currencies::currency::Currency,
-        indices::{fxpair::FxPair, marketindex::MarketIndex},
+        indices::{fxpair::FXPair, marketindex::MarketIndex},
         instruments::{
             cashflows::{cashflow::Cashflow, cashflowtype::CashflowType},
-            credit::{creditdefaultswap::CdsTrade, makecreditdefaultswap::MakeCreditDefaultSwap},
+            credit::{creditdefaultswap::CDSTrade, makecreditdefaultswap::MakeCreditDefaultSwap},
             equity::{
                 equityeuropeanoption::{EquityEuropeanOptionTrade, EuroOptionType},
                 makeequityeuropeanoption::MakeEquityEuropeanOption,
             },
-            fx::{fxforward::FxForwardTrade, makefxforward::MakeFxForward},
+            fx::{fxforward::FXForwardTrade, makefxforward::MakeFXForward},
             rates::{
                 capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
                 makecapletfloorlet::MakeCapletFloorlet,
@@ -170,9 +170,9 @@ mod tests {
             modelconfiguration::SimulationConfiguration,
         },
         pricers::{
-            credit::cdspricer::CdsPricer,
+            credit::cdspricer::CDSPricer,
             equity::blackeuropeanoptionpricer::BlackEuropeanOptionPricer,
-            fx::fxforwardpricer::FxForwardPricer,
+            fx::fxforwardpricer::FXForwardPricer,
             rates::{
                 closedformblackcapletpricer::ClosedFormBlackCapletPricer,
                 closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
@@ -180,7 +180,7 @@ mod tests {
         },
         quotes::{
             fixingstore::FixingStore,
-            fxstore::FxStore,
+            fxstore::FXStore,
             quote::{CalibrationInstrumentType, Level, Quote, QuoteDetails, QuoteLevels},
             quotestore::QuoteStore,
             scenario::{Scenario, ScenarioType, Shock},
@@ -435,8 +435,8 @@ mod tests {
                 .with_start_date(future.evaluation_date())
                 .with_maturity_date(future.evaluation_date() + Period::new(years, TimeUnit::Years))
                 .build()?;
-            let trade = CdsTrade::new(contract, future.evaluation_date(), 1.0, Side::LongReceive);
-            let implied = CdsPricer::new()
+            let trade = CDSTrade::new(contract, future.evaluation_date(), 1.0, Side::LongReceive);
+            let implied = CDSPricer::new()
                 .evaluate(&trade, &[Request::FairRate(0)], &future)?
                 .fair_rate()
                 .ok_or("implied CDS par spread")?;
@@ -467,7 +467,7 @@ mod tests {
             rebuilt
                 .market_advancement_details()
                 .ok_or("missing market advancement details")?
-                .source_date,
+                .source_date(),
             source.evaluation_date()
         );
         let date = future.evaluation_date() + Period::new(1, TimeUnit::Years);
@@ -538,7 +538,7 @@ mod tests {
             index.clone(),
             DividendCurveElement::new(index.clone(), flat_curve(0.01)),
         );
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::from(1.10));
         let mut fixings = FixingStore::default();
         fixings.add_fixing(&index, today, 100.0);
@@ -583,7 +583,7 @@ mod tests {
             .fixing(&MarketIndex::SOFR, today + 1)
             .is_err());
 
-        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
+        let pair = MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?);
         let spot = future
             .fx_store()
             .get_fx_rate(Currency::EUR, Currency::USD)?
@@ -601,7 +601,7 @@ mod tests {
             .map_err(|error| QSError::SerializationErr(error.to_string()))?;
         let restored: FixingStore = serde_json::from_str(&serialized)
             .map_err(|error| QSError::DeserializationErr(error.to_string()))?;
-        let inverse = MarketIndex::FxPair(FxPair::new(Currency::USD, Currency::EUR)?);
+        let inverse = MarketIndex::FXPair(FXPair::new(Currency::USD, Currency::EUR)?);
         assert!((restored.fixing(index, horizon)? - equity).abs() < 1e-12);
         assert!(f64::mul_add(restored.fixing(&inverse, horizon)?, spot, -1.0).abs() < 1e-12);
         Ok(())
@@ -610,7 +610,7 @@ mod tests {
     /// The NDF fixing is known at the valuation horizon. Cash settlement is still due.
     fn check_ndf_settlements(today: Date, future: &PricingContext) -> Result<()> {
         let horizon = future.evaluation_date();
-        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
+        let pair = MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?);
         let fixing_date = horizon - 10;
         let delivery = horizon + 30;
         let realized = future.fixing_store().fixing(&pair, fixing_date)?;
@@ -638,7 +638,7 @@ mod tests {
             .get_fx_rate(Currency::EUR, Currency::USD)?
             .value();
         for settlement in [Currency::USD, Currency::EUR] {
-            let instrument = MakeFxForward::default()
+            let instrument = MakeFXForward::default()
                 .with_identifier("fixed-ndf".into())
                 .with_base_currency(Currency::EUR)
                 .with_quote_currency(Currency::USD)
@@ -646,8 +646,8 @@ mod tests {
                 .with_forward_price(1.05)
                 .as_ndf(fixing_date, settlement)
                 .build()?;
-            let trade = FxForwardTrade::new(instrument, today, 1.0, Side::LongReceive);
-            let mut pricer = FxForwardPricer::new();
+            let trade = FXForwardTrade::new(instrument, today, 1.0, Side::LongReceive);
+            let mut pricer = FXForwardPricer::new();
             pricer.set_discount_policy(Box::new(future.csa_policy()));
             let value = pricer
                 .evaluate(&trade, &[Request::Value, Request::Sensitivities], future)?
@@ -864,9 +864,21 @@ mod tests {
         let config = ForwardMarketConfiguration::new(
             source.evaluation_date() + Period::new(1, TimeUnit::Years),
         )
-        .with_volatility(VolatilityRoll::ForwardVariance);
+        .with_volatility(VolatilityRoll::ForwardVariance(DayCounter::Thirty360));
         let future = source.advance_to(&config)?;
         assert!((Fixture::mid(&future, ids[0])? - 0.20).abs() < 1e-12);
+        // The last year spans 29 February 2028. On a 30/360 basis it has
+        // exactly the same weight as the two preceding years.
+        let mut rising = source.quote_store().clone();
+        rising.add_quote(Quote::new(ids[1].parse()?, QuoteLevels::with_mid(0.30)));
+        let forward = source
+            .clone()
+            .with_quote_store(rising)
+            .advance_to(&config)?;
+        // Flat extrapolation gives the third expiry the second expiry's volatility.
+        let expected_variance = (3.0 * 0.30_f64.powi(2) - 0.20_f64.powi(2)) / 2.0;
+        assert!((Fixture::mid(&forward, ids[1])?.powi(2) - expected_variance).abs() < 1e-12);
+
         let mut inverted = source.quote_store().clone();
         inverted.add_quote(Quote::new(ids[0].parse()?, QuoteLevels::with_mid(0.50)));
         inverted.add_quote(Quote::new(ids[1].parse()?, QuoteLevels::with_mid(0.10)));

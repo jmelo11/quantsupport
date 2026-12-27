@@ -28,8 +28,8 @@ fn trade() -> Result<SteppedCouponBondTrade<Recorded>> {
         // Entries are positional. The floating definition repeats from the
         // second generated coupon period through maturity.
         .with_coupons(vec![
-            CashflowType::fixed(0.045),
-            CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06)),
+            CashflowType::fixed(0.045, DayCounter::Actual365),
+            CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06))?,
         ])
         // Original principal is outstanding in period one, then 90%, then
         // 75%; the final 75% repeats through maturity.

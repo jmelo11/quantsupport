@@ -16,7 +16,7 @@ use crate::{
     rates::{
         bootstrapping::curveconfiguration::CurveConfiguration,
         compounding::Compounding,
-        interestrate::InterestRate,
+        interestrate::RateDefinition,
         yieldtermstructure::{
             compositetermstructure::CompositeTermStructure,
             interestratestermstructure::InterestRatesTermStructure,
@@ -107,14 +107,8 @@ impl InterestRatesTermStructure<Recorded> for AdvancedCurve {
         let counter = self.counter()?;
         let end = if start == end { end + 1 } else { end };
         let compound: Recorded = self.discount_factor(start)? / self.discount_factor(end)?;
-        Ok(InterestRate::<Recorded>::implied_rate(
-            compound,
-            counter,
-            comp,
-            freq,
-            counter.year_fraction(start, end),
-        )?
-        .rate())
+        let years = counter.year_fraction(start, end);
+        RateDefinition::new(counter, comp, freq).rate_from_factor(compound, years)
     }
 
     /// Returns the curve nodes in their interpolation order.

@@ -14,8 +14,8 @@ fn scripted_valuation(curve: &mut DiscountTermStructure<Recorded>) -> Result<Swa
     let _scope = RecordingScope::new();
     Recording::start();
     curve.register_pillars();
-    let rate_model = LgmRateModel::new(Recorded::scalar(0.03), Recorded::zero(), curve);
-    let mut model = LgmMarketModel::new(
+    let rate_model = LGMRateModel::new(Recorded::scalar(0.03), Recorded::zero(), curve);
+    let mut model = LGMMarketModel::new(
         Currency::USD,
         MarketIndex::SOFR,
         reference_date(),

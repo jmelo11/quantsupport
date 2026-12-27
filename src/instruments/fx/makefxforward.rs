@@ -1,8 +1,8 @@
 use crate::{
     core::makeinstrument::{resolve_date, MakeInstrument},
     currencies::currency::Currency,
-    indices::fxpair::FxPair,
-    instruments::fx::fxforward::{FxForward, FxForwardSettlement},
+    indices::fxpair::FXPair,
+    instruments::fx::fxforward::{FXForward, FXForwardSettlement},
     time::{
         calendars::{nullcalendar::NullCalendar, traits::IsCalendar},
         date::Date,
@@ -13,13 +13,13 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// A builder for creating an [`FxForward`] instance.
+/// A builder for creating an [`FXForward`] instance.
 ///
 /// ## Example
 /// ```rust
 /// use quantsupport::prelude::*;
 ///
-/// let fx_fwd = MakeFxForward::default()
+/// let fx_fwd = MakeFXForward::default()
 ///     .with_identifier("EURUSD-1M".to_string())
 ///     .with_delivery_date(Date::new(2024, 7, 1))
 ///     .with_forward_price(1.1025)
@@ -33,7 +33,7 @@ use crate::{
 /// assert!(fx_fwd.is_deliverable());
 /// ```
 #[derive(Clone, Default)]
-pub struct MakeFxForward {
+pub struct MakeFXForward {
     delivery_tenor: Option<Period>,
     identifier: Option<String>,
     delivery_date: Option<Date>,
@@ -42,12 +42,12 @@ pub struct MakeFxForward {
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
     day_counter: Option<DayCounter>,
-    settlement: Option<FxForwardSettlement>,
+    settlement: Option<FXForwardSettlement>,
     fixing_tenor: Option<Period>,
     settlement_currency: Option<Currency>,
 }
 
-impl MakeFxForward {
+impl MakeFXForward {
     /// Sets delivery date as a tenor from the context evaluation date.
     /// Replaces an explicitly supplied delivery date. Use `build_using` when an external anchor is needed.
     #[must_use]
@@ -109,7 +109,7 @@ impl MakeFxForward {
 
     /// Sets the settlement convention explicitly.
     #[must_use]
-    pub const fn with_settlement(mut self, settlement: FxForwardSettlement) -> Self {
+    pub const fn with_settlement(mut self, settlement: FXForwardSettlement) -> Self {
         self.fixing_tenor = None;
         self.settlement_currency = None;
         self.settlement = Some(settlement);
@@ -121,7 +121,7 @@ impl MakeFxForward {
     pub const fn as_deliverable(mut self) -> Self {
         self.fixing_tenor = None;
         self.settlement_currency = None;
-        self.settlement = Some(FxForwardSettlement::Deliverable);
+        self.settlement = Some(FXForwardSettlement::Deliverable);
         self
     }
 
@@ -130,7 +130,7 @@ impl MakeFxForward {
     pub const fn as_ndf(mut self, fixing_date: Date, settlement_currency: Currency) -> Self {
         self.fixing_tenor = None;
         self.settlement_currency = None;
-        self.settlement = Some(FxForwardSettlement::NonDeliverable {
+        self.settlement = Some(FXForwardSettlement::NonDeliverable {
             fixing_date,
             settlement_currency,
         });
@@ -147,14 +147,14 @@ impl MakeFxForward {
     }
 }
 
-impl MakeInstrument for MakeFxForward {
-    type Instrument = FxForward;
+impl MakeInstrument for MakeFXForward {
+    type Instrument = FXForward;
 
     fn is_resolved(&self) -> bool {
         self.delivery_tenor.is_none() && self.fixing_tenor.is_none()
     }
 
-    /// Builds the [`FxForward`] instance.
+    /// Builds the [`FXForward`] instance.
     ///
     /// # Errors
     /// Returns an error if any of the required fields are missing.
@@ -183,9 +183,9 @@ impl MakeInstrument for MakeFxForward {
             .quote_currency
             .ok_or_else(|| QSError::ValueNotSetErr("Quote currency".into()))?;
 
-        FxPair::new(base_currency, quote_currency)?;
+        FXPair::new(base_currency, quote_currency)?;
         let day_counter = self.day_counter.unwrap_or(DayCounter::Actual360);
-        let settlement = self.settlement.unwrap_or(FxForwardSettlement::Deliverable);
+        let settlement = self.settlement.unwrap_or(FXForwardSettlement::Deliverable);
 
         if self.forward_price.is_none() && self.forward_points.is_none() {
             return Err(QSError::ValueNotSetErr(
@@ -193,7 +193,7 @@ impl MakeInstrument for MakeFxForward {
             ));
         }
 
-        if let FxForwardSettlement::NonDeliverable { fixing_date, .. } = settlement {
+        if let FXForwardSettlement::NonDeliverable { fixing_date, .. } = settlement {
             if fixing_date > delivery_date {
                 return Err(QSError::InvalidValueErr(
                     "NDF fixing date cannot be after delivery date".into(),
@@ -201,7 +201,7 @@ impl MakeInstrument for MakeFxForward {
             }
         }
 
-        Ok(FxForward::new(
+        Ok(FXForward::new(
             identifier,
             delivery_date,
             self.forward_price,
@@ -229,7 +229,7 @@ impl MakeInstrument for MakeFxForward {
         )?);
         resolved.delivery_tenor = None;
         if let Some(tenor) = self.fixing_tenor {
-            resolved.settlement = Some(FxForwardSettlement::NonDeliverable {
+            resolved.settlement = Some(FXForwardSettlement::NonDeliverable {
                 fixing_date: date_calendar.advance(
                     reference_date,
                     tenor,
@@ -249,17 +249,17 @@ impl MakeInstrument for MakeFxForward {
 
 #[cfg(test)]
 mod tests {
-    use super::MakeFxForward;
+    use super::MakeFXForward;
     use crate::{
         core::makeinstrument::MakeInstrument,
         currencies::currency::Currency,
-        instruments::fx::fxforward::FxForwardSettlement,
+        instruments::fx::fxforward::FXForwardSettlement,
         time::{date::Date, daycounter::DayCounter},
     };
 
     #[test]
     fn forward_requires_distinct_currencies() {
-        let result = MakeFxForward::default()
+        let result = MakeFXForward::default()
             .with_identifier("USDUSD".into())
             .with_delivery_date(Date::new(2026, 4, 6))
             .with_forward_price(1.09)
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn builds_deliverable_outright_forward() -> crate::TestResult {
-        let fx_forward = MakeFxForward::default()
+        let fx_forward = MakeFXForward::default()
             .with_identifier("EURUSD-1M".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
             .with_forward_price(1.1025)
@@ -292,7 +292,7 @@ mod tests {
         let fixing_date = Date::new(2026, 4, 3);
         let delivery_date = Date::new(2026, 4, 6);
 
-        let fx_forward = MakeFxForward::default()
+        let fx_forward = MakeFXForward::default()
             .with_identifier("USDKRW-1M-NDF".to_string())
             .with_delivery_date(delivery_date)
             .with_forward_points(12.5)
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(fx_forward.settlement_currency(), Some(Currency::USD));
         assert_eq!(
             fx_forward.settlement(),
-            FxForwardSettlement::NonDeliverable {
+            FXForwardSettlement::NonDeliverable {
                 fixing_date,
                 settlement_currency: Currency::USD,
             }
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_forward_quote() -> crate::TestResult {
-        let err = MakeFxForward::default()
+        let err = MakeFXForward::default()
             .with_identifier("EURUSD-1M".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
             .with_base_currency(Currency::EUR)
@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn rejects_ndf_fixing_after_delivery() -> crate::TestResult {
-        let err = MakeFxForward::default()
+        let err = MakeFXForward::default()
             .with_identifier("USDKRW-1M-NDF".to_string())
             .with_delivery_date(Date::new(2026, 4, 6))
             .with_forward_points(12.5)
@@ -366,7 +366,7 @@ mod resolution_tests {
         let market = empty_market(reference());
         let ctx = &market;
         let expiry = reference() + p("1Y")?;
-        let fx = MakeFxForward::default()
+        let fx = MakeFXForward::default()
             .with_identifier("ndf".into())
             .with_delivery_tenor(p("1Y")?)
             .as_ndf_tenor(p("6M")?, Currency::USD)

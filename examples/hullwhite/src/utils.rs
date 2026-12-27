@@ -1,15 +1,15 @@
-use super::ExampleResult;
-use plotters::coord::Shift;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+//! Market inputs and plots for the Hull–White calibration example.
 
-use plotters::prelude::*;
+use std::{fs::File, io::BufReader, path::Path};
+
+use plotters::{coord::Shift, prelude::*};
 use quantsupport::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
+
+use super::ExampleResult;
 
 #[derive(Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<CurveConfiguration>,
 }
 
@@ -18,22 +18,19 @@ struct VolSpecs {
     volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
 }
 
-pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> ExampleResult<T> {
+/// Reads an example input and identifies the file in any error.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> ExampleResult<T> {
     let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(serde_json::from_reader(BufReader::new(file))
         .map_err(|error| format!("{}: {error}", path.display()))?)
 }
 
-pub(super) fn load_quotes(path: &Path) -> ExampleResult<QuoteStore> {
-    let records: QuoteStoreRecords = read_json(path)?;
-    Ok(records.try_into()?)
-}
-
-pub(super) fn build_market(
+/// Calibrates the discount curves and builds the SOFR volatility surface.
+pub fn build_market(
     directory: &Path,
     quotes: &QuoteStore,
 ) -> ExampleResult<ConstructedElementStore> {
-    let specs: JsonCurveSpecs = read_json(&directory.join("curve_specs.json"))?;
+    let specs: JSONCurveSpecs = read_json(&directory.join("curve_specs.json"))?;
     let vols: VolSpecs = read_json(&directory.join("vol_specs.json"))?;
     let sofr_surface = vols
         .volatility_surfaces
@@ -62,7 +59,8 @@ fn padded_range(values: impl Iterator<Item = f64>) -> std::ops::Range<f64> {
     low - padding..high + padding
 }
 
-pub(super) fn plot_simulations(
+/// Plots the simulated short rates and their sample mean in percent.
+pub fn plot_simulations(
     times: &[f64],
     paths: &[Vec<Recorded>],
     initial_rate: f64,
@@ -158,7 +156,8 @@ fn plot_series(
     Ok(())
 }
 
-pub(super) fn plot_calibration(
+/// Plots the caplet volatilities and the calibrated SOFR zero curve.
+pub fn plot_calibration(
     quality: &HullWhiteCalibrationQuality,
     curve: &DiscountTermStructure<f64>,
 ) -> ExampleResult<()> {
@@ -166,9 +165,9 @@ pub(super) fn plot_calibration(
     root.fill(&WHITE)?;
     let (left, right) = root.split_horizontally(625);
     let market: Vec<_> = quality
-        .records
+        .records()
         .iter()
-        .map(|record| (record.t, 100.0 * record.market_vol))
+        .map(|record| (record.t(), 100.0 * record.market_vol()))
         .collect();
     plot_series(
         &left,

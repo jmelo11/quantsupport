@@ -19,7 +19,7 @@ use crate::{
 /// Black volatilities are decimals. With historical fixings enabled, past
 /// observations determine fixed but unpaid coupons.
 ///
-/// For future fixings, the pricer resolves `Strike::Atm` to each coupon's forward and
+/// For future fixings, the pricer resolves `Strike::ATM` to each coupon's forward and
 /// `Strike::Relative(p)` to `forward * (1 + p)` before querying the surface.
 /// A [`DiscountPolicy`] can select a separate payment curve.
 ///
@@ -130,7 +130,7 @@ mod tests {
     fn atm_and_relative_caps_resolve_a_strike_at_each_reset() -> crate::TestResult {
         let market = black_market(SIMPLE_RATE, BLACK_VOL);
         // Flat simple spot rates produce different forwards at each reset.
-        for (strike, multiple) in [(Strike::Atm, 1.0), (Strike::Relative(0.01), 1.01)] {
+        for (strike, multiple) in [(Strike::ATM, 1.0), (Strike::Relative(0.01), 1.01)] {
             let trade = quarterly_strip(CapFloorType::Cap, strike);
             let expected: f64 = trade
                 .instrument()

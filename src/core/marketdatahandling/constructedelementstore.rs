@@ -7,8 +7,8 @@ use crate::{
         volatilitycubelement::VolatilityCubeElement,
         volatilitysurfaceelement::VolatilitySurfaceElement,
     },
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
-    volatility::orientedfxvolsurface::OrientedFxVolSurface,
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
+    volatility::orientedfxvolsurface::OrientedFXVolSurface,
 };
 
 /// Type alias for a shared element using reference counting and interior mutability.
@@ -150,15 +150,15 @@ impl ConstructedElementStore {
     /// surface is found under the inverted orientation the returned adapter
     /// applies the `K → 1/K` transform automatically.
     #[must_use]
-    pub fn fx_volatility_surface(&self, pair: &FxPair) -> Option<OrientedFxVolSurface<'_>> {
-        let key = MarketIndex::FxPair(*pair);
+    pub fn fx_volatility_surface(&self, pair: &FXPair) -> Option<OrientedFXVolSurface<'_>> {
+        let key = MarketIndex::FXPair(*pair);
         if let Some(elem) = self.volatility_surfaces.get(&key) {
-            return Some(OrientedFxVolSurface::new(elem, false));
+            return Some(OrientedFXVolSurface::new(elem, false));
         }
         // Try the inverted pair
-        let inv_key = MarketIndex::FxPair(pair.inverted());
+        let inv_key = MarketIndex::FXPair(pair.inverted());
         if let Some(elem) = self.volatility_surfaces.get(&inv_key) {
-            return Some(OrientedFxVolSurface::new(elem, true));
+            return Some(OrientedFXVolSurface::new(elem, true));
         }
         None
     }

@@ -15,15 +15,15 @@ pub enum Market {
     /// Libor Impact market.
     LiborImpact,
     /// New York Stock Exchange market.
-    Nyse,
+    NYSE,
     /// Government Bond market.
     GovernmentBond,
     /// North American Electric Reliability Corporation market.
-    Nerc,
+    NERC,
     /// Federal Reserve market.
     FederalReserve,
     /// Secured Overnight Financing Rate market.
-    Sofr,
+    SOFR,
 }
 
 /// # `UnitedStates`
@@ -121,9 +121,9 @@ impl UnitedStates {
 
     fn is_market_holiday(&self, date: NaiveDate) -> bool {
         let first_king_day = match self.market {
-            Market::Nyse => 1998,
+            Market::NYSE => 1998,
             Market::FederalReserve => 1986,
-            Market::Sofr => 1983,
+            Market::SOFR => 1983,
             _ => return false,
         };
         let monday = date.weekday() == Weekday::Mon;
@@ -138,7 +138,7 @@ impl UnitedStates {
             return true;
         }
 
-        if self.market != Market::Nyse && Self::is_bank_holiday(date) {
+        if self.market != Market::NYSE && Self::is_bank_holiday(date) {
             return true;
         }
         if self.market == Market::FederalReserve {
@@ -147,7 +147,7 @@ impl UnitedStates {
         let good_friday =
             i64::from(date.ordinal()) == i64::from(super::traits::easter_monday(date.year()) - 3);
         good_friday
-            || if self.market == Market::Nyse {
+            || if self.market == Market::NYSE {
                 Self::is_exchange_closure(date)
             } else {
                 matches!(
@@ -208,7 +208,7 @@ impl IsCalendar for UnitedStates {}
 
 impl Default for UnitedStates {
     fn default() -> Self {
-        Self::new(Market::Sofr)
+        Self::new(Market::SOFR)
     }
 }
 
@@ -229,7 +229,7 @@ mod tests {
             (12, 25),
         ];
         for (market, specific) in [
-            (Market::Nyse, [(4, 3), (7, 3)]),
+            (Market::NYSE, [(4, 3), (7, 3)]),
             (Market::FederalReserve, [(10, 12), (11, 11)]),
         ] {
             let calendar = UnitedStates::new(market);
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn reserve_banks_and_nyse_observe_weekend_holidays_differently() {
         let banks = UnitedStates::new(Market::FederalReserve);
-        let exchange = UnitedStates::new(Market::Nyse);
+        let exchange = UnitedStates::new(Market::NYSE);
         for friday in [Date::new(2027, 6, 18), Date::new(2027, 12, 24)] {
             assert!(banks.is_business_day(friday.base_date()));
             assert!(exchange.is_holiday(&friday));
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn sofr_calendar_matches_holidays_and_observances() {
-        let calendar = UnitedStates::new(Market::Sofr);
+        let calendar = UnitedStates::new(Market::SOFR);
         for (year, month, day) in [
             (2026, 1, 1),
             (2026, 1, 19),

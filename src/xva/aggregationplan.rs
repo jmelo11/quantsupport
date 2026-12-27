@@ -75,18 +75,34 @@ impl<T: Scalar> AggregationPlan<T> {
 mod tests {
     use crate::{
         ad::CompiledProgram,
-        prelude::*,
-        xva::aggregator::{CvaAggregator, DvaAggregator, FvaAggregator, XvaAggregator},
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+        xva::aggregator::{CVAAggregator, DVAAggregator, FVAAggregator, XVAAggregator},
     };
 
     #[test]
     fn native_plans_match_all_builtin_adjustment_transforms() -> Result<()> {
         let reference = Date::new(2025, 1, 1);
         let dates = [reference, Date::new(2026, 1, 1), Date::new(2027, 1, 1)];
-        let aggregators: Vec<Box<dyn XvaAggregator<f64>>> = vec![
-            Box::new(CvaAggregator::new(0.01, 0.4, 4, reference, &dates)),
-            Box::new(DvaAggregator::new(0.02, 0.3, 4, reference, &dates)),
-            Box::new(FvaAggregator::new(0.005, 4)),
+        let day_counter = DayCounter::Actual360;
+        let aggregators: Vec<Box<dyn XVAAggregator<f64>>> = vec![
+            Box::new(CVAAggregator::new(
+                0.01,
+                0.4,
+                4,
+                reference,
+                &dates,
+                day_counter,
+            )),
+            Box::new(DVAAggregator::new(
+                0.02,
+                0.3,
+                4,
+                reference,
+                &dates,
+                day_counter,
+            )),
+            Box::new(FVAAggregator::new(0.005, 4, day_counter)),
         ];
         for aggregator in aggregators {
             let plan = aggregator

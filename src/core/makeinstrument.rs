@@ -211,7 +211,7 @@ pub mod test_support {
     /// Defines a relative-date floating French loan without an initial rate override.
     ///
     /// # Errors
-    /// Propagates errors constructing the fixture's tenor inputs.
+    /// Propagates errors constructing tenors or resolving index conventions.
     pub fn loan() -> Result<MakeLoan<Recorded>> {
         Ok(MakeLoan::default()
             .with_identifier("loan".into())
@@ -224,7 +224,7 @@ pub mod test_support {
                 0.01,
                 None,
                 None,
-            )]))
+            )?]))
     }
 }
 
@@ -382,7 +382,7 @@ mod tests {
             reference(),
             reference(),
             reference(),
-        );
+        )?;
         coupon.set_fixing(0.02);
         let fixed_observation =
             maker.with_coupons(vec![CashflowType::FloatingRateCoupon(coupon.into())]);

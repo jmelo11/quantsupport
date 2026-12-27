@@ -1,9 +1,9 @@
 use crate::{
     core::makeinstrument::{resolve_date, MakeInstrument},
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
     instruments::{
-        equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FxEuropeanOption,
+        equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FXEuropeanOption,
     },
     time::{
         calendars::nullcalendar::NullCalendar, date::Date, daycounter::DayCounter,
@@ -13,27 +13,27 @@ use crate::{
     volatility::volatilityindexing::Strike,
 };
 
-/// A builder for creating an [`FxEuropeanOption`] instance.
+/// A builder for creating an [`FXEuropeanOption`] instance.
 ///
 /// ## Example
 /// ```rust
 /// use quantsupport::prelude::*;
 ///
-/// let fx_opt = MakeFxEuropeanOption::default()
+/// let fx_opt = MakeFXEuropeanOption::default()
 ///     .with_identifier("EURUSD-1Y-CALL".to_string())
 ///     .with_expiry_date(Date::new(2027, 4, 11))
 ///     .with_strike(1.12)
 ///     .with_option_type(EuroOptionType::Call)
 ///     .with_base_currency(Currency::EUR)
 ///     .with_quote_currency(Currency::USD)
-///     .with_pair(FxPair::new(Currency::EUR, Currency::USD).unwrap())
+///     .with_pair(FXPair::new(Currency::EUR, Currency::USD).unwrap())
 ///     .build()
 ///     .expect("failed to build fx option");
 ///
 /// assert_eq!(fx_opt.strike(), Strike::Absolute(1.12));
 /// ```
 #[derive(Clone, Default)]
-pub struct MakeFxEuropeanOption {
+pub struct MakeFXEuropeanOption {
     expiry_tenor: Option<Period>,
     identifier: Option<String>,
     expiry_date: Option<Date>,
@@ -42,10 +42,10 @@ pub struct MakeFxEuropeanOption {
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
     day_counter: Option<DayCounter>,
-    pair: Option<FxPair>,
+    pair: Option<FXPair>,
 }
 
-impl MakeFxEuropeanOption {
+impl MakeFXEuropeanOption {
     /// Sets expiry date as a tenor from the context evaluation date.
     /// Replaces an explicitly supplied expiry date. Use `build_using` when an external anchor is needed.
     #[must_use]
@@ -114,20 +114,20 @@ impl MakeFxEuropeanOption {
 
     /// Sets the FX pair.
     #[must_use]
-    pub const fn with_pair(mut self, pair: FxPair) -> Self {
+    pub const fn with_pair(mut self, pair: FXPair) -> Self {
         self.pair = Some(pair);
         self
     }
 }
 
-impl MakeInstrument for MakeFxEuropeanOption {
-    type Instrument = FxEuropeanOption;
+impl MakeInstrument for MakeFXEuropeanOption {
+    type Instrument = FXEuropeanOption;
 
     fn is_resolved(&self) -> bool {
         self.expiry_tenor.is_none()
     }
 
-    /// Builds the [`FxEuropeanOption`] instance.
+    /// Builds the [`FXEuropeanOption`] instance.
     ///
     /// # Errors
     /// Returns an error if any of the required fields are missing.
@@ -165,10 +165,10 @@ impl MakeInstrument for MakeFxEuropeanOption {
             .pair
             .ok_or_else(|| QSError::ValueNotSetErr("FX pair".into()))?;
 
-        let market_index = MarketIndex::FxPair(pair);
+        let market_index = MarketIndex::FXPair(pair);
         let day_counter = self.day_counter.unwrap_or(DayCounter::Actual360);
 
-        Ok(FxEuropeanOption::new(
+        Ok(FXEuropeanOption::new(
             identifier,
             market_index,
             expiry_date,
@@ -201,23 +201,23 @@ impl MakeInstrument for MakeFxEuropeanOption {
 
 #[cfg(test)]
 mod tests {
-    use super::MakeFxEuropeanOption;
+    use super::MakeFXEuropeanOption;
     use crate::{
         core::makeinstrument::MakeInstrument, currencies::currency::Currency,
-        indices::fxpair::FxPair, instruments::equity::equityeuropeanoption::EuroOptionType,
+        indices::fxpair::FXPair, instruments::equity::equityeuropeanoption::EuroOptionType,
         time::date::Date, volatility::volatilityindexing::Strike,
     };
 
     #[test]
     fn builds_fx_call_option() -> crate::TestResult {
-        let fx_opt = MakeFxEuropeanOption::default()
+        let fx_opt = MakeFXEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
             .with_strike(1.12)
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .with_pair(FXPair::new(Currency::EUR, Currency::USD)?)
             .build()?;
 
         assert_eq!(fx_opt.strike(), Strike::Absolute(1.12));
@@ -229,14 +229,14 @@ mod tests {
 
     #[test]
     fn builds_fx_put_option() -> crate::TestResult {
-        let fx_opt = MakeFxEuropeanOption::default()
+        let fx_opt = MakeFXEuropeanOption::default()
             .with_identifier("EURUSD-1Y-PUT".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
             .with_strike(1.08)
             .with_option_type(EuroOptionType::Put)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .with_pair(FXPair::new(Currency::EUR, Currency::USD)?)
             .build()?;
 
         assert_eq!(fx_opt.option_type(), EuroOptionType::Put);
@@ -245,14 +245,14 @@ mod tests {
 
     #[test]
     fn preserves_relative_strike() -> crate::TestResult {
-        let fx_opt = MakeFxEuropeanOption::default()
+        let fx_opt = MakeFXEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
             .with_strike_spec(Strike::Relative(0.05))
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .with_pair(FXPair::new(Currency::EUR, Currency::USD)?)
             .build()?;
 
         assert_eq!(fx_opt.strike(), Strike::Relative(0.05));
@@ -261,13 +261,13 @@ mod tests {
 
     #[test]
     fn missing_strike_fails() -> crate::TestResult {
-        let result = MakeFxEuropeanOption::default()
+        let result = MakeFXEuropeanOption::default()
             .with_identifier("EURUSD-1Y-CALL".to_string())
             .with_expiry_date(Date::new(2027, 4, 11))
             .with_option_type(EuroOptionType::Call)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .with_pair(FXPair::new(Currency::EUR, Currency::USD)?)
             .build();
 
         assert!(result.is_err());
@@ -287,12 +287,12 @@ mod resolution_tests {
         let market = empty_market(reference());
         let ctx = &market;
         let expiry = reference() + p("1Y")?;
-        let fx_option = MakeFxEuropeanOption::default()
+        let fx_option = MakeFXEuropeanOption::default()
             .with_identifier("fx-option".into())
             .with_expiry_tenor(p("1Y")?)
             .with_base_currency(Currency::EUR)
             .with_quote_currency(Currency::USD)
-            .with_pair(FxPair::new(Currency::EUR, Currency::USD)?)
+            .with_pair(FXPair::new(Currency::EUR, Currency::USD)?)
             .with_strike(1.1)
             .with_option_type(EuroOptionType::Call)
             .build_using(ctx)?;

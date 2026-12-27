@@ -48,9 +48,9 @@ fn accrued_interest(leg: &Leg<Recorded>, settlement_date: Date) -> Result<f64> {
     Ok(0.0)
 }
 
-/// Converts a clean or dirty quote into an optional dirty price per bond
-/// units; spread anchors do not provide a target price.
-pub(super) fn quoted_dirty_price(
+/// Returns the dirty price per quoted amount of principal for price anchors.
+/// A spread anchor has no target price.
+pub fn quoted_dirty_price(
     anchor: BondPricingAnchor,
     leg: &Leg<Recorded>,
     units: f64,
@@ -67,16 +67,28 @@ pub(super) fn quoted_dirty_price(
     }
 }
 
-/// Solves a monotone decreasing bond-price objective by adaptive bracketing
-/// followed by bisection.
-pub(super) fn bracketed_root(
-    mut objective: impl FnMut(f64) -> Result<f64>,
-    initial_lower: f64,
-    initial_upper: f64,
-    hard_lower: f64,
+/// Selects the search interval for the bond price equation.
+#[derive(Clone, Copy)]
+pub enum BondRoot {
+    /// Continuously compounded Z-spread or option-adjusted spread.
+    Spread,
+    /// Yield to maturity with a lower limit set by the cashflows and compounding.
+    Yield { lower_bound: f64 },
+}
+
+/// Finds the yield or spread that reprices a bond at the target settlement value.
+/// The price must decrease as the trial rate increases.
+pub fn bracketed_root(
+    root: BondRoot,
+    target: f64,
+    mut price: impl FnMut(f64) -> Result<f64>,
 ) -> Result<f64> {
-    let mut lower = initial_lower.max(hard_lower);
-    let mut upper = initial_upper;
+    let (mut upper, hard_lower) = match root {
+        BondRoot::Spread => (0.05, -10.0),
+        BondRoot::Yield { lower_bound } => (0.10, lower_bound),
+    };
+    let mut lower = (-0.05_f64).max(hard_lower);
+    let mut objective = |rate| -> Result<f64> { Ok(price(rate)? - target) };
     let mut f_lower = objective(lower)?;
     let mut f_upper = objective(upper)?;
 
@@ -170,7 +182,7 @@ fn yield_discount_and_derivative(
 }
 
 /// Returns dirty yield price and `dP/dy` for all remaining cashflows.
-pub(super) fn yield_price_and_derivative(
+pub fn yield_price_and_derivative(
     cashflows: &[ResolvedCashflow<f64>],
     settlement_date: Date,
     rate_definition: RateDefinition,
@@ -181,15 +193,15 @@ pub(super) fn yield_price_and_derivative(
         .try_fold((0.0, 0.0), |(price, derivative), cashflow| {
             let time = rate_definition
                 .day_counter()
-                .year_fraction(settlement_date, cashflow.payment_date);
+                .year_fraction(settlement_date, cashflow.payment_date());
             let (discount, discount_derivative) = yield_discount_and_derivative(
                 yield_rate,
                 time,
                 rate_definition.compounding(),
                 rate_definition.frequency(),
             )?;
-            let price = f64::mul_add(cashflow.amount, discount, price);
-            let derivative = f64::mul_add(cashflow.amount, discount_derivative, derivative);
+            let price = f64::mul_add(cashflow.amount(), discount, price);
+            let derivative = f64::mul_add(cashflow.amount(), discount_derivative, derivative);
             Ok((price, derivative))
         })
 }
@@ -222,7 +234,7 @@ fn yield_lower_bound(
     for cashflow in cashflows {
         let time = rate_definition
             .day_counter()
-            .year_fraction(settlement_date, cashflow.payment_date);
+            .year_fraction(settlement_date, cashflow.payment_date());
         if time <= 0.0 {
             continue;
         }
@@ -239,14 +251,16 @@ fn yield_lower_bound(
 
 /// Solves yield to maturity from the model dirty value under the bond's rate
 /// definition.
-pub(super) fn solve_yield(
+pub fn solve_yield(
     cashflows: &[ResolvedCashflow<f64>],
     settlement_date: Date,
     rate_definition: RateDefinition,
     target_value: f64,
 ) -> Result<f64> {
-    let hard_lower = yield_lower_bound(cashflows, settlement_date, rate_definition)?;
+    let lower_bound = yield_lower_bound(cashflows, settlement_date, rate_definition)?;
     bracketed_root(
+        BondRoot::Yield { lower_bound },
+        target_value,
         |yield_rate| {
             let (price, _) = yield_price_and_derivative(
                 cashflows,
@@ -254,11 +268,8 @@ pub(super) fn solve_yield(
                 rate_definition,
                 yield_rate,
             )?;
-            Ok(price - target_value)
+            Ok(price)
         },
-        -0.05,
-        0.10,
-        hard_lower,
     )
 }
 
@@ -310,10 +321,7 @@ mod tests {
     #[test]
     fn nonzero_yield_derivative_matches_repricing_under_both_conventions() -> Result<()> {
         let settlement = Date::new(2025, 1, 2);
-        let redemption = [ResolvedCashflow {
-            payment_date: Date::new(2027, 1, 2),
-            amount: 100.0,
-        }];
+        let redemption = [ResolvedCashflow::new(Date::new(2027, 1, 2), 100.0)];
         let yield_rate = 0.06;
         let bump = 1e-5;
         for convention in [Compounding::Simple, Compounding::Compounded] {
@@ -358,16 +366,10 @@ mod tests {
             let accrual = definition
                 .day_counter()
                 .year_fraction(previous, payment_date);
-            cashflows.push(ResolvedCashflow {
-                payment_date,
-                amount: 50_000.0 * accrual,
-            });
+            cashflows.push(ResolvedCashflow::new(payment_date, 50_000.0 * accrual));
             previous = payment_date;
         }
-        cashflows.push(ResolvedCashflow {
-            payment_date: previous,
-            amount: 1_000_000.0,
-        });
+        cashflows.push(ResolvedCashflow::new(previous, 1_000_000.0));
         let value = 1_000_000.0 + 50_000.0 * 7305.0 / 360.0;
         let rate = solve_yield(&cashflows, settlement, definition, value)?;
         assert!(rate.abs() < 1e-12);
@@ -386,14 +388,8 @@ mod tests {
         let redemption = Date::new(2036, 2, 24);
         let coupon = Date::new(2026, 8, 24);
         let cashflows = [
-            ResolvedCashflow {
-                payment_date: redemption,
-                amount: 100.0,
-            },
-            ResolvedCashflow {
-                payment_date: coupon,
-                amount: 5.0,
-            },
+            ResolvedCashflow::new(redemption, 100.0),
+            ResolvedCashflow::new(coupon, 5.0),
         ];
         let day_count = DayCounter::Actual365;
         let expected = -0.08_f64;

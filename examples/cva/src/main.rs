@@ -29,8 +29,8 @@ fn market(data_dir: &Path) -> ExampleResult<PricingContext> {
     let (volatility_surfaces, volatility_cubes) =
         load_vol_specs(&data_dir.join("vol_specs.json"))?.into_configurations();
 
-    // FxStore quotes one unit of the base currency (CLP) in USD.
-    let mut fx_store = FxStore::new();
+    // FXStore quotes one unit of the base currency (CLP) in USD.
+    let mut fx_store = FXStore::new();
     fx_store.add_fx_rate(
         Currency::CLP,
         Currency::USD,
@@ -99,14 +99,14 @@ fn portfolio(data_dir: &Path, reference_date: Date) -> ExampleResult<HashMap<Str
     // Both trades share one CSA and the same funding spread overlay.
     let mut claims = interest_rate_swap(reference_date)?;
     claims.extend(cross_currency_swap(reference_date)?);
-    let csa: CsaTerms = read_json(&data_dir.join("csa_terms.json"))?;
+    let csa: CSATerms = read_json(&data_dir.join("csa_terms.json"))?;
     println!(
         "CSA: variation margin = {}, thresholds = {}/{}, MTA = {} {}.",
-        csa.variation_margin,
-        csa.counterparty_threshold,
-        csa.own_threshold,
-        csa.minimum_transfer_amount,
-        csa.collateral_currency
+        csa.variation_margin(),
+        csa.counterparty_threshold(),
+        csa.own_threshold(),
+        csa.minimum_transfer_amount(),
+        csa.collateral_currency()
     );
     Ok(HashMap::from([(
         "portfolio".to_string(),
@@ -114,17 +114,17 @@ fn portfolio(data_dir: &Path, reference_date: Date) -> ExampleResult<HashMap<Str
     )]))
 }
 
-fn simulation_config(data_dir: &Path) -> ExampleResult<XvaEngineConfig> {
+fn simulation_config(data_dir: &Path) -> ExampleResult<XVAEngineConfig> {
     // The collateral curve uses ICP's factor with its own FX-implied term structure.
     Ok(read_json(&data_dir.join("xva_config.json"))?)
 }
 
 // Diagnostic controls for the Windows smoke test. Default runs retain the
 // checked-in monthly grid and Rayon's standard worker placement.
-fn run_config(data_dir: &Path) -> ExampleResult<XvaEngineConfig> {
+fn run_config(data_dir: &Path) -> ExampleResult<XVAEngineConfig> {
     let mut config = simulation_config(data_dir)?;
     if let Some(grid) = std::env::var_os("QS_CVA_GRID") {
-        config.frequency = grid.to_str().ok_or("invalid grid name")?.parse()?;
+        config = config.with_frequency(grid.to_str().ok_or("invalid grid name")?.parse()?);
     }
     if std::env::var("QS_CVA_MAIN_THREAD").as_deref() == Ok("1") {
         rayon::ThreadPoolBuilder::new()
@@ -141,30 +141,32 @@ fn main() -> ExampleResult<()> {
     let reference_date = context.quote_store().reference_date();
     println!("Reference date: {reference_date}");
     let mut netting_sets = portfolio(&data_dir, reference_date)?;
-    let mut engine = XvaEngine::new(&context, config)?;
+    let mut engine = XVAEngine::new(&context, config)?;
     let (result, cs01) = engine.run_with_cs01(&mut netting_sets)?;
 
     print_adjustments(&result);
     print_sensitivities(&result, &cs01);
-    print_profiles(&result.cubes);
+    print_profiles(result.cubes());
     Ok(())
 }
 
 fn print_adjustments(result: &ExposureResult) {
     println!("\nValuation adjustments (USD):");
-    if let Some(ref xva_values) = result.xva_values {
+    if let Some(xva_values) = result.xva_values() {
         for adjustment in xva_values {
             println!(
                 "  {:<12} {:<6} = {:>12.2}",
-                adjustment.netting_set, adjustment.measure, adjustment.value
+                adjustment.netting_set(),
+                adjustment.measure(),
+                adjustment.value()
             );
         }
     }
 }
 
-fn print_sensitivities(result: &ExposureResult, cs01: &[CdsSpreadSensitivity]) {
+fn print_sensitivities(result: &ExposureResult, cs01: &[CDSSpreadSensitivity]) {
     println!("\nModel input sensitivities (USD per unit):");
-    if let Some(ref sensitivities) = result.sensitivities {
+    if let Some(sensitivities) = result.sensitivities() {
         let mut sorted: Vec<_> = sensitivities.iter().collect();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
         let is_credit_or_funding = |label: &str| label.contains(".CVA.") || label.contains(".FVA.");
@@ -186,28 +188,31 @@ fn print_sensitivities(result: &ExposureResult, cs01: &[CdsSpreadSensitivity]) {
     for row in cs01 {
         println!(
             "  {} {} = {:.6} {}/bp",
-            row.netting_set, row.quote, row.amount_per_bp, row.currency
+            row.netting_set(),
+            row.quote(),
+            row.amount_per_bp(),
+            row.currency()
         );
     }
 }
 
-fn print_profiles(cubes: &[NpvCube]) {
+fn print_profiles(cubes: &[NPVCube]) {
     println!("\nRaw exposure profile (USD, before variation margin):");
     for cube in cubes {
         let (epe, ene, mean_npv) = cube.exposure_profiles();
-        println!("  Netting set: {}", cube.trade_id);
+        println!("  Netting set: {}", cube.trade_id());
         println!(
             "  {:<8} {:>14} {:>14} {:>14}",
             "Date", "EPE", "ENE", "Mean NPV"
         );
-        for (index, date) in cube.dates.iter().enumerate().take(12) {
+        for (index, date) in cube.dates().iter().enumerate().take(12) {
             println!(
                 "  {:<8} {:>14.2} {:>14.2} {:>14.2}",
                 date, epe[index], ene[index], mean_npv[index]
             );
         }
-        if cube.dates.len() > 12 {
-            println!("  ... ({} more dates)", cube.dates.len() - 12);
+        if cube.dates().len() > 12 {
+            println!("  ... ({} more dates)", cube.dates().len() - 12);
         }
     }
 }
@@ -224,13 +229,10 @@ mod tests {
         let context = market(&data_dir)?;
         let reference_date = context.quote_store().reference_date();
         let mut config = simulation_config(&data_dir)?;
-        config.frequency = Frequency::Semiannual;
-        let mut engine = XvaEngine::new(&context, config.clone())?;
+        config = config.with_frequency(Frequency::Semiannual);
+        let mut engine = XVAEngine::new(&context, config.clone())?;
         let (result, cs01) = engine.run_with_cs01(&mut portfolio(&data_dir, reference_date)?)?;
-        let inputs = result
-            .sensitivities
-            .as_deref()
-            .ok_or("missing input risks")?;
+        let inputs = result.sensitivities().ok_or("missing input risks")?;
         assert!(inputs
             .iter()
             .any(|(label, _)| label.starts_with("portfolio.CVA.survival_per_unit.")));
@@ -240,10 +242,10 @@ mod tests {
         assert!(inputs.iter().all(|(label, _)| !label.contains(QUOTE)));
         let projected = cs01
             .iter()
-            .find(|row| row.quote == QUOTE)
+            .find(|row| row.quote() == QUOTE)
             .ok_or("missing 3Y CS01")?;
-        assert_eq!(projected.currency, Currency::USD);
-        assert_eq!(projected.netting_set, "portfolio");
+        assert_eq!(projected.currency(), Currency::USD);
+        assert_eq!(projected.netting_set(), "portfolio");
 
         let bumped_cva = |shift_bp: f64| -> ExampleResult<f64> {
             let mut quotes = context.quote_store().clone();
@@ -255,23 +257,22 @@ mod tests {
             ));
             let mut bumped = context.clone().with_quote_store(quotes);
             bumped.initialize()?;
-            let mut engine = XvaEngine::new(&bumped, config.clone())?;
+            let mut engine = XVAEngine::new(&bumped, config.clone())?;
             let result = engine.run(&mut portfolio(&data_dir, reference_date)?)?;
             let cva = result
-                .xva_values
-                .as_deref()
+                .xva_values()
                 .unwrap_or_default()
                 .iter()
-                .find(|row| row.measure == "CVA" && row.netting_set == "portfolio")
+                .find(|row| row.measure() == "CVA" && row.netting_set() == "portfolio")
                 .ok_or("missing CVA")?;
-            Ok(cva.value)
+            Ok(cva.value())
         };
         let central = (bumped_cva(BUMP_BP)? - bumped_cva(-BUMP_BP)?) / (2.0 * BUMP_BP);
         assert!(central.abs() > 1e-3);
         assert!(
-            (central - projected.amount_per_bp).abs() < 1e-4,
+            (central - projected.amount_per_bp()).abs() < 1e-4,
             "central = {central}, projected = {} USD/bp",
-            projected.amount_per_bp
+            projected.amount_per_bp()
         );
         Ok(())
     }

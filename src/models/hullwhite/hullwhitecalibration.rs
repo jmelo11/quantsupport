@@ -1,3 +1,5 @@
+//! Calibrates Hull–White short-rate volatilities and measures the pricing errors of the fitted schedule.
+
 use crate::{
     ad::scalar::Scalar,
     calibration::{
@@ -26,11 +28,116 @@ use crate::{
     },
 };
 
-use super::{
-    hullwhitecalibrationquality::{HullWhiteCalibrationQuality, HullWhiteCalibrationRecord},
-    hullwhitemodel::HullWhite,
-    parameters::hull_white_piecewise_variance,
-};
+use super::{hullwhitemodel::HullWhite, parameters::hull_white_piecewise_variance};
+
+/// Compares the market and Hull–White prices of one caplet or swaption at its expiry.
+///
+/// Prices and residuals are per unit of notional. Compare both the independent
+/// constant-volatility price and the final interval schedule with the market.
+#[derive(Clone, Debug)]
+pub struct HullWhiteCalibrationRecord {
+    identifier: String,
+    expiry: Period,
+    t: f64,
+    big_t: f64,
+    market_vol: f64,
+    market_price: f64,
+    model_price: f64,
+    schedule_price: f64,
+    calibrated_sigma: f64,
+    forward_rate: f64,
+    effective_strike: f64,
+}
+
+impl HullWhiteCalibrationRecord {
+    /// Quote identifier used for calibration.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Caplet / swaption expiry period.
+    #[must_use]
+    pub const fn expiry(&self) -> Period {
+        self.expiry
+    }
+
+    /// Year-fraction to expiry.
+    #[must_use]
+    pub const fn t(&self) -> f64 {
+        self.t
+    }
+
+    /// Year-fraction to payment (caplet) or last swap date (swaption).
+    #[must_use]
+    pub const fn big_t(&self) -> f64 {
+        self.big_t
+    }
+
+    /// Market Black or normal volatility, sampled from the configured surface/
+    /// cube when configuration-based calibration is used, otherwise the raw quote.
+    #[must_use]
+    pub const fn market_vol(&self) -> f64 {
+        self.market_vol
+    }
+
+    /// Target price derived from market vol.
+    #[must_use]
+    pub const fn market_price(&self) -> f64 {
+        self.market_price
+    }
+
+    /// Instrument price at its independently calibrated constant sigma.
+    #[must_use]
+    pub const fn model_price(&self) -> f64 {
+        self.model_price
+    }
+
+    /// Instrument price using the assembled schedule's variance up to expiry.
+    #[must_use]
+    pub const fn schedule_price(&self) -> f64 {
+        self.schedule_price
+    }
+
+    /// Signed repricing error, equal to `schedule_price - market_price`.
+    #[must_use]
+    pub const fn schedule_residual(&self) -> f64 {
+        self.schedule_price - self.market_price
+    }
+
+    /// Equivalent constant short-rate volatility from time zero to this expiry.
+    #[must_use]
+    pub const fn calibrated_sigma(&self) -> f64 {
+        self.calibrated_sigma
+    }
+
+    /// Forward rate at the expiry.
+    #[must_use]
+    pub const fn forward_rate(&self) -> f64 {
+        self.forward_rate
+    }
+
+    /// Effective strike used in calibration (after ATM/Relative resolution).
+    #[must_use]
+    pub const fn effective_strike(&self) -> f64 {
+        self.effective_strike
+    }
+}
+
+/// Repricing errors across all expiries fitted by
+/// [`HullWhite::calibrate_with_configuration`](crate::models::hullwhite::hullwhitemodel::HullWhite::calibrate_with_configuration).
+#[derive(Clone, Debug)]
+pub struct HullWhiteCalibrationQuality {
+    records: Vec<HullWhiteCalibrationRecord>,
+}
+
+impl HullWhiteCalibrationQuality {
+    /// Per-expiry calibration records.
+    #[must_use]
+    pub fn records(&self) -> &[HullWhiteCalibrationRecord] {
+        &self.records
+    }
+}
 
 /// Piecewise-constant time-dependent volatility for the Hull-White model.
 ///
@@ -292,7 +399,7 @@ fn extract_calibration_params(
             let df_start = curve.discount_factor_from_time(t)?;
             let df_end = curve.discount_factor_from_time(big_t)?;
             let fwd = (df_start / df_end - 1.0) / tau;
-            let effective_strike = details.strike().unwrap_or(Strike::Atm).resolve(fwd);
+            let effective_strike = details.strike().unwrap_or(Strike::ATM).resolve(fwd);
             Ok((t, big_t, fwd, effective_strike, 0.0))
         }
         CalibrationInstrumentType::EuropeanSwaption(_) => {
@@ -312,7 +419,7 @@ fn extract_calibration_params(
             let df_start = curve.discount_factor_from_time(t)?;
             let df_end = curve.discount_factor_from_time(big_t)?;
             let fwd_swap = (df_start - df_end) / annuity;
-            let effective_strike = details.strike().unwrap_or(Strike::Atm).resolve(fwd_swap);
+            let effective_strike = details.strike().unwrap_or(Strike::ATM).resolve(fwd_swap);
             Ok((t, big_t, fwd_swap, effective_strike, annuity))
         }
         other => Err(QSError::InvalidValueErr(format!(
@@ -343,7 +450,7 @@ fn annual_swap_schedule(
 }
 
 /// Objective for HW calibration: f(sigma) = `model_price(sigma_p)` - `market_price`.
-struct HwCalibrationObjective<'a, 'b> {
+struct HWCalibrationObjective<'a, 'b> {
     hw: &'a HullWhite<'b, f64>,
     instrument: &'a CalibrationInstrument,
     market_vol: f64,
@@ -352,7 +459,7 @@ struct HwCalibrationObjective<'a, 'b> {
     curve: &'a dyn InterestRatesTermStructure<f64>,
 }
 
-impl<'a, 'b> HwCalibrationObjective<'a, 'b> {
+impl<'a, 'b> HWCalibrationObjective<'a, 'b> {
     const fn pricer(&self, sigma: f64) -> HullWhiteCalibration<'a, 'b> {
         HullWhiteCalibration {
             hw: self.hw,
@@ -366,18 +473,18 @@ impl<'a, 'b> HwCalibrationObjective<'a, 'b> {
     fn solve_sigma(&self) -> Result<f64> {
         let solver = Bisection::<Self>::new(1e-8, 2.0, 200);
         let solution = solver.solve(self)?;
-        if !matches!(solution.status, SolutionStatus::Converged)
-            || !solution.x.is_finite()
-            || !solution.f.is_finite()
+        if !matches!(solution.status(), SolutionStatus::Converged)
+            || !solution.x().is_finite()
+            || !solution.f().is_finite()
         {
             return Err(QSError::SolverErr(format!(
                 "Hull-White sigma fit failed for {} at volatility {} (residual {})",
                 self.instrument.pillar_label(),
                 self.market_vol,
-                solution.f
+                solution.f()
             )));
         }
-        Ok(solution.x)
+        Ok(*solution.x())
     }
 
     // All bond options in a caplet or a Jamshidian decomposition share
@@ -438,7 +545,6 @@ impl<'a, 'b> HwCalibrationObjective<'a, 'b> {
             market_price,
             model_price,
             schedule_price,
-            schedule_residual: schedule_price - market_price,
             calibrated_sigma,
             forward_rate,
             effective_strike,
@@ -446,7 +552,7 @@ impl<'a, 'b> HwCalibrationObjective<'a, 'b> {
     }
 }
 
-impl ContFunc<f64> for HwCalibrationObjective<'_, '_> {
+impl ContFunc<f64> for HWCalibrationObjective<'_, '_> {
     fn call(&self, sigma: &f64) -> Result<f64> {
         let pricer = self.pricer(*sigma);
         let model = pricer.price(self.instrument)?;
@@ -707,7 +813,7 @@ impl HullWhite<'_, f64> {
         for instrument in cal_instruments {
             let (expiry_time, ..) =
                 extract_calibration_params(instrument, reference_date, day_counter, curve)?;
-            let objective = HwCalibrationObjective {
+            let objective = HWCalibrationObjective {
                 hw: self,
                 instrument,
                 market_vol: instrument.quote_value(),
@@ -722,7 +828,7 @@ impl HullWhite<'_, f64> {
         let quote_bump = 1e-6;
         for (expiry, objective) in &objectives {
             let sigma = objective.solve_sigma()?;
-            let bumped = HwCalibrationObjective {
+            let bumped = HWCalibrationObjective {
                 market_vol: objective.market_vol + quote_bump,
                 ..*objective
             };
@@ -733,10 +839,11 @@ impl HullWhite<'_, f64> {
         let mut labels = Vec::with_capacity(instrument_count);
         for ((_, objective), (_, sigma, _)) in objectives.into_iter().zip(fits) {
             let record = objective.calibration_record(sigma, &schedule)?;
-            if record.schedule_residual.abs() > 1e-8 {
+            if record.schedule_residual().abs() > 1e-8 {
                 return Err(QSError::SolverErr(format!(
                     "Hull-White repricing residual {} exceeds 1e-8 per unit for {}",
-                    record.schedule_residual, record.identifier
+                    record.schedule_residual(),
+                    record.identifier
                 )));
             }
             labels.push(record.identifier.clone());
@@ -878,12 +985,12 @@ mod tests {
         for record in &quality.records {
             assert!((record.model_price - record.market_price).abs() < 1e-12);
             assert!(
-                (record.schedule_price - record.market_price - record.schedule_residual).abs()
+                (record.schedule_price - record.market_price - record.schedule_residual()).abs()
                     < 1e-14
             );
         }
         for (record, expected) in [(first, 603.29), (second, 996.33), (third, 1169.17)] {
-            assert!(record.schedule_residual.abs() < 1e-12);
+            assert!(record.schedule_residual().abs() < 1e-12);
             assert!(record.schedule_price.mul_add(1_000_000.0, -expected).abs() < 0.01);
         }
         let starts: Vec<_> = model
@@ -1037,7 +1144,7 @@ mod tests {
         let configuration = ModelCalibrationConfiguration::new(CalibrationSource::Surface {
             market_index: MarketIndex::SOFR,
         })
-        .with_strike(Strike::Atm);
+        .with_strike(Strike::ATM);
         let mut hw = HullWhite::new(0.1, &curve);
         hw.calibrate_with_configuration(&configuration, &store, &quote_store, &curve, Level::Mid)?;
 
@@ -1091,7 +1198,7 @@ mod tests {
         let calibration_basket = CalibrationBasket::all()
             .with_expiries(vec![Period::new(1, TimeUnit::Years)])
             .with_tenors(vec![Period::new(3, TimeUnit::Months)])
-            .with_strike(Strike::Atm);
+            .with_strike(Strike::ATM);
         let configuration = ModelCalibrationConfiguration::new(CalibrationSource::Surface {
             market_index: MarketIndex::SOFR,
         })

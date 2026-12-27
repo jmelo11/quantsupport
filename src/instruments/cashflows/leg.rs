@@ -3,7 +3,7 @@ use crate::{
     core::{collateral::Discountable, instrument::AssetClass, trade::Side},
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    instruments::cashflows::cashflowtype::CashflowType,
+    instruments::cashflows::{cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon},
     rates::interestrate::InterestRate,
     time::{date::Date, daycounter::DayCounter},
 };
@@ -95,12 +95,9 @@ where
         &mut self.cashflows
     }
 
-    /// Filters floating coupons on a valuation copy. Contractual dates and
-    /// the original leg are preserved when preparing a cashflow report.
-    pub(crate) fn retain_floating_coupons(
-        &mut self,
-        required: impl Fn(&super::floatingratecoupon::FloatingRateCoupon<T>) -> bool,
-    ) {
+    /// Removes floating coupons that fail the predicate. Other cashflows and
+    /// the contractual first and last payment dates remain unchanged.
+    pub fn retain_floating_coupons(&mut self, required: impl Fn(&FloatingRateCoupon<T>) -> bool) {
         self.cashflows.retain(|flow| match flow {
             CashflowType::FloatingRateCoupon(coupon) => required(coupon),
             _ => true,
@@ -145,7 +142,7 @@ where
     }
 
     /// Sets the payment direction when orienting the legs of a trade.
-    pub(crate) const fn set_side(&mut self, side: Side) {
+    pub const fn set_side(&mut self, side: Side) {
         self.side = side;
     }
 

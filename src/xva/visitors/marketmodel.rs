@@ -9,13 +9,13 @@
 
 #![deny(missing_docs)]
 
-use crate::models::lgm::marketpathplan::MarketPathPlan;
 use crate::{
     ad::scalar::Scalar,
     core::marketdatahandling::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
-        fxrequest::FxRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
+        fxrequest::FXRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
     },
+    models::lgm::marketpathplan::MarketPathPlan,
     time::date::Date,
     utils::errors::Result,
     xva::visitors::preprocessorexecutor::SimulationRequest,
@@ -34,25 +34,20 @@ pub type PathScenario<T> = Vec<Vec<SimulationResponse<T>>>;
 /// Each field corresponds to a request category in [`SimulationRequest`].
 /// Fields can be `None` for unrequested, inactive, or unsupported categories;
 /// absence does not establish that no corresponding request was supplied.
+#[derive(Default)]
 pub struct SimulationResponse<T: Scalar> {
     /// Simulated discount factor.
-    pub discounts: Option<T>,
+    discounts: Option<T>,
     /// Simulated forward rate.
-    pub forward_rates: Option<T>,
+    forward_rates: Option<T>,
     /// Simulated FX rate.
-    pub fx_rates: Option<T>,
+    fx_rates: Option<T>,
     /// Simulated spot observation.
-    pub spots: Option<T>,
+    spots: Option<T>,
     /// Simulated path-dependent observation.
-    pub path_dependent_observations: Option<T>,
+    path_dependent_observations: Option<T>,
     /// Numeraire value.
-    pub numeraire: Option<T>,
-}
-
-impl<T: Scalar> Default for SimulationResponse<T> {
-    fn default() -> Self {
-        Self::new()
-    }
+    numeraire: Option<T>,
 }
 
 impl<T> SimulationResponse<T>
@@ -70,6 +65,72 @@ where
             path_dependent_observations: None,
             numeraire: None,
         }
+    }
+
+    /// Returns the discount factor, when available.
+    #[must_use]
+    pub const fn discounts(&self) -> Option<T> {
+        self.discounts
+    }
+
+    /// Sets the discount factor. Use `None` to clear the observation.
+    pub const fn set_discounts(&mut self, value: Option<T>) {
+        self.discounts = value;
+    }
+
+    /// Returns the annual forward rate as a decimal, when available.
+    #[must_use]
+    pub const fn forward_rates(&self) -> Option<T> {
+        self.forward_rates
+    }
+
+    /// Sets the annual forward rate as a decimal. Use `None` to clear the observation.
+    pub const fn set_forward_rates(&mut self, value: Option<T>) {
+        self.forward_rates = value;
+    }
+
+    /// Returns the FX conversion rate, when available.
+    #[must_use]
+    pub const fn fx_rates(&self) -> Option<T> {
+        self.fx_rates
+    }
+
+    /// Sets the FX conversion rate. Use `None` to clear the observation.
+    pub const fn set_fx_rates(&mut self, value: Option<T>) {
+        self.fx_rates = value;
+    }
+
+    /// Returns the spot observation, when available.
+    #[must_use]
+    pub const fn spots(&self) -> Option<T> {
+        self.spots
+    }
+
+    /// Sets the spot observation. Use `None` to clear the observation.
+    pub const fn set_spots(&mut self, value: Option<T>) {
+        self.spots = value;
+    }
+
+    /// Returns the path-dependent observation, when available.
+    #[must_use]
+    pub const fn path_dependent_observations(&self) -> Option<T> {
+        self.path_dependent_observations
+    }
+
+    /// Sets the path-dependent observation. Use `None` to clear the observation.
+    pub const fn set_path_dependent_observations(&mut self, value: Option<T>) {
+        self.path_dependent_observations = value;
+    }
+
+    /// Returns the numeraire, when available.
+    #[must_use]
+    pub const fn numeraire(&self) -> Option<T> {
+        self.numeraire
+    }
+
+    /// Sets the numeraire. Use `None` to clear the observation.
+    pub const fn set_numeraire(&mut self, value: Option<T>) {
+        self.numeraire = value;
     }
 }
 
@@ -143,36 +204,18 @@ pub trait MarketModel<T: Scalar>: Send + Sync {
     ) -> Result<SimulationResponse<T>> {
         let mut response = SimulationResponse::new();
 
-        match &request.forward_rate_request {
-            Some(req) => {
-                let rate = self.resolve_forward_rate_request(eval_date, req)?;
-                response.forward_rates = Some(rate);
-            }
-            None => response.forward_rates = None,
+        if let Some(forward) = request.forward_rate_request() {
+            response.forward_rates = Some(self.resolve_forward_rate_request(eval_date, forward)?);
         }
-
-        match &request.fx_request {
-            Some(req) => {
-                let rate = self.resolve_fx_request(eval_date, req)?;
-                response.fx_rates = Some(rate);
-            }
-            None => response.fx_rates = None,
+        if let Some(fx) = request.fx_request() {
+            response.fx_rates = Some(self.resolve_fx_request(eval_date, fx)?);
         }
-
-        match &request.spot_request {
-            Some(req) => {
-                let spot = self.resolve_spot_request(eval_date, req)?;
-                response.spots = Some(spot);
-            }
-            None => response.spots = None,
+        if let Some(spot) = request.spot_request() {
+            response.spots = Some(self.resolve_spot_request(eval_date, spot)?);
         }
-
-        match &request.path_dependent_request {
-            Some(req) => {
-                let obs = self.resolve_path_dependent_request(eval_date, req)?;
-                response.path_dependent_observations = Some(obs);
-            }
-            None => response.path_dependent_observations = None,
+        if let Some(path) = request.path_dependent_request() {
+            response.path_dependent_observations =
+                Some(self.resolve_path_dependent_request(eval_date, path)?);
         }
 
         Ok(response)
@@ -196,7 +239,7 @@ pub trait MarketModel<T: Scalar>: Send + Sync {
     ///
     /// # Errors
     /// Returns an error if the FX rate cannot be resolved.
-    fn resolve_fx_request(&self, eval_date: Date, request: &FxRequest) -> Result<T>;
+    fn resolve_fx_request(&self, eval_date: Date, request: &FXRequest) -> Result<T>;
     /// Resolves a spot observation from the simulated state.
     ///
     /// # Errors

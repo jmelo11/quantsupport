@@ -18,7 +18,7 @@ that model.
 The volatility type is Black or Normal. The smile coordinate can be strike,
 delta, or log-moneyness.
 
-Strikes are given as `Absolute`, `Atm`, or `Relative`. The generic
+Strikes are given as `Absolute`, `ATM`, or `Relative`. The generic
 `Strike::resolve` turns them into \\(K\\), \\(F\\), and
 \\(F+\text{spread}\\). The Black and Hull–White caplet and cap pricers read
 `Relative(p)` differently, as \\(F(1+p)\\). When you need an exact contract
@@ -53,7 +53,7 @@ Extrapolation:
 Interpolation works directly on volatilities. It does not guarantee an
 arbitrage-free surface.
 
-An FX market can store one direction of a currency pair. `OrientedFxVolSurface`
+An FX market can store one direction of a currency pair. `OrientedFXVolSurface`
 answers requests for the reverse pair and maps the strike with \\(K\mapsto1/K\\).
 
 The smile type of a surface does not mean the library converts between strike,

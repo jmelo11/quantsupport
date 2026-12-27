@@ -86,21 +86,21 @@ where
         for _ in 0..self.max_iter() {
             fval = f.call(&x)?;
             if fval.abs() < self.ftol() {
-                return Ok(OptimizerSolution {
+                return Ok(OptimizerSolution::new(
                     x,
-                    f: fval,
-                    status: SolutionStatus::Converged,
-                    jacobian: None,
-                });
+                    fval,
+                    SolutionStatus::Converged,
+                    None,
+                ));
             }
             x = x - self.step(&x, f, fval)?;
         }
-        Ok(OptimizerSolution {
+        Ok(OptimizerSolution::new(
             x,
-            f: fval,
-            status: SolutionStatus::NotConverged,
-            jacobian: None,
-        })
+            fval,
+            SolutionStatus::NotConverged,
+            None,
+        ))
     }
 }
 

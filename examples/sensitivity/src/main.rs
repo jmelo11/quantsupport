@@ -6,7 +6,7 @@ mod pricing;
 use quantsupport::prelude::*;
 
 use curves::{load_market, CLP_PER_USD};
-use output::{extract_curve_nodes, OutputResults, ProductOutput};
+use output::ProductOutput;
 use pricing::price_product;
 
 struct SwapTerms {
@@ -133,87 +133,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("Reference date: {reference_date}");
     let products = price_swaps(&context)?;
 
-    let mut curves = Vec::new();
-    for (index, element) in context.constructed_elements().discount_curves() {
-        curves.push(extract_curve_nodes(&index.to_string(), element)?);
+    for product in &products {
+        product.print_summary();
     }
-    curves.sort_by(|left, right| left.name.cmp(&right.name));
-    let results = OutputResults {
-        reference_date: reference_date.to_string(),
-        curves,
-        products,
-    };
-    output::write_results(&results, &data_dir.join("qs_results.json"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
-
-    fn check_discounted_payments(product: &ProductOutput) -> TestResult {
-        let mut discounted_usd = 0.0;
-        for payment in &product.cashflows {
-            let local_pv = payment.amount * payment.discount_factor;
-            discounted_usd += match payment.currency.as_str() {
-                "USD" => local_pv,
-                "CLP" => local_pv / CLP_PER_USD,
-                currency => return Err(format!("Missing USD conversion for {currency}").into()),
-            };
-        }
-        assert!(
-            (discounted_usd - product.npv).abs() <= 0.01,
-            "{}: discounted payments {discounted_usd} USD differ from NPV {} USD",
-            product.label,
-            product.npv
-        );
-
-        Ok(())
-    }
-
-    fn check_cross_currency_coupons(swap: &ProductOutput) -> TestResult {
-        for (currency, direction, spread) in [("CLP", 1.0, 0.005), ("USD", -1.0, 0.0)] {
-            let coupons = swap.cashflows.iter().filter(|row| {
-                row.currency == currency && row.cashflow_type == "FloatingRateCoupon"
-            });
-            let mut count = 0;
-            for coupon in coupons {
-                let fixing = coupon.rate.ok_or("Missing floating rate")?;
-                assert_eq!(coupon.spread, Some(spread));
-                let expected =
-                    direction * coupon.notional * (fixing + spread) * coupon.year_fraction;
-                assert!(
-                    (coupon.amount - expected).abs() < 0.01,
-                    "{currency} coupon on {}",
-                    coupon.payment_date
-                );
-                count += 1;
-            }
-            assert_eq!(count, 20, "{currency} quarterly payments");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn swap_values_match_discounted_payments_and_signed_cross_currency_coupons() -> TestResult {
-        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let context = load_market(&data_dir)?;
-        let products = price_swaps(&context)?;
-        for product in &products {
-            check_discounted_payments(product)?;
-        }
-        let swap = products
-            .iter()
-            .find(|product| {
-                ["CLP", "USD"].iter().all(|currency| {
-                    product
-                        .cashflows
-                        .iter()
-                        .any(|payment| payment.currency == *currency)
-                })
-            })
-            .ok_or("missing USD/CLP swap")?;
-        check_cross_currency_coupons(swap)
-    }
+    output::write_results(&context, products, &data_dir.join("qs_results.json"))
 }

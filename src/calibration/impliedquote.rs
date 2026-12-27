@@ -1,4 +1,6 @@
-//! Implied calibration quotes evaluated against existing curves.
+//! Par rates and market prices implied by a set of calibrated yield curves.
+
+use std::{collections::HashMap, hash::BuildHasher};
 
 use crate::{
     calibration::calibrationpricer::CalibrationInstrumentPricer,
@@ -17,16 +19,28 @@ use crate::{
     },
     utils::errors::{QSError, Result},
 };
-use std::{collections::HashMap, hash::BuildHasher};
 
-/// Prices native calibration quotes against existing curves at the context date.
+// Newton starting values follow each instrument's market quotation convention.
+const INITIAL_FUTURES_PRICE: f64 = 95.0;
+const INITIAL_BOND_PRICE_PER_100: f64 = 100.0;
+const INITIAL_RATE: f64 = 0.03;
+const MAX_ITERATIONS: usize = 80;
+const MIN_ABS_QUOTE_SENSITIVITY: f64 = 1e-14;
+const QUOTE_STEP_TOLERANCE: f64 = 1e-12;
+
+/// Finds the quote that makes a calibration instrument trade at fair value
+/// on the supplied discount and projection curves.
+///
+/// Use these quotes to express risk in a different set of market instruments
+/// or to quote a market projected to a future valuation date. The pricing
+/// context supplies the valuation date, historical fixings and FX spot rates.
 pub struct ImpliedQuotePricer<'a, S> {
     context: &'a PricingContext,
     curves: &'a HashMap<MarketIndex, DiscountCurveElement, S>,
 }
 
 impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
-    /// Binds implied quotation to the context and its constructed curves.
+    /// Selects the valuation context and the curves used to reprice each instrument.
     #[must_use]
     pub const fn new(
         context: &'a PricingContext,
@@ -35,7 +49,11 @@ impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
         Self { context, curves }
     }
 
-    /// Solves native quotes without changing or bootstrapping the supplied curves.
+    /// Solves for each quote in input order, keeping the supplied curves fixed.
+    ///
+    /// Newton's method divides the pricing residual by the instrument's
+    /// sensitivity to its quote. The convergence tolerance applies to the
+    /// resulting step in the instrument's own quote units.
     ///
     /// # Errors
     /// Returns an error for missing dependencies, incompatible dates, or failed convergence.
@@ -58,7 +76,7 @@ impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
                     BootstrappedCurve::from_runtime_curve(
                         index.clone(),
                         curve.curve().clone_curve()?,
-                    ),
+                    )?,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -85,16 +103,16 @@ impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
                     })
                     .transpose()?;
                 let mut value = if *details.instrument() == QuoteInstrument::Future {
-                    95.0
+                    INITIAL_FUTURES_PRICE
                 } else if *details.instrument() == QuoteInstrument::FixedRateBond
                     && details.bond_calibration_strategy()
                         == Some(BondCalibrationStrategy::AnchorPrice)
                 {
-                    100.0
+                    INITIAL_BOND_PRICE_PER_100
                 } else {
-                    0.03
+                    INITIAL_RATE
                 };
-                for _ in 0..80 {
+                for _ in 0..MAX_ITERATIONS {
                     let quote = Quote::new(details.clone(), QuoteLevels::with_mid(value));
                     let built =
                         quote.build_instrument(context.evaluation_date(), Level::Mid, fx)?;
@@ -103,12 +121,14 @@ impl<'a, S: BuildHasher> ImpliedQuotePricer<'a, S> {
                         CalibrationInstrument::new(quote, Level::Mid, built, value, pillar);
                     let residual = evaluator.price(&instrument)?;
                     let derivative = evaluator.sensitivity(&instrument)?;
-                    if !residual.is_finite() || !derivative.is_finite() || derivative.abs() < 1e-14
+                    if !residual.is_finite()
+                        || !derivative.is_finite()
+                        || derivative.abs() < MIN_ABS_QUOTE_SENSITIVITY
                     {
                         break;
                     }
                     let delta = residual / derivative;
-                    if delta.abs() < 1e-12 {
+                    if delta.abs() < QUOTE_STEP_TOLERANCE {
                         return Ok(value);
                     }
                     value -= delta;

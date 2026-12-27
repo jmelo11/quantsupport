@@ -1,13 +1,13 @@
 //! Trinomial-tree valuation of callable bond trades.
-use super::bondpricer::{
-    bond_market_data_request, contractual_market_request, discounted_value, evaluate_bond,
-    solve_spread, BondPricingEngine, BondState, BondValuation,
-};
+
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::{
-    bondevents::BondEventGrid,
+    bondanalytics::{bracketed_root, BondRoot},
+    bondevents::{bond_event_grid, BondEventGrid},
+    bondpricer::{BondPricingEngine, BondState, BondValuation},
     callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
 };
-use crate::instruments::fixedincome::bondterms::BondTerms;
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{
@@ -15,17 +15,14 @@ use crate::{
         evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
+        pricerconfiguration::{InstrumentType, PricerImplementation},
         request::{HandleCashflows, Request},
     },
     indices::marketindex::MarketIndex,
-    utils::errors::Result,
+    instruments::fixedincome::{bondterms::BondTerms, steppedcouponbond::SteppedCouponBondTrade},
+    models::hullwhite::parameters::transition_variances,
+    utils::errors::{QSError, Result},
 };
-use crate::{
-    core::pricerconfiguration::PricerImplementation,
-    instruments::fixedincome::steppedcouponbond::SteppedCouponBondTrade,
-    models::hullwhite::parameters::transition_variances, utils::errors::QSError,
-};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Prices issuer-call bonds on a recombining trinomial tree.
 ///
@@ -40,8 +37,10 @@ pub struct TreeBasedBondPricer {
 impl TreeBasedBondPricer {
     /// Creates an engine that reads quote and settlement terms from each trade.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            discount_policy: None,
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -187,16 +186,12 @@ fn fit_lattice<T: Scalar>(
     alpha: f64,
     sigma_schedule: &[(f64, T)],
 ) -> Result<FittedLattice<T>> {
-    let time_step =
-        terms.maturity_time
-            / f64::from(u32::try_from(terms.steps).map_err(|_| {
-                QSError::InvalidValueErr("Bond lattice step count exceeds u32".into())
-            })?);
-    let variances = transition_variances(alpha, sigma_schedule, terms.steps, time_step)?;
+    let time_step = terms.time_step();
+    let variances = transition_variances(alpha, sigma_schedule, terms.steps(), time_step)?;
     let (transitions, spacings) = lattice_transitions(alpha, &variances, time_step)?;
 
     let mut state_prices = BTreeMap::from([(0_i32, T::one())]);
-    let mut shifts = Vec::with_capacity(terms.steps);
+    let mut shifts = Vec::with_capacity(terms.steps());
     for (step, layer) in transitions.iter().enumerate() {
         let state_spacing = spacings[step];
         let weighted_state_price = state_prices.iter().fold(T::zero(), |total, (node, value)| {
@@ -256,7 +251,7 @@ impl<T: Scalar> FittedLattice<T> {
     fn value(&self, terms: &BondEventGrid<T>, spread: T) -> Result<T> {
         let time_step = self.time_step;
         let transitions = &self.transitions;
-        let final_cashflow = terms.cashflows[terms.steps];
+        let final_cashflow = terms.cashflows()[terms.steps()];
         let final_nodes = transitions.last().map_or_else(
             || BTreeSet::from([0]),
             |layer| {
@@ -271,7 +266,7 @@ impl<T: Scalar> FittedLattice<T> {
             .map(|node| (node, final_cashflow))
             .collect::<BTreeMap<_, _>>();
 
-        for step in (0..terms.steps).rev() {
+        for step in (0..terms.steps()).rev() {
             let mut previous_values = BTreeMap::new();
             for (node, transition) in &transitions[step] {
                 let expected = [
@@ -293,7 +288,7 @@ impl<T: Scalar> FittedLattice<T> {
                     expected.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
                 previous_values.insert(
                     *node,
-                    terms.calls[step].apply(continuation, terms.cashflows[step]),
+                    terms.calls()[step].apply(continuation, terms.cashflows()[step]),
                 );
             }
             values = previous_values;
@@ -305,12 +300,8 @@ impl<T: Scalar> FittedLattice<T> {
     }
 }
 impl BondPricingEngine for TreeBasedBondPricer {
-    const INSTRUMENT_TYPE: crate::core::pricerconfiguration::InstrumentType =
-        crate::core::pricerconfiguration::InstrumentType::SteppedCouponBond;
+    const INSTRUMENT_TYPE: InstrumentType = InstrumentType::SteppedCouponBond;
     type Model<T: Scalar> = Option<CallableBondModel<T>>;
-    fn policy(&self) -> Option<&dyn DiscountPolicy> {
-        self.discount_policy.as_deref()
-    }
     fn prepare(
         &self,
         trade: &impl BondTerms<Recorded>,
@@ -318,7 +309,7 @@ impl BondPricingEngine for TreeBasedBondPricer {
         context: &impl MarketDataProvider,
     ) -> Result<(MarketData, Self::Model<f64>)> {
         if trade.call_schedule().is_empty() {
-            let request = contractual_market_request(
+            let request = BondState::contractual_market_request(
                 trade,
                 Some(index),
                 context.evaluation_date(),
@@ -358,16 +349,27 @@ impl BondPricingEngine for TreeBasedBondPricer {
         target: f64,
     ) -> Result<f64> {
         let Some(callable) = model else {
-            return solve_spread(target, |spread| discounted_value(valuation, spread));
+            return bracketed_root(BondRoot::Spread, target, |spread| {
+                valuation.discounted_value(spread)
+            });
         };
-        let terms = callable.events(valuation)?;
-        let lattice = fit_lattice(
-            |time| valuation.curve.discount_factor_from_time(time),
-            &terms,
-            callable.parameters.alpha(),
-            callable.parameters.sigma_schedule(),
+        let terms = bond_event_grid(
+            valuation.leg(),
+            valuation.units(),
+            valuation.calls(),
+            valuation.cashflows(),
+            valuation.reference_date(),
+            callable.time_grid(),
         )?;
-        solve_spread(target, |spread| lattice.value(&terms, spread))
+        let lattice = fit_lattice(
+            |time| valuation.curve().discount_factor_from_time(time),
+            &terms,
+            callable.parameters().alpha(),
+            callable.parameters().sigma_schedule(),
+        )?;
+        bracketed_root(BondRoot::Spread, target, |spread| {
+            lattice.value(&terms, spread)
+        })
     }
     fn value<T: Scalar>(
         &self,
@@ -376,16 +378,23 @@ impl BondPricingEngine for TreeBasedBondPricer {
         spread: T,
     ) -> Result<T> {
         if let Some(callable) = model {
-            let terms = callable.events(valuation)?;
+            let terms = bond_event_grid(
+                valuation.leg(),
+                valuation.units(),
+                valuation.calls(),
+                valuation.cashflows(),
+                valuation.reference_date(),
+                callable.time_grid(),
+            )?;
             lattice_value(
-                |time| valuation.curve.discount_factor_from_time(time),
+                |time| valuation.curve().discount_factor_from_time(time),
                 &terms,
-                callable.parameters.alpha(),
-                callable.parameters.sigma_schedule(),
+                callable.parameters().alpha(),
+                callable.parameters().sigma_schedule(),
                 spread,
             )
         } else {
-            discounted_value(valuation, spread)
+            valuation.discounted_value(spread)
         }
     }
 }
@@ -400,10 +409,10 @@ impl Pricer for TreeBasedBondPricer {
         requests: &[Request],
         context: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        evaluate_bond(self, trade, requests, context)
+        BondState::evaluate(self, trade, requests, context)
     }
     fn market_data_request(&self, trade: &Self::Item) -> Option<MarketDataRequest> {
-        bond_market_data_request(self.policy(), trade, Self::INSTRUMENT_TYPE)
+        BondState::market_data_request(self, trade)
     }
     fn set_discount_policy(&mut self, policy: Box<Self::Policy>) {
         self.discount_policy = Some(policy);
@@ -459,7 +468,7 @@ pub mod test_support {
             .with_notional(FACE)
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Semiannual)
-            .with_coupons(vec![CashflowType::fixed(coupon)])
+            .with_coupons(vec![CashflowType::fixed(coupon, DayCounter::Actual365)])
             .with_notional_percentages(vec![1.0])
             .with_call_schedule(call_schedule)
             .build()
@@ -516,16 +525,16 @@ mod tests {
     use super::super::{
         backwardfourierevolutionbondpricer::{
             backward_fourier_value,
-            test_support::{fourier_pricer, fourier_provider, fourier_value},
+            test_support::{fourier_pricer, fourier_value},
             BackwardFourierEvolutionBondPricer,
         },
-        bondevents::{BondEventGrid, CallStep},
+        bondevents::bond_event_grid,
         bondpricer::{
             test_support::{
-                fixed_bond, fixed_pricer, fixed_value, provider, provider_with_method,
-                TestProvider, ALPHA, FACE, RATE,
+                fixed_bond, fixed_pricer, fixed_value, provider_with_method, TestProvider, ALPHA,
+                FACE, RATE,
             },
-            BondPricer,
+            BondPricer, ResolvedCashflow,
         },
     };
     use super::{lattice_value, test_support::*, TreeBasedBondPricer};
@@ -547,7 +556,7 @@ mod tests {
                 hullwhitemodel::HullWhite,
                 parameters::{hull_white_piecewise_variance, HullWhiteParameters},
             },
-            lgm::lgmcomponents::LgmRateModel,
+            lgm::lgmcomponents::LGMRateModel,
             modelconfiguration::ParameterSource,
         },
         quotes::{
@@ -579,18 +588,21 @@ mod tests {
         use_fourier: bool,
         bump: Option<(&str, f64)>,
     ) -> Result<PricingContext> {
-        let mut records: QuoteStoreRecords =
+        let records: QuoteStoreRecords =
             serde_json::from_str(include_str!("../../../examples/hullwhite/data/quotes.json"))
                 .map_err(|error| QSError::InvalidValueErr(error.to_string()))?;
+        let mut quotes = QuoteStore::try_from(records)?;
         if let Some((identifier, amount)) = bump {
-            let quote = records
-                .quotes
-                .iter_mut()
-                .find(|quote| quote.identifier == identifier)
+            let quote = quotes
+                .quote(identifier)
                 .ok_or_else(|| QSError::NotFoundErr(identifier.into()))?;
-            quote.mid = quote.mid.map(|value| value + amount);
+            let levels = quote.levels();
+            let mid = levels.value(Level::Mid)? + amount;
+            quotes.add_quote(Quote::new(
+                quote.details().clone(),
+                QuoteLevels::new(Some(mid), levels.bid(), levels.ask()),
+            ));
         }
-        let quotes = QuoteStore::try_from(records)?;
         let curve_json: serde_json::Value = serde_json::from_str(include_str!(
             "../../../examples/hullwhite/data/curve_specs.json"
         ))
@@ -685,14 +697,18 @@ mod tests {
             ),
         );
         let schedule = [(0.5, 0.01), (1.0, 0.02), (2.5, 0.005)];
-        let mut terms = BondEventGrid {
-            maturity_time: 3.0,
-            steps: 384,
-            cashflows: vec![0.0; 385],
-            calls: vec![CallStep::new(); 385],
-        };
-        terms.cashflows[384] = FACE;
-        terms.calls[256].call_price = Some(95.0);
+        let maturity = Date::new(2028, 1, 1);
+        let trade = bond(evaluation, maturity, 0.0, vec![]);
+        let redemption = [ResolvedCashflow::new(maturity, FACE)];
+        let controls = TimeGridConfiguration::new(128, 384, DayCounter::Actual365);
+        let terms = bond_event_grid(
+            trade.bond_leg(),
+            FACE,
+            &[CallScheduleEntry::new(Date::new(2027, 1, 1), 95.0)],
+            &redemption,
+            evaluation,
+            controls,
+        )?;
         let variance = hull_white_piecewise_variance(ALPHA, &schedule, 0.0, 2.0);
         let unit_variance = hull_white_piecewise_variance(ALPHA, &[(0.0, 1.0)], 0.0, 2.0);
         let equivalent_sigma = (variance / unit_variance).sqrt();
@@ -728,7 +744,14 @@ mod tests {
             (fourier - benchmark).abs() < 0.10,
             "piecewise Fourier {fourier} vs bond-option benchmark {benchmark}"
         );
-        terms.calls[256].call_price = None;
+        let terms = bond_event_grid(
+            trade.bond_leg(),
+            FACE,
+            &[],
+            &redemption,
+            evaluation,
+            controls,
+        )?;
         let straight = FACE * curve.discount_factor_from_time(3.0)?;
         assert!(
             (lattice_value(
@@ -799,8 +822,8 @@ mod tests {
                     "Expected Hull-White configuration".into(),
                 ));
             };
-            let lgm = LgmRateModel::from_configuration(
-                &ModelConfiguration::Lgm {
+            let lgm = LGMRateModel::from_configuration(
+                &ModelConfiguration::LGM {
                     lambda: 0.05,
                     parameter_source: parameter_source.clone(),
                 },
@@ -942,7 +965,7 @@ mod tests {
                         Period::new(2, TimeUnit::Years),
                     ])
                     .with_tenors(vec![Period::new(5, TimeUnit::Years)])
-                    .with_strike(Strike::Atm),
+                    .with_strike(Strike::ATM),
             );
             let configuration = PricerConfiguration::new(
                 InstrumentType::SteppedCouponBond,
@@ -957,7 +980,7 @@ mod tests {
             );
             let mut context = PricingContext::new()
                 .with_quote_store(quotes)
-                .with_constructed_elements(base.market_data.constructed_elements().clone())
+                .with_constructed_elements(base.market_data().constructed_elements().clone())
                 .with_volatility_cube_configurations(vec![VolatilityCubeConfiguration::new(
                     MarketIndex::SOFR,
                     VolatilityType::Black,
@@ -1028,10 +1051,7 @@ mod tests {
                 ),
             );
         }
-        let market = TestProvider {
-            evaluation_date: evaluation,
-            market_data: MarketData::new(HashMap::new(), elements),
-        };
+        let market = TestProvider::new(evaluation, MarketData::new(HashMap::new(), elements));
         let selected_policy = || -> Box<dyn DiscountPolicy> {
             Box::new(
                 FixedIncomeDiscountPolicy::new(false)
@@ -1039,7 +1059,7 @@ mod tests {
             )
         };
         let expected = FACE * (-0.08_f64 * 2.0).exp();
-        let straight = fixed_bond(evaluation, maturity, 0.0);
+        let straight = fixed_bond(evaluation, maturity, 0.0, FACE);
         let stepped = bond(evaluation, maturity, 0.0, vec![]);
         let mut fixed = BondPricer::new();
         let mut tree = TreeBasedBondPricer::new();
@@ -1126,8 +1146,8 @@ mod tests {
     #[test]
     fn tree_refinement_improves_the_callable_zero_coupon_price() -> Result<()> {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (coarse_market, curve) = provider(evaluation_date, 12);
-        let (fine_market, _) = provider(evaluation_date, 192);
+        let (coarse_market, curve) = provider_with_method(evaluation_date, 12, false);
+        let (fine_market, _) = provider_with_method(evaluation_date, 192, false);
         let (trade, benchmark) = callable_zero_coupon(&curve)?;
         let engine = tree_pricer();
         let coarse = value(&engine, &trade, &coarse_market);
@@ -1158,8 +1178,8 @@ mod tests {
             0.045,
             vec![CallScheduleEntry::window(first, last, 100.0)],
         );
-        let (tree_market, _) = provider(evaluation, 96);
-        let (fourier_market, _) = fourier_provider(evaluation, 96);
+        let (tree_market, _) = provider_with_method(evaluation, 96, false);
+        let (fourier_market, _) = provider_with_method(evaluation, 96, true);
         let tree = tree_pricer();
         let fourier = fourier_pricer();
         let tree_window = value(
@@ -1212,8 +1232,8 @@ mod tests {
                 CallScheduleEntry::new(Date::new(2030, 1, 1), 100.0),
             ],
         );
-        let (tree_provider, _) = provider(evaluation_date, 96);
-        let (fourier_provider, _) = fourier_provider(evaluation_date, 96);
+        let (tree_provider, _) = provider_with_method(evaluation_date, 96, false);
+        let (fourier_provider, _) = provider_with_method(evaluation_date, 96, true);
         let tree = value(
             &tree_pricer(),
             &trade
@@ -1241,8 +1261,8 @@ mod tests {
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Semiannual)
             .with_coupons(vec![
-                CashflowType::fixed(0.045),
-                CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06)),
+                CashflowType::fixed(0.045, DayCounter::Actual365),
+                CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06))?,
             ])
             .with_notional_percentages(vec![1.0, 0.9, 0.75])
             .with_call_schedule(vec![
@@ -1257,8 +1277,8 @@ mod tests {
             crate::core::trade::Side::LongReceive,
             BondPricingAnchor::OAS(0.0),
         );
-        let (tree_provider, _) = provider(evaluation_date, 96);
-        let (fourier_provider, _) = fourier_provider(evaluation_date, 96);
+        let (tree_provider, _) = provider_with_method(evaluation_date, 96, false);
+        let (fourier_provider, _) = provider_with_method(evaluation_date, 96, true);
         let tree = value(
             &tree_pricer(),
             &trade
@@ -1279,7 +1299,7 @@ mod tests {
     #[test]
     fn stepped_coupon_bond_leaves_unsupported_yield_analytics_absent() -> Result<()> {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (provider, _) = provider(evaluation_date, 24);
+        let (provider, _) = provider_with_method(evaluation_date, 24, false);
         let trade = bond(
             evaluation_date,
             Date::new(2030, 1, 1),
@@ -1312,7 +1332,7 @@ mod tests {
         let evaluation_date = Date::new(2025, 1, 1);
         let call_date = Date::new(2027, 1, 1);
         let maturity_date = Date::new(2030, 1, 1);
-        let (provider, _) = provider(evaluation_date, 48);
+        let (provider, _) = provider_with_method(evaluation_date, 48, false);
         let low_call = bond(
             evaluation_date,
             maturity_date,
@@ -1359,7 +1379,7 @@ mod tests {
     #[test]
     fn oas_price_anchor_round_trip_and_sensitivity_share_the_risk_table() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (provider, _) = provider(evaluation_date, 24);
+        let (provider, _) = provider_with_method(evaluation_date, 24, false);
         let trade = bond(
             evaluation_date,
             Date::new(2030, 1, 1),
@@ -1423,7 +1443,7 @@ mod tests {
     #[test]
     fn rejects_mismatched_spread_family_and_bad_call_terms() {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (provider, _) = provider(evaluation_date, 24);
+        let (provider, _) = provider_with_method(evaluation_date, 24, false);
         let straight = bond(evaluation_date, Date::new(2028, 1, 1), 0.04, Vec::new());
         assert!(tree_pricer()
             .evaluate(

@@ -26,7 +26,7 @@ rate_index! {
     DESTRIndex {
         market_index: DESTR,
         currency: DKK,
-        calendar: Calendar::Denmark(Denmark::new()),
+        calendar: Calendar::Denmark(Denmark::default()),
         fixing_lag: 0,
         day_counter: Actual360,
         compounding: Simple,

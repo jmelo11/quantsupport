@@ -15,6 +15,12 @@ For example, for a USD/CLP swap collateralized in USD:
 - ICP projects the CLP coupons;
 - a separate USD-collateralized CLP curve discounts the CLP payments.
 
+The [Índice de Cámara Promedio (ICP)](https://cbf.cl/wp-content/uploads/2023/04/CBF17029s_w-Calculation-Methodology.pdf#page=9)
+uses the `Chile(Banking)` calendar for overnight observations. If Monday is
+the next banking day after Friday, Friday's rate accrues for three calendar
+days on an ACT/360 basis. The coupon needs only Friday's observation for that
+interval.
+
 ## Swaps and collateral curves
 
 The fixed–floating and floating–floating cross-currency builders create two
@@ -60,10 +66,10 @@ dependency.
 
 ## FX forwards: the implemented convention
 
-`MakeFxForward` creates a future currency exchange. It can optionally be set up
+`MakeFXForward` creates a future currency exchange. It can optionally be set up
 as a non-deliverable forward (NDF).
 
-`FxForwardPricer` needs an explicit discount policy. It supports value, fair
+`FXForwardPricer` needs an explicit discount policy. It supports value, fair
 rate, and sensitivities. When the contract has a forward price \\(K\\), it
 computes
 

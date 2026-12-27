@@ -54,7 +54,7 @@ Before simulation:
 
 ## Cubes and pointwise profiles
 
-`NpvCube` stores `npvs[path][date]` for a trade. For values \\(V_{p,k}\\),
+Use `cube.npvs()[path][date]` to read the pre-margin value of a trade or netting set on one path and date. For values \\(V_{p,k}\\),
 
 \\[
 EE_k=\frac1n\sum_pV_{p,k},\qquad
@@ -66,7 +66,7 @@ ENE_k=\frac1n\sum_p\min(V_{p,k},0).
 - These are profiles at each date. There is no time-averaged EPE or PFE
   quantile.
 
-`XvaAggregator` turns each path into an adjustment contribution. There are
+`XVAAggregator` turns each path into an adjustment contribution. There are
 implementations for CVA, DVA, and FVA. Contributions are divided by the total
 number of paths and summed.
 
@@ -85,7 +85,7 @@ and negative parts.
 
 ## High-level orchestration
 
-`XvaEngine` takes a market provider and an `XvaEngineConfig`.
+`XVAEngine` takes a market provider and an `XVAEngineConfig`.
 
 - Each rate factor gives its mean reversion and parameter source, or reuses
   another factor as its driver.
@@ -93,9 +93,12 @@ and negative parts.
   domestic rate shock. The same correlation enters the FX drift and the
   simulated shocks. FX shocks share the domestic shock and have independent
   residuals, so their pairwise correlation is the product of their two
-  domestic correlations. A full matrix supplied to `LgmMarketModel` takes
+  domestic correlations. A full matrix supplied to `LGMMarketModel` takes
   precedence over individual FX correlations.
 - The configured frequency sets the simulation and exposure date grid.
+  The domestic discount curve sets the year fractions for all simulated rate
+  factors and their calibration. Credit and funding curves retain their own
+  day counts, while the coupon terms determine contractual accrual.
 
 `run` does the following:
 
@@ -112,13 +115,13 @@ The following fragment assumes prepared `context`, `configuration`, and
 `netting_sets`:
 
 ```rust,ignore
-let mut engine = XvaEngine::new(&context, configuration)?;
+let mut engine = XVAEngine::new(&context, configuration)?;
 let result = engine.run(&mut netting_sets)?;
-for cube in &result.cubes {
-    println!("{}: {:?}", cube.trade_id, cube.epe());
+for cube in result.cubes() {
+    println!("{}: {:?}", cube.trade_id(), cube.epe());
 }
-for adjustment in result.xva_values.iter().flatten() {
-    println!("{} {} {}", adjustment.netting_set, adjustment.measure, adjustment.value);
+for adjustment in result.xva_values().into_iter().flatten() {
+    println!("{} {} {}", adjustment.netting_set(), adjustment.measure(), adjustment.value());
 }
 ```
 
@@ -133,7 +136,7 @@ compute it, use the lower-level aggregators with explicit own-credit inputs.
 
 ## Prepared execution and market refresh
 
-An `XvaEngine` keeps a compiled path program for supported simulations. The
+An `XVAEngine` keeps a compiled path program for supported simulations. The
 first `run` prepares it automatically, even for a small number of paths. You
 can call `prepare` yourself to pay the recording and compilation cost before
 asking for results. Both use the same engine and the same `run` method.

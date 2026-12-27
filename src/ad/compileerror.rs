@@ -58,5 +58,5 @@ pub enum CompileError {
     OffsetOverflow,
     /// Cranelift compilation or JIT code generation failed.
     #[error("Cranelift compilation failed: {0}")]
-    Jit(String),
+    JIT(String),
 }

@@ -1,5 +1,6 @@
-use std::cell::{Ref, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 
+use super::PillarSource;
 use crate::{
     ad::Recorded,
     core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
@@ -55,13 +56,19 @@ impl VolatilitySurfaceElement {
         self.surface.borrow()
     }
 
-    pub(crate) fn try_register_pillars(&self) -> Result<()> {
-        super::register_shared_pillars(&self.surface, &self.market_index, "volatility surface")
-    }
-
     /// Returns a mutable reference to the surface associated with the volatility surface element.
     #[must_use]
     pub fn surface_mut(&mut self) -> RefMut<'_, dyn ADVolatilitySurfaceElement> {
         self.surface.borrow_mut()
+    }
+}
+
+impl PillarSource for VolatilitySurfaceElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (
+            &self.market_index,
+            "volatility surface",
+            self.surface.as_ref(),
+        )
     }
 }

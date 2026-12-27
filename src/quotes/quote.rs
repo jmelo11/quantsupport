@@ -2,7 +2,7 @@ use crate::{
     ad::scalar::Scalar,
     core::makeinstrument::MakeInstrument,
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
     instruments::{
         equity::{
             equityeuropeanoption::{EquityEuropeanOption, EuroOptionType},
@@ -13,8 +13,8 @@ use crate::{
             makefixedratebond::MakeFixedRateBond, makefixedratedeposit::MakeFixedRateDeposit,
         },
         fx::{
-            fxeuropeanoption::FxEuropeanOption, fxforward::FxForward,
-            makefxeuropeanoption::MakeFxEuropeanOption, makefxforward::MakeFxForward,
+            fxeuropeanoption::FXEuropeanOption, fxforward::FXForward,
+            makefxeuropeanoption::MakeFXEuropeanOption, makefxforward::MakeFXForward,
         },
         rates::{
             basisswap::BasisSwap,
@@ -31,7 +31,7 @@ use crate::{
             makeovernightindexswap::MakeOvernightIndexSwap,
             makeratefutures::MakeRateFutures,
             makeswap::MakeSwap,
-            oisconventions::{OisConventions, OisPillar, OvernightCouponConventions},
+            oisconventions::{OISConventions, OISPillar, OvernightCouponConventions},
             overnightindexswap::OvernightIndexSwap,
             ratefutures::RateFutures,
             swap::Swap,
@@ -73,7 +73,7 @@ fn parse_strike(id: &str, kind: &str, value: &str) -> Result<Strike> {
     match strike_kind {
         Strike::Absolute(_) => Ok(Strike::Absolute(strike_value)),
         Strike::Relative(_) => Ok(Strike::Relative(strike_value)),
-        Strike::Atm => Err(QSError::InvalidValueErr(format!(
+        Strike::ATM => Err(QSError::InvalidValueErr(format!(
             "ATM strike in {id} must not have a strike value"
         ))),
     }
@@ -189,15 +189,18 @@ pub enum QuoteInstrument {
     /// Equity put option.
     EquityPut,
     /// FX call option.
-    FxCall,
+    #[serde(rename = "FxCall", alias = "FXCall")]
+    FXCall,
     /// FX put option.
-    FxPut,
+    #[serde(rename = "FxPut", alias = "FXPut")]
+    FXPut,
     /// Cross currency swap instrument (fixed vs floating).
     FixFloatCrossCurrencySwap,
     /// Float-float cross currency swap instrument (both legs floating).
     FloatFloatCrossCurrencySwap,
     /// FX forward instrument, quoted as points or an outright according to its strategy.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// Future instrument.
     Future,
     /// Convexity adjustment.
@@ -209,7 +212,8 @@ pub enum QuoteInstrument {
     /// Cap/Floor (requires stripping).
     CapFloor,
     /// Credit default swap (par-spread quote).
-    Cds,
+    #[serde(rename = "Cds", alias = "CDS")]
+    CDS,
 }
 
 /// Option strategy associated with an implied volatility quote.
@@ -266,14 +270,14 @@ impl std::str::FromStr for BondCalibrationStrategy {
 
 /// Strategies for calibrating a curve from FX forwards.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FxForwardCalibrationStrategy {
+pub enum FXForwardCalibrationStrategy {
     /// Use the FX forward's forward points as the calibration anchor.
     AnchorForwardPoints,
     /// Use the FX forward's outright price as the calibration anchor.
     AnchorOutrightPrice,
 }
 
-impl std::str::FromStr for FxForwardCalibrationStrategy {
+impl std::str::FromStr for FXForwardCalibrationStrategy {
     type Err = QSError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
@@ -497,7 +501,7 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// | 23 | Calibration pillar | `LastRelevantDate`, `MaturityDate`, `CustomDate(YYYY-MM-DD)` | `LastRelevantDate` |
 /// | 24 | Overnight coupon day counter | `DayCounter`, e.g. `Actual360`, `Actual365` | Index day counter |
 ///
-/// Calendar values use names such as `UnitedStates(Sofr)` or `TARGET`.
+/// Calendar values use names such as `UnitedStates(SOFR)` or `TARGET`.
 /// `OIS_USD_SOFR_2Y_Annual_Annual_2_2_Actual360` specifies annual payments,
 /// two settlement days, a two-business-day payment lag and ACT/360 fixed coupons.
 /// `CustomDate(2027-01-06)` selects an explicit calibration pillar; that date must
@@ -522,7 +526,7 @@ pub struct QuoteDetails {
     #[serde(default)]
     bond_calibration_strategy: Option<BondCalibrationStrategy>,
     #[serde(default)]
-    fx_forward_calibration_strategy: Option<FxForwardCalibrationStrategy>,
+    fx_forward_calibration_strategy: Option<FXForwardCalibrationStrategy>,
     #[serde(default)]
     vol_type: Option<VolatilityType>,
     #[serde(default)]
@@ -662,7 +666,7 @@ impl QuoteDetails {
 
     /// Returns the FX forward calibration strategy, if specified.
     #[must_use]
-    pub const fn fx_forward_calibration_strategy(&self) -> Option<FxForwardCalibrationStrategy> {
+    pub const fn fx_forward_calibration_strategy(&self) -> Option<FXForwardCalibrationStrategy> {
         self.fx_forward_calibration_strategy
     }
 
@@ -844,7 +848,7 @@ impl QuoteDetails {
     #[must_use]
     pub const fn with_fx_forward_calibration_strategy(
         mut self,
-        s: FxForwardCalibrationStrategy,
+        s: FXForwardCalibrationStrategy,
     ) -> Self {
         self.fx_forward_calibration_strategy = Some(s);
         self
@@ -1127,7 +1131,7 @@ impl QuoteDetails {
     ///
     /// # Errors
     /// Rejects excess, malformed, or invalid positional contract parameters.
-    pub fn ois_conventions(&self) -> Result<OisConventions> {
+    pub fn ois_conventions(&self) -> Result<OISConventions> {
         if self.instrument != QuoteInstrument::OIS {
             return Err(QSError::InvalidValueErr("Not an OIS quote".into()));
         }
@@ -1141,7 +1145,7 @@ impl QuoteDetails {
             .and_then(|suffix| suffix.chars().next())
             .unwrap_or('_');
         let parts: Vec<_> = self.identifier.split(separator).collect();
-        let mut conventions = OisConventions::for_index(index)
+        let mut conventions = OISConventions::for_index(index)
             .with_quote_fields(parts.get(4..).unwrap_or_default())?;
         if let Some(dc) = self.fixed_day_counter {
             conventions = conventions.with_fixed_day_counter(dc);
@@ -1327,12 +1331,12 @@ impl QuoteDetails {
     pub fn parse_cds(id: &str, parts: &[&str]) -> Result<Self> {
         if !(4..=5).contains(&parts.len()) {
             return Err(QSError::InvalidValueErr(format!(
-                "Cds identifier requires four or five fields: {id}"
+                "CDS identifier requires four or five fields: {id}"
             )));
         }
         let currency: Currency = parts[2].to_ascii_uppercase().parse()?;
         let tenor = Period::from_str(&parts[3].to_ascii_uppercase())?;
-        let mut details = Self::new(id.to_string(), QuoteInstrument::Cds)
+        let mut details = Self::new(id.to_string(), QuoteInstrument::CDS)
             .with_market_index(MarketIndex::Credit(parts[1].to_string()))
             .with_currency(currency)
             .with_tenor(tenor);
@@ -1506,7 +1510,7 @@ impl QuoteDetails {
                 let st = match strike_base {
                     Strike::Absolute(_) => Strike::Absolute(s),
                     Strike::Relative(_) => Strike::Relative(s),
-                    Strike::Atm => Strike::Atm,
+                    Strike::ATM => Strike::ATM,
                 };
                 (st, strike_idx + 1)
             });
@@ -1559,7 +1563,7 @@ impl QuoteDetails {
             let st = match strike_base {
                 Strike::Absolute(_) => Strike::Absolute(s),
                 Strike::Relative(_) => Strike::Relative(s),
-                Strike::Atm => Strike::Atm,
+                Strike::ATM => Strike::ATM,
             };
             (st, 7)
         });
@@ -1670,7 +1674,7 @@ impl QuoteDetails {
                 let st = match strike_base {
                     Strike::Absolute(_) => Strike::Absolute(s),
                     Strike::Relative(_) => Strike::Relative(s),
-                    Strike::Atm => Strike::Atm,
+                    Strike::ATM => Strike::ATM,
                 };
                 (st, strike_idx + 1)
             });
@@ -1714,13 +1718,13 @@ impl QuoteDetails {
     pub fn parse_fx_forward(id: &str, parts: &[&str]) -> Result<Self> {
         if parts.len() != 4 {
             return Err(QSError::InvalidValueErr(format!(
-                "FxForward identifier must contain a calibration strategy: {id}"
+                "FX forward identifier must contain a calibration strategy: {id}"
             )));
         }
         let (base, quote_ccy) = parse_fx_pair(parts[1])?;
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
-        let strategy = parts[3].parse::<FxForwardCalibrationStrategy>()?;
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxForward)
+        let strategy = parts[3].parse::<FXForwardCalibrationStrategy>()?;
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXForward)
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1785,8 +1789,8 @@ impl QuoteDetails {
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
         let strike = parse_strike(id, parts[3], parts[4])?;
 
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxCall)
-            .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXCall)
+            .with_market_index(MarketIndex::FXPair(FXPair::new(base, quote_ccy)?))
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1808,8 +1812,8 @@ impl QuoteDetails {
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
         let strike = parse_strike(id, parts[3], parts[4])?;
 
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxPut)
-            .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXPut)
+            .with_market_index(MarketIndex::FXPair(FXPair::new(base, quote_ccy)?))
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1910,7 +1914,7 @@ impl std::str::FromStr for QuoteDetails {
     /// Parses a quote identifier string (underscore-separated) into [`QuoteDetails`].
     ///
     /// The first `_`-delimited segment determines the instrument type (e.g.
-    /// `FxForward`). Instrument names and typed fields are case insensitive.
+    /// `FXForward`). Instrument names and typed fields are case insensitive.
     /// The original identifier and free-form entity names are preserved.
     ///
     /// # Errors
@@ -1939,7 +1943,7 @@ where
     /// A rate futures contract.
     RateFutures(RateFutures),
     /// An FX forward quoted as points or an outright.
-    FxForward(FxForward, FxForwardCalibrationStrategy),
+    FXForward(FXForward, FXForwardCalibrationStrategy),
     /// A cross-currency swap (fixed domestic vs floating foreign).
     FixFloatCrossCurrencySwap(FixFloatCrossCurrencySwap<T>),
     /// A float-float cross-currency swap (both legs floating).
@@ -1949,9 +1953,9 @@ where
     /// A European equity put option.
     EquityPut(EquityEuropeanOption),
     /// A European FX call option.
-    FxCall(FxEuropeanOption),
+    FXCall(FXEuropeanOption),
     /// A European FX put option.
-    FxPut(FxEuropeanOption),
+    FXPut(FXEuropeanOption),
     /// An interest rate cap or floor.
     CapFloor(CapFloor),
     /// A single caplet or floorlet.
@@ -1970,7 +1974,7 @@ impl<T: Scalar> std::fmt::Debug for CalibrationInstrumentType<T> {
             Self::Swap(_) => write!(f, "CalibrationInstrumentType::Swap"),
             Self::BasisSwap(_) => write!(f, "CalibrationInstrumentType::BasisSwap"),
             Self::RateFutures(_) => write!(f, "CalibrationInstrumentType::RateFutures"),
-            Self::FxForward(_, _) => write!(f, "CalibrationInstrumentType::FxForward"),
+            Self::FXForward(_, _) => write!(f, "CalibrationInstrumentType::FXForward"),
             Self::FixFloatCrossCurrencySwap(_) => {
                 write!(f, "CalibrationInstrumentType::FixFloatCrossCurrencySwap")
             }
@@ -1980,8 +1984,8 @@ impl<T: Scalar> std::fmt::Debug for CalibrationInstrumentType<T> {
             Self::FixedRateBond(_, _) => write!(f, "CalibrationInstrumentType::FixedRateBond"),
             Self::EquityCall(_) => write!(f, "CalibrationInstrumentType::EquityCall"),
             Self::EquityPut(_) => write!(f, "CalibrationInstrumentType::EquityPut"),
-            Self::FxCall(_) => write!(f, "CalibrationInstrumentType::FxCall"),
-            Self::FxPut(_) => write!(f, "CalibrationInstrumentType::FxPut"),
+            Self::FXCall(_) => write!(f, "CalibrationInstrumentType::FXCall"),
+            Self::FXPut(_) => write!(f, "CalibrationInstrumentType::FXPut"),
             Self::CapFloor(_) => write!(f, "CalibrationInstrumentType::CapFloor"),
             Self::CapletFloorlet(_) => write!(f, "CalibrationInstrumentType::CapletFloorlet"),
             Self::EuropeanSwaption(_) => write!(f, "CalibrationInstrumentType::EuropeanSwaption"),
@@ -2022,9 +2026,9 @@ where
                 .last_payment_date()
                 .max(x.foreign_leg().last_payment_date())),
             Self::RateFutures(x) => Ok(x.end_date()),
-            Self::FxForward(x, _) => Ok(x.delivery_date()),
+            Self::FXForward(x, _) => Ok(x.delivery_date()),
             Self::EquityCall(x) | Self::EquityPut(x) => Ok(x.expiry_date()),
-            Self::FxCall(x) | Self::FxPut(x) => Ok(x.expiry_date()),
+            Self::FXCall(x) | Self::FXPut(x) => Ok(x.expiry_date()),
             Self::CapletFloorlet(x) => Ok(x.fixing_date()),
             Self::CapFloor(x) => x
                 .last_fixing_date()
@@ -2091,7 +2095,7 @@ impl Quote {
             QuoteInstrument::FixedRateBond => self.build_fixed_rate_bond(reference_date, notional),
             QuoteInstrument::BasisSwap => self.build_basis_swap(value, reference_date, notional),
             QuoteInstrument::Future => self.build_rate_futures(value, reference_date),
-            QuoteInstrument::FxForward => self.build_fx_forward(value, reference_date),
+            QuoteInstrument::FXForward => self.build_fx_forward(value, reference_date),
             QuoteInstrument::FixFloatCrossCurrencySwap => {
                 let domestic_notional = fx_spot.map_or(notional, |fx| notional * fx);
                 self.build_fix_float_cross_currency_swap(
@@ -2117,13 +2121,13 @@ impl Quote {
             QuoteInstrument::EuropeanSwaption => {
                 self.build_swaption(value, reference_date, notional)
             }
-            QuoteInstrument::FxCall => self.build_fx_call(reference_date),
-            QuoteInstrument::FxPut => self.build_fx_put(reference_date),
+            QuoteInstrument::FXCall => self.build_fx_call(reference_date),
+            QuoteInstrument::FXPut => self.build_fx_put(reference_date),
             QuoteInstrument::ConvexityAdjustment => Err(QSError::NotImplementedErr(format!(
                 "Cannot build instrument for {:?} — it is a vol / auxiliary quote type",
                 QuoteInstrument::ConvexityAdjustment
             ))),
-            QuoteInstrument::Cds => Err(QSError::NotImplementedErr(
+            QuoteInstrument::CDS => Err(QSError::NotImplementedErr(
                 "CDS quotes are consumed by the credit curve bootstrapper, not the \
                  calibration-instrument builder"
                     .into(),
@@ -2194,10 +2198,10 @@ impl Quote {
         }
         let choice = self.details.ois_conventions()?.pillar();
         match choice {
-            OisPillar::LastRelevantDate => Ok(latest),
-            OisPillar::MaturityDate => Ok(maturity),
-            OisPillar::CustomDate(date) if date >= earliest && date <= latest => Ok(date),
-            OisPillar::CustomDate(_) => Err(QSError::InvalidValueErr(
+            OISPillar::LastRelevantDate => Ok(latest),
+            OISPillar::MaturityDate => Ok(maturity),
+            OISPillar::CustomDate(date) if date >= earliest && date <= latest => Ok(date),
+            OISPillar::CustomDate(_) => Err(QSError::InvalidValueErr(
                 "Custom OIS pillar must lie between effective and last relevant dates".into(),
             )),
         }
@@ -2507,20 +2511,20 @@ impl Quote {
         let strategy = d.fx_forward_calibration_strategy().ok_or_else(|| {
             QSError::ValueNotSetErr("Calibration strategy on FX forward quote".into())
         })?;
-        let mut builder = MakeFxForward::default()
+        let mut builder = MakeFXForward::default()
             .with_identifier(d.identifier())
             .with_delivery_date(delivery_date)
             .with_base_currency(base)
             .with_quote_currency(quote_ccy);
         builder = match strategy {
-            FxForwardCalibrationStrategy::AnchorForwardPoints => {
+            FXForwardCalibrationStrategy::AnchorForwardPoints => {
                 builder.with_forward_points(quote_value)
             }
-            FxForwardCalibrationStrategy::AnchorOutrightPrice => {
+            FXForwardCalibrationStrategy::AnchorOutrightPrice => {
                 builder.with_forward_price(quote_value)
             }
         };
-        Ok(CalibrationInstrumentType::FxForward(
+        Ok(CalibrationInstrumentType::FXForward(
             builder.build()?,
             strategy,
         ))
@@ -2675,8 +2679,8 @@ impl Quote {
         let quote_currency = d
             .receive_currency()
             .ok_or_else(|| QSError::ValueNotSetErr("Quote currency on FX option quote".into()))?;
-        let pair = crate::indices::fxpair::FxPair::new(base_currency, quote_currency)?;
-        let option = MakeFxEuropeanOption::default()
+        let pair = crate::indices::fxpair::FXPair::new(base_currency, quote_currency)?;
+        let option = MakeFXEuropeanOption::default()
             .with_identifier(d.identifier())
             .with_expiry_date(reference_date + tenor)
             .with_strike_spec(strike)
@@ -2687,8 +2691,8 @@ impl Quote {
             .build()?;
 
         Ok(match option_type {
-            EuroOptionType::Call => CalibrationInstrumentType::FxCall(option),
-            EuroOptionType::Put => CalibrationInstrumentType::FxPut(option),
+            EuroOptionType::Call => CalibrationInstrumentType::FXCall(option),
+            EuroOptionType::Put => CalibrationInstrumentType::FXPut(option),
         })
     }
 
@@ -2758,7 +2762,7 @@ impl Quote {
         let start = reference_date + option_expiry;
         let end = start + index_tenor;
 
-        let strike = d.strike().unwrap_or(Strike::Atm);
+        let strike = d.strike().unwrap_or(Strike::ATM);
 
         let mut cfl = CFL::new(
             d.identifier(),
@@ -3040,7 +3044,7 @@ mod tests {
                 "Swaption_USD_SOFR_3M_2Y__Quarterly_ATM_Black",
                 None,
                 Some(Frequency::Quarterly),
-                Strike::Atm,
+                Strike::ATM,
             ),
         ] {
             let details: QuoteDetails = identifier.parse()?;
@@ -3065,12 +3069,12 @@ mod tests {
     #[test]
     fn parse_outright_forward_identifier() -> crate::TestResult {
         let det: QuoteDetails = "FxForward_EURUSD_1M_AnchorOutrightPrice".parse()?;
-        assert_eq!(*det.instrument(), QuoteInstrument::FxForward);
+        assert_eq!(*det.instrument(), QuoteInstrument::FXForward);
         assert_eq!(det.pay_currency(), Some(Currency::EUR));
         assert_eq!(det.receive_currency(), Some(Currency::USD));
         assert_eq!(
             det.fx_forward_calibration_strategy(),
-            Some(FxForwardCalibrationStrategy::AnchorOutrightPrice)
+            Some(FXForwardCalibrationStrategy::AnchorOutrightPrice)
         );
         Ok(())
     }
@@ -3078,10 +3082,10 @@ mod tests {
     #[test]
     fn parse_forward_points_identifier() -> crate::TestResult {
         let det: QuoteDetails = "FxForward_EURUSD_1Y_AnchorForwardPoints".parse()?;
-        assert_eq!(*det.instrument(), QuoteInstrument::FxForward);
+        assert_eq!(*det.instrument(), QuoteInstrument::FXForward);
         assert_eq!(
             det.fx_forward_calibration_strategy(),
-            Some(FxForwardCalibrationStrategy::AnchorForwardPoints)
+            Some(FXForwardCalibrationStrategy::AnchorForwardPoints)
         );
         Ok(())
     }
@@ -3122,9 +3126,9 @@ mod tests {
     #[test]
     fn parse_fx_call_identifier() -> crate::TestResult {
         let det: QuoteDetails = "FxCall_EURUSD_1Y_Relative_0.05".parse()?;
-        assert!(matches!(det.market_index(), Some(MarketIndex::FxPair(_))));
+        assert!(matches!(det.market_index(), Some(MarketIndex::FXPair(_))));
         assert_eq!(det.option_expiry(), Some(Period::new(1, TimeUnit::Years)));
-        assert_eq!(*det.instrument(), QuoteInstrument::FxCall);
+        assert_eq!(*det.instrument(), QuoteInstrument::FXCall);
         assert_eq!(det.pay_currency(), Some(Currency::EUR));
         assert_eq!(det.receive_currency(), Some(Currency::USD));
         assert_eq!(det.strike(), Some(Strike::Relative(0.05)));
@@ -3211,9 +3215,9 @@ mod tests {
         let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
-            CalibrationInstrumentType::FxForward(
+            CalibrationInstrumentType::FXForward(
                 _,
-                FxForwardCalibrationStrategy::AnchorOutrightPrice
+                FXForwardCalibrationStrategy::AnchorOutrightPrice
             )
         ));
         Ok(())
@@ -3272,12 +3276,12 @@ mod tests {
 
         assert!(matches!(
             call,
-            CalibrationInstrumentType::FxCall(option)
+            CalibrationInstrumentType::FXCall(option)
                 if option.strike() == Strike::Absolute(1.10)
         ));
         assert!(matches!(
             put,
-            CalibrationInstrumentType::FxPut(option)
+            CalibrationInstrumentType::FXPut(option)
                 if option.strike() == Strike::Relative(0.05)
         ));
         Ok(())
@@ -3886,7 +3890,7 @@ mod tests {
         let conventions = overridden.ois_conventions()?;
         assert_eq!(conventions.settlement_days(), 0);
         assert_eq!(conventions.payment_lag(), 2);
-        assert!(matches!(conventions.pillar(), OisPillar::LastRelevantDate));
+        assert!(matches!(conventions.pillar(), OISPillar::LastRelevantDate));
         let serialized = serde_json::to_string(&overridden)?;
         assert!(!serialized.contains("ois_conventions"));
         let restored: QuoteDetails = serde_json::from_str(&serialized)?;
@@ -3918,7 +3922,7 @@ mod tests {
     fn ois_quote_parameters_parse_contract_and_observations() -> crate::TestResult {
         let details: QuoteDetails = concat!(
             "OIS_USD_SOFR_5Y_Semiannual_Quarterly_1_3_Actual365",
-            "_UnitedStates(Sofr)_WeekendsOnly_UnitedStates(Sofr)_UnitedStates(Settlement)",
+            "_UnitedStates(SOFR)_WeekendsOnly_UnitedStates(SOFR)_UnitedStates(Settlement)",
             "_Following_Preceding_ModifiedFollowing_Forward_false_1M",
             "_2027-01-05_2030-01-05_Simple_2_1_true_true_CustomDate(2030-01-05)"
         )
@@ -3963,7 +3967,7 @@ mod tests {
             "Annual_Annual_-1",
             "Annual_Annual_2_-1",
             "Annual_Annual_2_abc",
-            "Annual_Annual_2_2_UnitedStates(Sofr)",
+            "Annual_Annual_2_2_UnitedStates(SOFR)",
             "Annual_Annual_2_2_Actual360_UnitedStates",
             "Annual_garbage",
             "garbage",

@@ -146,8 +146,10 @@ serialized. A borrowed `ForwardMarketSource` supplies the market data it reads.
 
 - `VolatilityRoll::ConstantTenor` keeps the same volatility at the same time to
   expiry and smile point.
-- `ForwardVariance` removes the variance that has elapsed at that point. It
-  fails if the remaining variance would be negative.
+- `VolatilityRoll::ForwardVariance(day_counter)` subtracts the variance
+  accumulated up to the horizon from the total variance at expiry. It uses
+  the supplied day count for both periods and for annualizing the remaining
+  variance. A negative remainder produces an error.
 
 These are fixed scenario rules. They are not a model of how the smile evolves.
 The interpolation and extrapolation limits of the source surface still apply.

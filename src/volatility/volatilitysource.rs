@@ -36,12 +36,14 @@ use crate::{
     },
 };
 
-/// Converts a year fraction to a day [`Period`] by rounding `365 * t`.
+/// Rounds an option expiry in years to the nearest day on the volatility
+/// grid, using the same tenor scale as [`Period::period_in_year`].
 ///
 /// # Errors
 /// Returns an error if `t` is negative or too large to represent.
 pub fn period_from_year_fraction(t: f64) -> Result<Period> {
-    let days = (t * 365.0).round();
+    let day = Period::new(1, TimeUnit::Days).period_in_year();
+    let days = (t / day).round();
     if !(0.0..=f64::from(i32::MAX)).contains(&days) {
         return Err(QSError::InvalidValueErr(format!(
             "Cannot convert year fraction {t} into a period"
@@ -752,7 +754,7 @@ mod tests {
         assert!((vol.vol(0.25)? - 0.20).abs() < 1e-12);
 
         // ATM/relative moneyness cannot be resolved without a forward curve.
-        let atm_config = ModelCalibrationConfiguration::new(source).with_strike(Strike::Atm);
+        let atm_config = ModelCalibrationConfiguration::new(source).with_strike(Strike::ATM);
         assert!(bootstrap_black_term_volatility(
             &atm_config,
             &store,

@@ -18,7 +18,8 @@ pub enum Strike {
     /// A fixed absolute strike rate or price.
     Absolute(f64),
     /// At the money, with strike equal to the reference rate or price.
-    Atm,
+    #[serde(rename = "Atm", alias = "ATM")]
+    ATM,
     /// Additive offset for [`Strike::resolve`], or a proportional change
     /// for the rate-option pricers described above.
     Relative(f64),
@@ -34,14 +35,14 @@ impl Strike {
     ///
     /// let forward = 0.04;
     /// assert_eq!(Strike::Absolute(0.03).resolve(forward), 0.03);
-    /// assert_eq!(Strike::Atm.resolve(forward), forward);
+    /// assert_eq!(Strike::ATM.resolve(forward), forward);
     /// assert!((Strike::Relative(0.0025).resolve(forward) - 0.0425).abs() < 1e-12);
     /// ```
     #[must_use]
     pub fn resolve(self, forward_rate: f64) -> f64 {
         match self {
             Self::Absolute(k) => k,
-            Self::Atm => forward_rate,
+            Self::ATM => forward_rate,
             Self::Relative(spread) => forward_rate + spread,
         }
     }
@@ -53,7 +54,7 @@ impl std::str::FromStr for Strike {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "absolute" => Ok(Self::Absolute(0.0)),
-            "atm" => Ok(Self::Atm),
+            "atm" => Ok(Self::ATM),
             "relative" => Ok(Self::Relative(0.0)),
             _ => Err(QSError::InvalidValueErr(format!(
                 "Unknown strike type: {s}"
@@ -98,7 +99,7 @@ pub enum SmileType {
 
 /// Key wrapper around `f64` for map/set usage with total ordering.
 #[derive(Clone, Debug, PartialEq)]
-pub struct F64Key(pub f64);
+pub struct F64Key(f64);
 
 impl F64Key {
     /// Creates a new floating key.

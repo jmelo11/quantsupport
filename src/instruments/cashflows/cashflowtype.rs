@@ -36,20 +36,16 @@ pub enum CashflowType<T: Scalar> {
 impl<T: Scalar> CashflowType<T> {
     /// Creates a fixed coupon template for a schedule-generating builder.
     ///
-    /// The builder supplies the notional and dates. The default convention is
-    /// simple annual interest with Actual/365 accrual.
+    /// The annual decimal rate accrues as simple interest on the contractual
+    /// day count. The schedule supplies the notional and accrual dates.
     #[must_use]
-    pub fn fixed(rate: f64) -> Self {
+    pub fn fixed(rate: f64, day_counter: DayCounter) -> Self {
         let date = Date::new(1970, 1, 1);
         Self::FixedRateCoupon(FixedRateCoupon::new(
             1.0,
             Box::new(InterestRate::from_rate_definition(
                 T::scalar(rate),
-                RateDefinition::new(
-                    DayCounter::Actual365,
-                    Compounding::Simple,
-                    Frequency::Annual,
-                ),
+                RateDefinition::new(day_counter, Compounding::Simple, Frequency::Annual),
             )),
             date,
             date,
@@ -59,46 +55,46 @@ impl<T: Scalar> CashflowType<T> {
 
     /// Creates a floating coupon template, with optional all-in rate bounds.
     ///
-    /// The builder supplies notional and dates. Bounded rates are represented
-    /// by the existing option-embedded coupon and payoff operations.
-    #[must_use]
-    pub fn floating(index: MarketIndex, spread: f64, floor: Option<f64>, cap: Option<f64>) -> Self {
+    /// Spread, floor and cap are annual decimal rates. Bounds apply to the sum
+    /// of the index fixing and the spread. The index supplies the initial day
+    /// count and the schedule builder supplies notional and dates.
+    ///
+    /// # Errors
+    /// Returns the index error when the market index lacks interest rate conventions.
+    pub fn floating(
+        index: MarketIndex,
+        spread: f64,
+        floor: Option<f64>,
+        cap: Option<f64>,
+    ) -> Result<Self> {
         let date = Date::new(1970, 1, 1);
+        if floor.is_none() && cap.is_none() {
+            return Ok(Self::FloatingRateCoupon(FloatingRateCoupon::new(
+                1.0,
+                T::scalar(spread),
+                index,
+                date,
+                date,
+                date,
+            )?));
+        }
+        let day_counter = index.rate_index_details()?.rate_definition().day_counter();
+        // The embedded payoff operates on the fixing before the spread is added.
         let capped = cap.map_or(PayoffOps::Index, |upper| {
             PayoffOps::Min(
                 Box::new(PayoffOps::Index),
                 Box::new(PayoffOps::Const(upper - spread)),
             )
         });
-        let payoff = floor.map_or_else(
-            || capped.clone(),
-            |lower| {
-                PayoffOps::Max(
-                    Box::new(capped.clone()),
-                    Box::new(PayoffOps::Const(lower - spread)),
-                )
-            },
-        );
-        if floor.is_none() && cap.is_none() {
-            Self::FloatingRateCoupon(FloatingRateCoupon::new(
-                1.0,
-                T::scalar(spread),
-                index,
-                date,
-                date,
-                date,
-            ))
+        let payoff = if let Some(lower) = floor {
+            PayoffOps::Max(Box::new(capped), Box::new(PayoffOps::Const(lower - spread)))
         } else {
-            Self::OptionEmbeddedCoupon(OptionEmbeddedCoupon::new(
-                1.0,
-                index,
-                T::scalar(spread),
-                date,
-                date,
-                date,
-                payoff,
-            ))
-        }
+            capped
+        };
+        Ok(Self::OptionEmbeddedCoupon(
+            OptionEmbeddedCoupon::new(1.0, index, T::scalar(spread), date, date, date, payoff)
+                .with_day_counter(day_counter),
+        ))
     }
 
     /// Validates that this cashflow can serve as a coupon template.
@@ -169,7 +165,7 @@ impl<T: Scalar> CashflowType<T> {
                     start,
                     end,
                     payment,
-                )
+                )?
                 .with_day_counter(coupon.day_counter());
                 if let Some(conventions) = coupon.overnight_conventions() {
                     result.set_overnight_conventions(conventions.clone())?;
@@ -252,7 +248,8 @@ pub fn fixed_cashflow<T: Scalar>(
 /// Builds a floating-rate coupon with optional floor and cap and validates its terms.
 ///
 /// # Errors
-/// Returns an error for invalid coupon terms or an unexpected template variant.
+/// Returns an error for missing interest rate conventions, invalid coupon
+/// terms or an unexpected template variant.
 #[allow(clippy::too_many_arguments)]
 pub fn floating_cashflow<T: Scalar>(
     notional: f64,
@@ -264,11 +261,11 @@ pub fn floating_cashflow<T: Scalar>(
     end: Date,
     payment: Date,
 ) -> Result<CashflowType<T>> {
-    let template = CashflowType::<T>::floating(index.clone(), spread.value(), floor, cap);
+    let template = CashflowType::<T>::floating(index.clone(), spread.value(), floor, cap)?;
     template.validate_coupon()?;
     Ok(match template {
         CashflowType::FloatingRateCoupon(_) => CashflowType::FloatingRateCoupon(
-            FloatingRateCoupon::new(notional, spread, index, start, end, payment),
+            FloatingRateCoupon::new(notional, spread, index, start, end, payment)?,
         ),
         CashflowType::OptionEmbeddedCoupon(coupon) => {
             CashflowType::OptionEmbeddedCoupon(OptionEmbeddedCoupon::new(
@@ -323,11 +320,29 @@ impl From<CashflowType<Recorded>> for CashflowType<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::CashflowType;
+    use crate::{
+        indices::marketindex::MarketIndex,
+        instruments::cashflows::cashflow::SimpleCashflow,
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+    };
+
+    #[test]
+    fn floating_templates_require_a_rate_index_with_or_without_bounds() {
+        for cap in [None, Some(0.05)] {
+            let index = MarketIndex::Equity("SPX".into());
+            assert!(matches!(
+                CashflowType::<f64>::floating(index, 0.01, None, cap),
+                Err(QSError::InvalidValueErr(_))
+            ));
+        }
+    }
 
     #[test]
     fn coupon_templates_use_existing_cashflow_variants() -> Result<()> {
-        let coupon = CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05));
+        let coupon =
+            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))?;
         let start = Date::new(2026, 1, 1);
         let end = Date::new(2027, 1, 1);
         let CashflowType::OptionEmbeddedCoupon(mut rebound) =
@@ -337,11 +352,11 @@ mod tests {
         };
         rebound.set_fixing(0.08);
         assert!((rebound.amount()? - 100.0 * 0.05 * 365.0 / 360.0).abs() < 1.0e-12);
-        assert!(CashflowType::<f64>::fixed(f64::NAN)
+        assert!(CashflowType::<f64>::fixed(f64::NAN, DayCounter::Actual365)
             .validate_coupon()
             .is_err());
         assert!(
-            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.0, Some(0.06), Some(0.02))
+            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.0, Some(0.06), Some(0.02))?
                 .validate_coupon()
                 .is_err()
         );

@@ -18,7 +18,7 @@ This attribution and license notice must be preserved at the top of this file.
 //! Per-event market-data requests collected from a script.
 
 use crate::core::marketdatahandling::{
-    discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest, fxrequest::FxRequest,
+    discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
     spotrequest::SpotRequest,
 };
 
@@ -30,7 +30,7 @@ use crate::core::marketdatahandling::{
 pub struct SimulationDataRequest {
     discounts: Vec<DiscountRequest>,
     forwards: Vec<ForwardRateRequest>,
-    fx: Vec<FxRequest>,
+    fx: Vec<FXRequest>,
     spots: Vec<SpotRequest>,
     requires_numeraire: bool,
 }
@@ -71,7 +71,7 @@ impl SimulationDataRequest {
     }
 
     /// Adds an FX request.
-    pub fn push_fx(&mut self, request: FxRequest) {
+    pub fn push_fx(&mut self, request: FXRequest) {
         self.fx.push(request);
     }
 
@@ -94,7 +94,7 @@ impl SimulationDataRequest {
 
     /// FX requests in expression-index order.
     #[must_use]
-    pub fn fxs(&self) -> &[FxRequest] {
+    pub fn fxs(&self) -> &[FXRequest] {
         &self.fx
     }
 

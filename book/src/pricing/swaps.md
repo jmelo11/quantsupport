@@ -130,7 +130,7 @@ supply leg frequencies. The fixed leg pays once through 18 months and quarterly
 for longer tenors. The floating leg pays quarterly. Each floating coupon uses
 one observation.
 
-`MakeOvernightIndexSwap` instead uses `OisConventions::for_index`. Its IBR
+`MakeOvernightIndexSwap` instead uses `OISConventions::for_index`. Its IBR
 preset pays annually on both legs. Explicit frequencies in the OIS quote
 override those defaults. For example, `OIS_COP_IBR_2Y_Quarterly_Quarterly`
 produces eight coupons per leg. The floating coupons still compound daily

@@ -16,14 +16,6 @@ pub struct SouthAfrica {
     removed_holidays: HashSet<Date>,
 }
 
-impl SouthAfrica {
-    /// Creates a calendar with empty holiday overrides.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl ImplCalendar for SouthAfrica {
     fn impl_name(&self) -> String {
         "SouthAfrica".into()

@@ -60,9 +60,8 @@ pub enum Request {
 }
 
 impl Request {
-    /// Dispatch each distinct measure once per position, in first-request order.
-    /// The small request lists do not need a separate allocation or global cache.
-    pub(crate) fn distinct(requests: &[Self]) -> impl Iterator<Item = &Self> {
+    /// Returns each distinct request once, in the order of its first occurrence.
+    pub fn distinct(requests: &[Self]) -> impl Iterator<Item = &Self> {
         requests.iter().enumerate().filter_map(|(index, request)| {
             (!requests[..index].contains(request)).then_some(request)
         })
@@ -225,7 +224,7 @@ pub fn accrued_amount(
         let fx = if let Some(target) = base.filter(|target| *target != leg.currency()) {
             market_data
                 .and_then(MarketData::fx_store)
-                .ok_or_else(|| QSError::NotFoundErr("FxStore not available".into()))?
+                .ok_or_else(|| QSError::NotFoundErr("FX spot rates unavailable".into()))?
                 .get_fx_rate(leg.currency(), target)?
                 .value()
         } else {
@@ -522,7 +521,7 @@ mod tests {
             start,
             end,
             end,
-        );
+        )?;
         floating.set_fixing(Recorded::new(0.04));
         let negative_coupon = FloatingRateCoupon::new(
             100_000.0,
@@ -531,7 +530,7 @@ mod tests {
             start,
             end,
             end,
-        );
+        )?;
         negative_coupon.set_fixing(Recorded::new(-0.02));
         let cashflows = vec![
             CashflowType::FixedRateCoupon(FixedRateCoupon::new(

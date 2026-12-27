@@ -8,7 +8,7 @@ use crate::{
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pillars::Pillars,
@@ -19,7 +19,7 @@ use crate::{
     },
     currencies::currency::Currency,
     instruments::{
-        equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FxEuropeanOptionTrade,
+        equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FXEuropeanOptionTrade,
     },
     models::brownianmotion::BrownianMotion,
     utils::errors::{QSError, Result},
@@ -27,12 +27,12 @@ use crate::{
 
 /// State struct for storing intermediate values during FX option pricing.
 #[derive(Default)]
-struct FxEuropeanOptionState {
+struct FXEuropeanOptionState {
     value: Option<Recorded>,
     market_data: Option<MarketData>,
 }
 
-impl PricerState for FxEuropeanOptionState {
+impl PricerState for FXEuropeanOptionState {
     fn get_market_data_reponse(&self) -> Option<&MarketData> {
         self.market_data.as_ref()
     }
@@ -50,7 +50,7 @@ struct CurrencyDiscountable {
 
 impl Discountable for CurrencyDiscountable {
     fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
+        AssetClass::FX
     }
 
     fn currency(&self) -> Currency {
@@ -74,12 +74,12 @@ impl Discountable for CurrencyDiscountable {
 /// base currency curve's reference date to expiry. Use a positive forward
 /// and strike with lognormal volatility. At zero volatility the price is
 /// the discounted intrinsic value of the option on the forward.
-pub struct FxEuropeanOptionPricer {
+pub struct FXEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
-impl FxEuropeanOptionPricer {
-    /// Creates a new [`FxEuropeanOptionPricer`].
+impl FXEuropeanOptionPricer {
+    /// Creates a new [`FXEuropeanOptionPricer`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -88,17 +88,17 @@ impl FxEuropeanOptionPricer {
     }
 }
 
-impl Default for FxEuropeanOptionPricer {
+impl Default for FXEuropeanOptionPricer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl HandleValue<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEuropeanOptionPricer {
+impl HandleValue<FXEuropeanOptionTrade, FXEuropeanOptionState> for FXEuropeanOptionPricer {
     fn handle_value(
         &self,
-        trade: &FxEuropeanOptionTrade,
-        state: &mut FxEuropeanOptionState,
+        trade: &FXEuropeanOptionTrade,
+        state: &mut FXEuropeanOptionState,
     ) -> Result<f64> {
         Recording::start();
         Recording::checkpoint();
@@ -175,11 +175,11 @@ impl HandleValue<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEuropeanOpt
     }
 }
 
-impl HandleSensitivities<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEuropeanOptionPricer {
+impl HandleSensitivities<FXEuropeanOptionTrade, FXEuropeanOptionState> for FXEuropeanOptionPricer {
     fn handle_sensitivities(
         &self,
-        trade: &FxEuropeanOptionTrade,
-        state: &mut FxEuropeanOptionState,
+        trade: &FXEuropeanOptionTrade,
+        state: &mut FXEuropeanOptionState,
     ) -> Result<SensitivityMap> {
         let value = if let Some(v) = state.value {
             v
@@ -242,13 +242,13 @@ impl HandleSensitivities<FxEuropeanOptionTrade, FxEuropeanOptionState> for FxEur
     }
 }
 
-impl Pricer for FxEuropeanOptionPricer {
-    type Item = FxEuropeanOptionTrade;
+impl Pricer for FXEuropeanOptionPricer {
+    type Item = FXEuropeanOptionTrade;
     type Policy = dyn DiscountPolicy;
 
     fn evaluate(
         &self,
-        trade: &FxEuropeanOptionTrade,
+        trade: &FXEuropeanOptionTrade,
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
@@ -263,7 +263,7 @@ impl Pricer for FxEuropeanOptionPricer {
             QSError::InvalidValueErr("Missing market-data request for FX option".into())
         })?;
 
-        let mut state = FxEuropeanOptionState {
+        let mut state = FXEuropeanOptionState {
             value: None,
             market_data: Some(ctx.handle_request(&md_request)?),
         };
@@ -282,7 +282,7 @@ impl Pricer for FxEuropeanOptionPricer {
         Ok(out)
     }
 
-    fn market_data_request(&self, trade: &FxEuropeanOptionTrade) -> Option<MarketDataRequest> {
+    fn market_data_request(&self, trade: &FXEuropeanOptionTrade) -> Option<MarketDataRequest> {
         let policy = self.discount_policy.as_ref()?;
         let inst = trade.instrument();
         let mut elements = Vec::new();
@@ -300,7 +300,7 @@ impl Pricer for FxEuropeanOptionPricer {
             market_index: inst.market_index().clone(),
         });
 
-        let mut request = MarketDataRequest::default().with_fx_request(vec![FxRequest::pair(
+        let mut request = MarketDataRequest::default().with_fx_request(vec![FXRequest::pair(
             inst.base_currency(),
             inst.quote_currency(),
         )]);
@@ -310,7 +310,7 @@ impl Pricer for FxEuropeanOptionPricer {
         }
 
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(inst.quote_currency()));
+        fx.push(FXRequest::single(inst.quote_currency()));
         request = request.with_fx_request(fx);
         Some(request)
     }
@@ -349,13 +349,13 @@ mod tests {
             trade::Side,
         },
         currencies::currency::Currency,
-        indices::{fxpair::FxPair, marketindex::MarketIndex},
+        indices::{fxpair::FXPair, marketindex::MarketIndex},
         instruments::{
             equity::equityeuropeanoption::EuroOptionType,
-            fx::fxeuropeanoption::{FxEuropeanOption, FxEuropeanOptionTrade},
+            fx::fxeuropeanoption::{FXEuropeanOption, FXEuropeanOptionTrade},
         },
-        pricers::fx::fxeuropeanoptionpricer::FxEuropeanOptionPricer,
-        quotes::fxstore::FxStore,
+        pricers::fx::fxeuropeanoptionpricer::FXEuropeanOptionPricer,
+        quotes::fxstore::FXStore,
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
@@ -369,14 +369,14 @@ mod tests {
     };
 
     /// A simple discount policy that maps each currency to a named market index.
-    struct FxDiscountPolicy {
+    struct FXDiscountPolicy {
         base_index: MarketIndex,
         base_currency: Currency,
         quote_index: MarketIndex,
         quote_currency: Currency,
     }
 
-    impl DiscountPolicy for FxDiscountPolicy {
+    impl DiscountPolicy for FXDiscountPolicy {
         fn accept(
             &self,
             target: &dyn crate::core::collateral::Discountable,
@@ -496,7 +496,7 @@ mod tests {
             VolatilitySurfaceElement::new(pair.clone(), vol_surface),
         );
 
-        let mut fx_store = FxStore::new();
+        let mut fx_store = FXStore::new();
         fx_store.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(spot));
 
         Ok(MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store))
@@ -512,12 +512,12 @@ mod tests {
     ) -> Result<super::EvaluationResults> {
         let today = Date::new(2025, 1, 2);
         let expiry = today + Period::new(6, TimeUnit::Months);
-        let pair = MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?);
+        let pair = MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?);
         let provider = SimpleMarketDataProvider {
             evaluation_date: today,
             market_data: eur_usd_market(today, expiry, &pair, spot)?,
         };
-        let option = FxEuropeanOption::new(
+        let option = FXEuropeanOption::new(
             "EURUSD-6M".into(),
             pair,
             expiry,
@@ -527,9 +527,9 @@ mod tests {
             Currency::USD,
             DayCounter::Actual360,
         );
-        let trade = FxEuropeanOptionTrade::new(option, today, notional, side);
-        let mut pricer = FxEuropeanOptionPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
+        let trade = FXEuropeanOptionTrade::new(option, today, notional, side);
+        let mut pricer = FXEuropeanOptionPricer::new();
+        pricer.set_discount_policy(Box::new(FXDiscountPolicy {
             base_index: MarketIndex::ESTR,
             base_currency: Currency::EUR,
             quote_index: MarketIndex::SOFR,

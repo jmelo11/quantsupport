@@ -74,7 +74,7 @@ index's surface at the fixing date and resolved strike. The discount policy
 can select a separate payment curve. Without a policy the projection curve
 also supplies \\(D_p\\).
 
-For a future fixing, both Black and Hull–White resolve `Strike::Atm` to the
+For a future fixing, both Black and Hull–White resolve `Strike::ATM` to the
 forward and `Strike::Relative(p)` to \\(F(1+p)\\) for each coupon. For
 example, `Relative(0.01)` turns a 4% forward into a 4.04% strike. The generic
 `Strike::resolve` helper uses the additive convention \\(F+p\\). To keep a

@@ -7,7 +7,7 @@ use quantsupport::prelude::*;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<CurveConfiguration>,
 }
 
@@ -59,13 +59,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let records: QuoteStoreRecords =
         serde_json::from_reader(BufReader::new(File::open(data_dir.join("quotes.json"))?))?;
     let quotes: QuoteStore = records.try_into()?;
-    let specs: JsonCurveSpecs = serde_json::from_reader(BufReader::new(File::open(
+    let specs: JSONCurveSpecs = serde_json::from_reader(BufReader::new(File::open(
         data_dir.join("curve_specs.json"),
     )?))?;
 
     // USD collateral implies SOFR discounting for USD and a cross-currency curve for CLP.
     let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
-    let mut fx_store = FxStore::new();
+    let mut fx_store = FXStore::new();
     fx_store.add_fx_rate(Currency::USD, Currency::CLP, Recorded::new(935.0));
     let bootstrapper =
         MultiCurveBootstrapper::new(specs.curve_specs, policy).with_fx_store(fx_store);

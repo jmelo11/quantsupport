@@ -9,7 +9,7 @@ pub struct PreparedGrid<Key, const N: usize> {
 
 impl<Key, const N: usize> PreparedGrid<Key, N> {
     /// Validates and sorts the grid once, retaining distinct inner axes per slice.
-    pub(crate) fn new(mut nodes: Vec<([f64; N], Key)>) -> Option<Self> {
+    pub fn new(mut nodes: Vec<([f64; N], Key)>) -> Option<Self> {
         if nodes.is_empty() {
             return None;
         }
@@ -42,7 +42,7 @@ impl<Key, const N: usize> PreparedGrid<Key, N> {
     }
 
     /// Reads only the relevant corners from the current valuation's values.
-    pub(crate) fn interpolate<T: BilinearValue>(
+    pub fn interpolate<T: BilinearValue>(
         &self,
         query: [f64; N],
         extrapolation: ExtrapolationPolicy,

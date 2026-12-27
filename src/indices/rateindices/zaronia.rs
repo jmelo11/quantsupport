@@ -26,7 +26,7 @@ rate_index! {
     ZARONIAIndex {
         market_index: ZARONIA,
         currency: ZAR,
-        calendar: Calendar::SouthAfrica(SouthAfrica::new()),
+        calendar: Calendar::SouthAfrica(SouthAfrica::default()),
         fixing_lag: 0,
         day_counter: Actual365,
         compounding: Simple,

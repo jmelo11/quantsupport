@@ -14,9 +14,9 @@
 //!    for cubes, or [`evaluate_with_xva`](visitors::exposureevaluator::evaluate_with_xva)
 //!    for cubes + XVA values + sensitivities.
 //!
-//! [`XvaEngine`](engine::XvaEngine) assembles the high-level LGM workflow and
+//! [`XVAEngine`](engine::XVAEngine) assembles the high-level LGM workflow and
 //! calculates CVA and FVA per netting set. DVA is available through the
-//! lower-level [`aggregator::DvaFactory`]; capital adjustments and exposure
+//! lower-level [`aggregator::DVAFactory`]; capital adjustments and exposure
 //! quantiles are not implemented by this module.
 //!
 //! Exposure profiles are pointwise path means. ENE is signed and nonpositive,

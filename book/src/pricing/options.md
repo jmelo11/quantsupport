@@ -14,7 +14,7 @@ pricer for equity options.
 
 Consider an option on a base currency, priced in a quote currency. Let spot
 \\(S\\) be the number of quote-currency units per base unit.
-`FxEuropeanOptionPricer` uses Garman–Kohlhagen:
+`FXEuropeanOptionPricer` uses Garman–Kohlhagen:
 
 \\[
 F=S\frac{P_{\rm base}(0,T)}{P_{\rm quote}(0,T)},\qquad

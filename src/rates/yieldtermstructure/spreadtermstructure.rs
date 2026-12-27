@@ -2,11 +2,8 @@ use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::{Interpolate, Interpolator},
-    rates::{
-        compounding::Compounding, interestrate::InterestRate,
-        yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
-    },
-    time::{date::Date, daycounter::DayCounter, enums::Frequency},
+    rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
 
@@ -161,20 +158,6 @@ impl InterestRatesTermStructure<f64> for SpreadTermStructure<f64> {
         self.discount_factor_from_time(t)
     }
 
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<f64> {
-        let df_start = self.discount_factor(start_date)?;
-        let df_end = self.discount_factor(end_date)?;
-        let comp_factor = df_start / df_end;
-        let t = self.day_counter.year_fraction(start_date, end_date);
-        Ok(InterestRate::<f64>::implied_rate(comp_factor, self.day_counter, comp, freq, t)?.rate())
-    }
-
     /// Returns the curve nodes in their interpolation order.
     fn nodes(&self) -> Option<Vec<(Date, f64)>> {
         None
@@ -220,23 +203,6 @@ impl InterestRatesTermStructure<Recorded> for SpreadTermStructure<Recorded> {
     fn discount_factor(&self, date: Date) -> Result<Recorded> {
         let t = self.day_counter.year_fraction(self.reference_date, date);
         self.discount_factor_from_time(t)
-    }
-
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<Recorded> {
-        let df_start = self.discount_factor(start_date)?;
-        let df_end = self.discount_factor(end_date)?;
-        let comp_factor = df_start / df_end;
-        let t = self.day_counter.year_fraction(start_date, end_date);
-        Ok(
-            InterestRate::<Recorded>::implied_rate(comp_factor, self.day_counter, comp, freq, t)?
-                .rate(),
-        )
     }
 
     /// Returns the curve nodes in their interpolation order.

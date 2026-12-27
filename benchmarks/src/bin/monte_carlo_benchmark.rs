@@ -95,7 +95,7 @@ fn configuration(kind: &str, paths: usize) -> SimulationConfiguration {
             alpha: 0.03,
             parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
         },
-        "build-lgm" => ModelConfiguration::Lgm {
+        "build-lgm" => ModelConfiguration::LGM {
             lambda: 0.03,
             parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
         },
@@ -111,6 +111,7 @@ fn configuration(kind: &str, paths: usize) -> SimulationConfiguration {
         42,
         Period::new(1, TimeUnit::Years),
         Frequency::Monthly,
+        DayCounter::Actual365,
     )
 }
 
@@ -194,17 +195,17 @@ impl ScriptModelSetup for ScriptSetup {
             .into_iter()
             .map(|(label, value)| (label, *value))
             .collect::<Vec<_>>();
-        let rate = LgmRateModel::new(
+        let rate = LGMRateModel::new(
             BenchmarkScalar::scalar(0.03),
             BenchmarkScalar::scalar(0.01),
             &curve,
         );
-        let equity_rate = LgmRateModel::new(
+        let equity_rate = LGMRateModel::new(
             BenchmarkScalar::scalar(0.03),
             BenchmarkScalar::scalar(0.01),
             &curve,
         );
-        let mut model = LgmMarketModel::new(
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference(),
@@ -219,7 +220,7 @@ impl ScriptModelSetup for ScriptSetup {
             leaves.extend([("spot".into(), spot), ("volatility".into(), volatility)]);
             model.add_equity_model(
                 "BENCH".into(),
-                LgmEquityModel::new(
+                LGMEquityModel::new(
                     &equity_rate,
                     volatility,
                     spot,
@@ -262,14 +263,14 @@ fn script(equity: bool, digital: bool) -> Result<ScriptEngine> {
 
 /// Captures numeric variables, payments and first risks from script evaluation.
 fn script_snapshot(result: &ParallelScriptEvaluation) -> Value {
-    let values = result.values.iter().collect::<BTreeMap<_, _>>();
+    let values = result.values().iter().collect::<BTreeMap<_, _>>();
     let mut risks = BTreeMap::new();
-    for (label, value) in &result.sensitivities {
+    for (label, value) in result.sensitivities() {
         *risks.entry(label).or_insert(0.0) += value;
     }
     json!({"values":values, "sensitivities":risks,
-        "cashflows":result.cashflows.iter().map(|cf|
-            (cf.date.to_string(), cf.amount, cf.present_value)).collect::<Vec<_>>()})
+        "cashflows":result.cashflows().iter().map(|cf|
+            (cf.date().to_string(), cf.amount(), cf.present_value())).collect::<Vec<_>>()})
 }
 
 /// Measures the first call and repeated public calls without including JSON serialization.

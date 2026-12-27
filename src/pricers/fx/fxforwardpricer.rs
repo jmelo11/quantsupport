@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pillars::Pillars,
@@ -17,8 +17,8 @@ use crate::{
         trade::Trade,
     },
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
-    instruments::fx::fxforward::{FxForward, FxForwardTrade},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
+    instruments::fx::fxforward::{FXForward, FXForwardTrade},
     time::date::Date,
     utils::errors::{QSError, Result},
 };
@@ -47,10 +47,10 @@ use std::collections::HashSet;
 /// ```rust
 /// use quantsupport::prelude::*;
 ///
-/// let pricer = FxForwardPricer::new();
+/// let pricer = FXForwardPricer::new();
 ///
 /// // Build the instrument:
-/// let fx_fwd = MakeFxForward::default()
+/// let fx_fwd = MakeFXForward::default()
 ///     .with_identifier("EURUSD-1M".to_string())
 ///     .with_delivery_date(Date::new(2024, 7, 1))
 ///     .with_forward_price(1.1025)
@@ -60,17 +60,17 @@ use std::collections::HashSet;
 ///     .build()
 ///     .expect("failed to build fx forward");
 ///
-/// let trade = FxForwardTrade::new(
+/// let trade = FXForwardTrade::new(
 ///     fx_fwd, Date::new(2024, 6, 1), 1_000_000.0, Side::LongReceive,
 /// );
 /// assert_eq!(trade.notional(), 1_000_000.0);
 /// ```
-pub struct FxForwardPricer {
+pub struct FXForwardPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
-impl FxForwardPricer {
-    /// Creates a new [`FxForwardPricer`].
+impl FXForwardPricer {
+    /// Creates a new [`FXForwardPricer`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -79,20 +79,20 @@ impl FxForwardPricer {
     }
 }
 
-impl Default for FxForwardPricer {
+impl Default for FXForwardPricer {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[derive(Default)]
-struct FxForwardState {
+struct FXForwardState {
     evaluation_date: Date,
     value: Option<Recorded>,
     market_data: Option<MarketData>,
 }
 
-impl PricerState for FxForwardState {
+impl PricerState for FXForwardState {
     fn get_market_data_reponse(&self) -> Option<&MarketData> {
         self.market_data.as_ref()
     }
@@ -110,7 +110,7 @@ struct CurrencyDiscountable {
 
 impl Discountable for CurrencyDiscountable {
     fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
+        AssetClass::FX
     }
 
     fn currency(&self) -> Currency {
@@ -118,10 +118,10 @@ impl Discountable for CurrencyDiscountable {
     }
 }
 
-impl FxForwardState {
+impl FXForwardState {
     fn forward_or_fixing(
         &self,
-        instrument: &FxForward,
+        instrument: &FXForward,
         base_index: &MarketIndex,
         quote_index: &MarketIndex,
     ) -> Result<Recorded> {
@@ -131,7 +131,7 @@ impl FxForwardState {
             .is_some_and(MarketData::anchor_fixings)
         {
             if let Some(date) = fixing.filter(|date| *date < self.evaluation_date) {
-                let pair = MarketIndex::FxPair(FxPair::new(
+                let pair = MarketIndex::FXPair(FXPair::new(
                     instrument.base_currency(),
                     instrument.quote_currency(),
                 )?);
@@ -154,8 +154,8 @@ impl FxForwardState {
     }
 }
 
-impl HandleValue<FxForwardTrade, FxForwardState> for FxForwardPricer {
-    fn handle_value(&self, trade: &FxForwardTrade, state: &mut FxForwardState) -> Result<f64> {
+impl HandleValue<FXForwardTrade, FXForwardState> for FXForwardPricer {
+    fn handle_value(&self, trade: &FXForwardTrade, state: &mut FXForwardState) -> Result<f64> {
         let strike = trade.instrument().forward_price().ok_or_else(|| {
             QSError::ValueNotSetErr("FX valuation requires the contractual outright. Resolve points with the original dealing spot".into())
         })?;
@@ -218,13 +218,13 @@ impl HandleValue<FxForwardTrade, FxForwardState> for FxForwardPricer {
     }
 }
 
-impl HandleFairRate<FxForwardTrade, FxForwardState> for FxForwardPricer {
+impl HandleFairRate<FXForwardTrade, FXForwardState> for FXForwardPricer {
     /// Computes the fair (par) forward rate, defined as `F = S * DF_base / DF_quote`.
     /// This is the strike at which the trade has zero NPV.
     fn handle_fair_rate(
         &self,
-        trade: &FxForwardTrade,
-        state: &mut FxForwardState,
+        trade: &FXForwardTrade,
+        state: &mut FXForwardState,
         target: usize,
     ) -> Result<f64> {
         if target != 0 {
@@ -247,11 +247,11 @@ impl HandleFairRate<FxForwardTrade, FxForwardState> for FxForwardPricer {
     }
 }
 
-impl HandleSensitivities<FxForwardTrade, FxForwardState> for FxForwardPricer {
+impl HandleSensitivities<FXForwardTrade, FXForwardState> for FXForwardPricer {
     fn handle_sensitivities(
         &self,
-        trade: &FxForwardTrade,
-        state: &mut FxForwardState,
+        trade: &FXForwardTrade,
+        state: &mut FXForwardState,
     ) -> Result<SensitivityMap> {
         let value = if let Some(v) = state.value {
             v
@@ -300,13 +300,13 @@ impl HandleSensitivities<FxForwardTrade, FxForwardState> for FxForwardPricer {
     }
 }
 
-impl Pricer for FxForwardPricer {
-    type Item = FxForwardTrade;
+impl Pricer for FXForwardPricer {
+    type Item = FXForwardTrade;
     type Policy = dyn DiscountPolicy;
 
     fn evaluate(
         &self,
-        trade: &FxForwardTrade,
+        trade: &FXForwardTrade,
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
@@ -347,8 +347,8 @@ impl Pricer for FxForwardPricer {
                     .filter(|date| *date < eval_date)
                 {
                     vec![FixingRequest::new(
-                        crate::indices::marketindex::MarketIndex::FxPair(
-                            crate::indices::fxpair::FxPair::new(
+                        crate::indices::marketindex::MarketIndex::FXPair(
+                            crate::indices::fxpair::FXPair::new(
                                 trade.instrument().base_currency(),
                                 trade.instrument().quote_currency(),
                             )?,
@@ -362,7 +362,7 @@ impl Pricer for FxForwardPricer {
                 Vec::new()
             });
 
-        let mut state = FxForwardState {
+        let mut state = FXForwardState {
             evaluation_date: eval_date,
             value: None,
             market_data: Some(ctx.handle_request(&md_request)?),
@@ -385,7 +385,7 @@ impl Pricer for FxForwardPricer {
         Ok(out)
     }
 
-    fn market_data_request(&self, trade: &FxForwardTrade) -> Option<MarketDataRequest> {
+    fn market_data_request(&self, trade: &FXForwardTrade) -> Option<MarketDataRequest> {
         let policy = self.discount_policy.as_ref()?;
         let inst = trade.instrument();
         let mut elements = Vec::new();
@@ -399,7 +399,7 @@ impl Pricer for FxForwardPricer {
             }
         }
 
-        let mut request = MarketDataRequest::default().with_fx_request(vec![FxRequest::pair(
+        let mut request = MarketDataRequest::default().with_fx_request(vec![FXRequest::pair(
             inst.base_currency(),
             inst.quote_currency(),
         )]);
@@ -409,7 +409,7 @@ impl Pricer for FxForwardPricer {
         }
 
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(inst.quote_currency()));
+        fx.push(FXRequest::single(inst.quote_currency()));
         request = request.with_fx_request(fx);
         Some(request)
     }
@@ -425,7 +425,7 @@ impl Pricer for FxForwardPricer {
 
 #[cfg(test)]
 mod tests {
-    use super::FxForwardPricer;
+    use super::FXForwardPricer;
     use crate::{
         ad::Recorded,
         core::{
@@ -443,8 +443,8 @@ mod tests {
         },
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,
-        instruments::fx::{fxforward::FxForwardTrade, makefxforward::MakeFxForward},
-        quotes::fxstore::FxStore,
+        instruments::fx::{fxforward::FXForwardTrade, makefxforward::MakeFXForward},
+        quotes::fxstore::FXStore,
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::{
@@ -461,12 +461,12 @@ mod tests {
     const QUOTE_CCY: Currency = Currency::USD;
 
     /// Maps each currency of the pair to its discount index.
-    struct FxDiscountPolicy {
+    struct FXDiscountPolicy {
         base_index: MarketIndex,
         quote_index: MarketIndex,
     }
 
-    impl DiscountPolicy for FxDiscountPolicy {
+    impl DiscountPolicy for FXDiscountPolicy {
         fn accept(
             &self,
             target: &dyn crate::core::collateral::Discountable,
@@ -547,7 +547,7 @@ mod tests {
             DiscountCurveElement::new(quote_index(), Rc::new(RefCell::new(quote_curve))),
         );
 
-        let mut fx_store = FxStore::new();
+        let mut fx_store = FXStore::new();
         fx_store.add_fx_rate(BASE_CCY, QUOTE_CCY, Recorded::new(spot));
 
         SimpleMarketDataProvider {
@@ -566,7 +566,7 @@ mod tests {
         requests: &[Request],
     ) -> Result<EvaluationResults> {
         let trade_date = provider.evaluation_date();
-        let fx_fwd = MakeFxForward::default()
+        let fx_fwd = MakeFXForward::default()
             .with_identifier("EURUSD-FWD".to_string())
             .with_delivery_date(delivery_date)
             .with_forward_price(strike)
@@ -574,10 +574,10 @@ mod tests {
             .with_quote_currency(QUOTE_CCY)
             .as_deliverable()
             .build()?;
-        let trade = FxForwardTrade::new(fx_fwd, trade_date, notional, Side::LongReceive);
+        let trade = FXForwardTrade::new(fx_fwd, trade_date, notional, Side::LongReceive);
 
-        let mut pricer = FxForwardPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
+        let mut pricer = FXForwardPricer::new();
+        pricer.set_discount_policy(Box::new(FXDiscountPolicy {
             base_index: base_index(),
             quote_index: quote_index(),
         }));
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn points_alone_allow_fair_rates_but_cannot_value_a_position() -> Result<()> {
         let trade_date = Date::new(2026, 1, 15);
-        let instrument = MakeFxForward::default()
+        let instrument = MakeFXForward::default()
             .with_identifier("EURUSD-POINTS".into())
             .with_delivery_date(Date::new(2027, 1, 15))
             .with_forward_points(0.0)
@@ -596,13 +596,13 @@ mod tests {
             .as_deliverable()
             .build()?;
         let provider = fx_forward_market(trade_date, 1.1, 0.02, 0.03);
-        let mut pricer = FxForwardPricer::new();
-        pricer.set_discount_policy(Box::new(FxDiscountPolicy {
+        let mut pricer = FXForwardPricer::new();
+        pricer.set_discount_policy(Box::new(FXDiscountPolicy {
             base_index: base_index(),
             quote_index: quote_index(),
         }));
         for side in [Side::LongReceive, Side::PayShort] {
-            let trade = FxForwardTrade::new(instrument.clone(), trade_date, 1_000_000.0, side);
+            let trade = FXForwardTrade::new(instrument.clone(), trade_date, 1_000_000.0, side);
             for request in [Request::Value, Request::Sensitivities] {
                 assert!(matches!(pricer.evaluate(&trade, &[request], &provider),
                     Err(QSError::ValueNotSetErr(message)) if message.contains("outright")));
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn only_deliverables_convert_to_physical_principals() -> Result<()> {
-        let maker = MakeFxForward::default()
+        let maker = MakeFXForward::default()
             .with_identifier("EURUSD".into())
             .with_delivery_date(Date::new(2027, 1, 15))
             .with_forward_price(1.1)
@@ -629,13 +629,13 @@ mod tests {
                 .clone()
                 .as_ndf(Date::new(2027, 1, 13), currency)
                 .build()?;
-            let trade = FxForwardTrade::new(ndf, trade_date, 1_000_000.0, Side::PayShort);
+            let trade = FXForwardTrade::new(ndf, trade_date, 1_000_000.0, Side::PayShort);
             assert!(matches!(
                 trade.into_contingent_claims(),
                 Err(QSError::NotImplementedErr(_))
             ));
         }
-        let deliverable = FxForwardTrade::new(
+        let deliverable = FXForwardTrade::new(
             maker.as_deliverable().build()?,
             trade_date,
             1_000_000.0,

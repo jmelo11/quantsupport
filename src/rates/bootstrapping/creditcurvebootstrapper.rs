@@ -31,8 +31,8 @@ use crate::{
     },
     rates::{
         bootstrapping::{
-            bootstraputils::{require_convergence, CALIBRATION_TOLERANCE},
-            creditcurveconfiguration::CreditCurveConfiguration,
+            creditcurveconfiguration::CreditCurveConfiguration, require_convergence,
+            CALIBRATION_TOLERANCE,
         },
         compounding::Compounding,
         yieldtermstructure::{
@@ -290,7 +290,7 @@ impl CreditPillar {
                 .select(id)
                 .ok_or_else(|| QSError::NotFoundErr(format!("CDS quote {id}")))?;
             let details = quote.details();
-            if !matches!(details.instrument(), QuoteInstrument::Cds)
+            if !matches!(details.instrument(), QuoteInstrument::CDS)
                 || !matches!(spec.market_index(), MarketIndex::Credit(_))
                 || details.market_index() != Some(spec.market_index())
                 || details.currency() != Some(spec.currency())
@@ -387,7 +387,7 @@ impl StripContext<'_> {
             }
             let solution = solver.solve(&objective).map_err(failure)?;
             require_convergence(&solution).map_err(failure)?;
-            hazards.push(solution.x);
+            hazards.push(*solution.x());
         }
         Ok(hazards)
     }
@@ -573,8 +573,8 @@ mod tests {
             trade::Side,
         },
         currencies::currency::Currency,
-        instruments::credit::creditdefaultswap::{CdsTrade, CreditDefaultSwap},
-        pricers::credit::cdspricer::CdsPricer,
+        instruments::credit::creditdefaultswap::{CDSTrade, CreditDefaultSwap},
+        pricers::credit::cdspricer::CDSPricer,
         quotes::quote::{Quote, QuoteDetails, QuoteLevels},
         time::enums::TimeUnit,
         utils::errors::QSError,
@@ -768,8 +768,8 @@ mod tests {
             Frequency::Quarterly,
             DayCounter::Actual360,
         )?;
-        let trade = CdsTrade::new(cds, ref_date, 1_000_000.0, side);
-        CdsPricer::new().evaluate(&trade, requests, &provider)
+        let trade = CDSTrade::new(cds, ref_date, 1_000_000.0, side);
+        CDSPricer::new().evaluate(&trade, requests, &provider)
     }
 
     #[test]
@@ -830,9 +830,9 @@ mod tests {
             Frequency::Quarterly,
             DayCounter::Actual360,
         )?;
-        let trade = CdsTrade::new(cds, ref_date, notional, Side::LongReceive);
+        let trade = CDSTrade::new(cds, ref_date, notional, Side::LongReceive);
 
-        let pricer = CdsPricer::new();
+        let pricer = CDSPricer::new();
         let results = pricer.evaluate(
             &trade,
             &[Request::Value, Request::FairRate(0), Request::Sensitivities],
@@ -977,8 +977,8 @@ mod tests {
                 Frequency::Quarterly,
                 dc,
             )?;
-            let trade = CdsTrade::new(cds, ref_date, 1_000_000.0, Side::LongReceive);
-            let result = CdsPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
+            let trade = CDSTrade::new(cds, ref_date, 1_000_000.0, Side::LongReceive);
+            let result = CDSPricer::new().evaluate(&trade, &[Request::Value], &provider)?;
             assert!(
                 result.price().is_some_and(|price| price.abs() < 0.01),
                 "{years}Y {dc:?}"

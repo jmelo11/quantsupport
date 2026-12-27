@@ -10,13 +10,13 @@ use crate::{currencies::currency::Currency, time::date::Date};
 /// capture. The context does not use [`Self::date`] to construct a forward FX rate;
 /// a simulation model may interpret it relative to its own domestic currency.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct FxRequest {
+pub struct FXRequest {
     base: Currency,
     quote: Option<Currency>,
     date: Option<Date>,
 }
 
-impl FxRequest {
+impl FXRequest {
     /// Requests conversion inputs from this currency to the consumer's base currency.
     #[must_use]
     pub const fn single(base: Currency) -> Self {

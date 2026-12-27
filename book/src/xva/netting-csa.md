@@ -4,7 +4,7 @@ Trades under one netting agreement are valued together, so positive and
 negative values can offset each other.
 
 - `NettingSet` holds the claims of those trades and the discount policy.
-- `CsaTerms`, attached to a netting set, gives the collateral, credit, and
+- `CSATerms`, attached to a netting set, gives the collateral, credit, and
   funding inputs used by the high-level XVA engine.
 
 The collateral currency of the agreement sets the discounting. Variation-margin

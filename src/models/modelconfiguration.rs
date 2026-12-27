@@ -60,9 +60,16 @@ pub enum ParameterSource<P, C> {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GaussianRateModelParameters {
+    sigma: f64,
+}
+
+impl GaussianRateModelParameters {
     /// Annualized absolute short-rate volatility in rate units per square-root
     /// year. `0.01` means 100 bp/√year.
-    pub sigma: f64,
+    #[must_use]
+    pub const fn sigma(&self) -> f64 {
+        self.sigma
+    }
 }
 
 impl GaussianRateModelParameters {
@@ -96,9 +103,16 @@ pub type GaussianRateParameterSource =
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LognormalModelParameters {
+    volatility: f64,
+}
+
+impl LognormalModelParameters {
     /// Annualized lognormal volatility as a decimal. `0.20` means 20% per
     /// square-root year.
-    pub volatility: f64,
+    #[must_use]
+    pub const fn volatility(&self) -> f64 {
+        self.volatility
+    }
 }
 
 impl LognormalModelParameters {
@@ -162,10 +176,11 @@ pub enum ModelConfiguration {
     /// discount curve.
     ///
     /// This uses the convention documented by
-    /// [`LgmRateModel`](crate::models::lgm::lgmcomponents::LgmRateModel):
+    /// [`LGMRateModel`](crate::models::lgm::lgmcomponents::LGMRateModel):
     /// `H(t) = (1 - exp(-lambda * t)) / lambda`, with a Gaussian state whose
     /// diffusion is derived from the configured short-rate volatility.
-    Lgm {
+    #[serde(rename = "Lgm", alias = "LGM")]
+    LGM {
         /// Mean-reversion speed in inverse years. Larger positive values
         /// reduce the effect of a factor shock on distant maturities. Zero is
         /// supported by the direct LGM dynamics and selects the non-mean-reverting
@@ -222,7 +237,8 @@ pub struct SimulationConfiguration {
 }
 
 impl SimulationConfiguration {
-    /// Creates a new simulation configuration.
+    /// Selects the stochastic model and path grid. The day count converts the
+    /// observation dates to model times in years from the valuation date.
     #[must_use]
     pub const fn new(
         market_index: MarketIndex,
@@ -231,6 +247,7 @@ impl SimulationConfiguration {
         seed: u64,
         horizon: Period,
         frequency: Frequency,
+        day_counter: DayCounter,
     ) -> Self {
         Self {
             market_index,
@@ -239,7 +256,7 @@ impl SimulationConfiguration {
             seed,
             horizon,
             frequency,
-            day_counter: DayCounter::Actual365,
+            day_counter,
         }
     }
 

@@ -4,12 +4,12 @@ use std::io::BufReader;
 use std::path::Path;
 
 #[derive(serde::Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
-struct JsonCreditCurveSpecs {
+struct JSONCreditCurveSpecs {
     credit_curve_specs: Vec<CreditCurveConfiguration>,
 }
 
@@ -55,7 +55,7 @@ pub fn load_quotes(path: &Path) -> Result<QuoteStore> {
 /// # Errors
 /// Propagates file, JSON and configuration errors.
 pub fn load_curve_specs(path: &Path) -> Result<Vec<CurveConfiguration>> {
-    let json: JsonCurveSpecs = read_json(path)?;
+    let json: JSONCurveSpecs = read_json(path)?;
     json.curve_specs
         .into_iter()
         .map(|mut spec| {
@@ -72,7 +72,7 @@ pub fn load_curve_specs(path: &Path) -> Result<Vec<CurveConfiguration>> {
 /// # Errors
 /// Propagates file and JSON configuration errors.
 pub fn load_credit_curve_specs(path: &Path) -> Result<Vec<CreditCurveConfiguration>> {
-    let json: JsonCreditCurveSpecs = read_json(path)?;
+    let json: JSONCreditCurveSpecs = read_json(path)?;
     Ok(json.credit_curve_specs)
 }
 
@@ -88,15 +88,14 @@ pub fn load_vol_specs(path: &Path) -> Result<VolSpecs> {
 mod tests {
     use super::*;
     use crate::ExampleResult;
-    use quantsupport::xva::csa::VariationMarginAccount;
     use std::path::PathBuf;
 
     fn data_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data")
     }
 
-    fn portfolio_csa() -> ExampleResult<CsaTerms> {
-        let terms: CsaTerms =
+    fn portfolio_csa() -> ExampleResult<CSATerms> {
+        let terms: CSATerms =
             serde_json::from_reader(File::open(data_dir().join("csa_terms.json"))?)?;
         terms.validate()?;
         Ok(terms)
@@ -107,17 +106,17 @@ mod tests {
         let curves = load_curve_specs(&data_dir().join("curve_specs.json"))?;
         let csa = portfolio_csa()?;
         assert_eq!(curves.len(), 5);
-        assert_eq!(csa.funding_index, Some(MarketIndex::TermSOFR3m));
-        assert_eq!(csa.collateral_index, MarketIndex::SOFR);
+        assert_eq!(csa.funding_index(), Some(&MarketIndex::TermSOFR3m));
+        assert_eq!(csa.collateral_index(), &MarketIndex::SOFR);
         for index in [
-            csa.collateral_index,
-            csa.funding_index.expect("term funding index"),
-            MarketIndex::ICP,
-            MarketIndex::Collateral(Currency::CLP, Currency::USD),
-            MarketIndex::ESTR,
+            csa.collateral_index(),
+            csa.funding_index().ok_or("missing term funding index")?,
+            &MarketIndex::ICP,
+            &MarketIndex::Collateral(Currency::CLP, Currency::USD),
+            &MarketIndex::ESTR,
         ] {
             assert!(
-                curves.iter().any(|curve| curve.market_index() == &index),
+                curves.iter().any(|curve| curve.market_index() == index),
                 "missing curve for {index}"
             );
         }
@@ -134,15 +133,15 @@ mod tests {
         };
         let csa = portfolio_csa()?;
         assert_eq!(
-            csa.credit_index,
-            Some(MarketIndex::Credit("CORPORATE-A".into()))
+            csa.credit_index(),
+            Some(&MarketIndex::Credit("CORPORATE-A".into()))
         );
-        assert_eq!(csa.credit_index.as_ref(), Some(credit.market_index()));
-        assert_eq!(csa.collateral_currency, Currency::USD);
-        assert_eq!(credit.currency(), csa.collateral_currency);
+        assert_eq!(csa.credit_index(), Some(credit.market_index()));
+        assert_eq!(csa.collateral_currency(), Currency::USD);
+        assert_eq!(credit.currency(), csa.collateral_currency());
         assert_eq!(credit.discount_index(), &MarketIndex::SOFR);
         assert_eq!(credit.recovery(), 0.4);
-        assert_eq!(csa.recovery, credit.recovery());
+        assert_eq!(csa.recovery(), credit.recovery());
         assert!(!credit.enable_extrapolation());
 
         let pillars = [
@@ -165,8 +164,8 @@ mod tests {
         }
 
         let funding = csa
-            .funding_spread_curve
-            .expect("funding spreads above term SOFR");
+            .funding_spread_curve()
+            .ok_or("missing funding spreads above term SOFR")?;
         assert_eq!(funding.rates(), &[0.004, 0.005, 0.006]);
         for (years, basis_points) in [(0, 40.0), (2, 50.0), (4, 60.0)] {
             let date = market.reference_date().advance(years, TimeUnit::Years)?;
@@ -179,16 +178,14 @@ mod tests {
     #[test]
     fn usd_margin_calls_begin_at_the_minimum_transfer_amount() -> ExampleResult<()> {
         let csa = portfolio_csa()?;
-        assert!(csa.variation_margin);
-        assert_eq!(csa.counterparty_threshold, 100_000.0);
-        assert_eq!(csa.own_threshold, 100_000.0);
-        assert_eq!(csa.minimum_transfer_amount, 10_000.0);
+        assert!(csa.variation_margin());
+        assert_eq!(csa.counterparty_threshold(), 100_000.0);
+        assert_eq!(csa.own_threshold(), 100_000.0);
+        assert_eq!(csa.minimum_transfer_amount(), 10_000.0);
         for direction in [-1.0, 1.0] {
-            let mut margin = VariationMarginAccount::<f64>::new(
-                csa.counterparty_threshold,
-                csa.own_threshold,
-                csa.minimum_transfer_amount,
-            )?;
+            let mut margin = csa
+                .margin_account::<f64>()?
+                .ok_or("missing margin account")?;
             let below_call = direction * 109_999.0;
             assert_eq!(margin.exposure_after_call(below_call, 1.0), below_call);
             assert_eq!(

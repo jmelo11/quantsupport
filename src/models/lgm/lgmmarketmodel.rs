@@ -1,6 +1,6 @@
 //! Correlated paths for LGM interest rates, FX rates and equity prices.
 //!
-//! `LgmMarketModel` combines the processes in `lgmcomponents` using the
+//! `LGMMarketModel` combines the processes in `lgmcomponents` using the
 //! simulation grid, quasi-random draws and factor correlations. It supplies
 //! the simulated market values used for pricing and exposure calculations.
 //!
@@ -17,14 +17,14 @@ use crate::{
     ad::{operation::Operation as Op, scalar::Scalar},
     core::marketdatahandling::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
-        fxrequest::FxRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
+        fxrequest::FXRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     math::linalg::cholesky,
     math::solvers::solvertraits::Matrix,
     models::lgm::{
-        lgmcomponents::{LgmEquityModel, LgmFxModel, LgmRateModel},
+        lgmcomponents::{LGMEquityModel, LGMFXModel, LGMRateModel},
         marketpathplan::{MarketPathPlan, PathResponseLayout},
     },
     time::{date::Date, daycounter::DayCounter},
@@ -66,7 +66,7 @@ fn checked_cholesky(
 
 /// Cached simulation state: Gaussian factors and FX spots keyed by date.
 #[derive(Default)]
-struct LgmMarketModelState {
+struct LGMMarketModelState {
     rates: HashMap<MarketIndex, HashMap<Date, f64>>,
     fx: HashMap<Currency, HashMap<Date, f64>>,
 }
@@ -85,11 +85,11 @@ struct PlannedState {
 ///
 /// The model contains four component types:
 ///
-/// - one domestic [`LgmRateModel`], which supplies the simulation measure and
+/// - one domestic [`LGMRateModel`], which supplies the simulation measure and
 ///   numeraire;
-/// - one [`LgmRateModel`] for each simulated foreign currency;
-/// - one [`LgmFxModel`] for each simulated foreign currency;
-/// - zero or more [`LgmEquityModel`] instances using the domestic rate model.
+/// - one [`LGMRateModel`] for each simulated foreign currency;
+/// - one [`LGMFXModel`] for each simulated foreign currency;
+/// - zero or more [`LGMEquityModel`] instances using the domestic rate model.
 ///
 /// A derived curve reuses a registered rate factor and combines it with its
 /// own initial term structure. This represents a deterministic basis between
@@ -107,8 +107,8 @@ struct PlannedState {
 /// Here `z_d` is the domestic Gaussian rate state, each `z_fi` is a foreign
 /// Gaussian rate state, `X_i` is domestic currency per unit of foreign
 /// currency, and `S_j` is an equity spot in domestic currency. Rate states
-/// start at zero. Spot states start at the values passed to [`LgmFxModel::new`]
-/// and [`LgmEquityModel::new`].
+/// start at zero. Spot states start at the values passed to [`LGMFXModel::new`]
+/// and [`LGMEquityModel::new`].
 ///
 /// The components evolve according to
 ///
@@ -132,7 +132,7 @@ struct PlannedState {
 /// `r_d` and `r_i` are domestic and foreign short rates, `q_j` is the equity
 /// dividend yield, and each `rho(a,b)` is the correlation between the named
 /// Brownian shocks. The correlation matrix couples every `dW` in the system.
-/// [`LgmRateModel`], [`LgmFxModel`], and [`LgmEquityModel`] document the
+/// [`LGMRateModel`], [`LGMFXModel`], and [`LGMEquityModel`] document the
 /// component parameters and their units.
 ///
 /// # State and request mapping
@@ -199,13 +199,13 @@ struct PlannedState {
 ///     0.04,
 ///     RateDefinition::default(),
 /// );
-/// let rate_model = LgmRateModel::new(
+/// let rate_model = LGMRateModel::new(
 ///     0.03, // lambda = 0.03 / year
 ///     0.01, // sigma = 100 bp / sqrt(year)
 ///     &curve,
 /// );
 ///
-/// let mut market = LgmMarketModel::new(
+/// let mut market = LGMMarketModel::new(
 ///     Currency::USD,
 ///     MarketIndex::SOFR,
 ///     reference_date,
@@ -218,12 +218,12 @@ struct PlannedState {
 ///
 /// assert_eq!(market.n_paths(), 2_048);
 /// ```
-pub struct LgmMarketModel<'a, T: Scalar> {
+pub struct LGMMarketModel<'a, T: Scalar> {
     domestic_currency: Currency,
     domestic_index: MarketIndex,
-    curve_models: HashMap<MarketIndex, LgmRateModel<'a, T>>,
-    fx_models: HashMap<Currency, LgmFxModel<'a, T>>,
-    equity_models: HashMap<String, LgmEquityModel<'a, T>>,
+    curve_models: HashMap<MarketIndex, LGMRateModel<'a, T>>,
+    fx_models: HashMap<Currency, LGMFXModel<'a, T>>,
+    equity_models: HashMap<String, LGMEquityModel<'a, T>>,
     currency_to_index: HashMap<Currency, MarketIndex>,
     fx_spot_indices: HashMap<MarketIndex, Currency>,
     /// Derived curve → driving rate model. FX-implied collateral curves share
@@ -246,10 +246,10 @@ pub struct LgmMarketModel<'a, T: Scalar> {
     n_paths: usize,
     seed: u64,
     correlation_matrix: Option<Matrix<f64>>,
-    state: LgmMarketModelState,
+    state: LGMMarketModelState,
 }
 
-impl<'a, T: Scalar> LgmMarketModel<'a, T> {
+impl<'a, T: Scalar> LGMMarketModel<'a, T> {
     /// Creates an empty market model in the domestic pricing measure.
     ///
     /// # Arguments
@@ -298,7 +298,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
             n_paths: 1000,
             seed: 42,
             correlation_matrix: None,
-            state: LgmMarketModelState::default(),
+            state: LGMMarketModelState::default(),
         }
     }
 
@@ -326,7 +326,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// Sets the Brownian-factor correlation matrix.
     ///
     /// Rows and columns follow the ordering documented under
-    /// [`LgmMarketModel`]'s **Correlation matrix** section. The matrix is square
+    /// [`LGMMarketModel`]'s **Correlation matrix** section. The matrix is square
     /// and symmetric positive semidefinite, with unit diagonal and entries in
     /// `[-1, 1]`. An explicit matrix overrides the FX components' domestic
     /// correlations for both drift and shocks. Invalid matrices are reported
@@ -344,7 +344,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// Its currency metadata populates the currency-to-rate-factor mapping.
     /// `model` supplies that curve's dynamics and initial term structure.
     /// Registering an existing index replaces its component model.
-    pub fn add_curve_model(&mut self, market_index: MarketIndex, model: LgmRateModel<'a, T>) {
+    pub fn add_curve_model(&mut self, market_index: MarketIndex, model: LGMRateModel<'a, T>) {
         if let Ok(details) = market_index.rate_index_details() {
             self.currency_to_index
                 .insert(details.currency(), market_index.clone());
@@ -360,7 +360,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// foreign-currency unit. The corresponding foreign curve registration
     /// supplies the currency-to-rate-factor mapping. Each FX registration adds
     /// one foreign-rate factor and one FX-spot factor to the path layout.
-    pub fn add_fx_model(&mut self, currency: Currency, model: LgmFxModel<'a, T>) {
+    pub fn add_fx_model(&mut self, currency: Currency, model: LGMFXModel<'a, T>) {
         self.fx_models.insert(currency, model);
         self.rebuild_path_layout();
     }
@@ -371,7 +371,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
     /// are resolved from the simulated equity spot. `model` references the
     /// domestic rate component used for the equity drift. Registering an
     /// existing name replaces its component model.
-    pub fn add_equity_model(&mut self, name: String, model: LgmEquityModel<'a, T>) {
+    pub fn add_equity_model(&mut self, name: String, model: LGMEquityModel<'a, T>) {
         self.equity_models.insert(name, model);
         self.rebuild_path_layout();
     }
@@ -497,7 +497,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
             let loadings = checked_cholesky(matrix, factor_count)?;
             for (position, currency) in self.path_fx_currencies.iter().enumerate() {
                 if let Some(model) = self.fx_models.get_mut(currency) {
-                    model.rho_zx_dom_fx = T::scalar(matrix[fx_offset + position][0]);
+                    model.set_domestic_fx_correlation(T::scalar(matrix[fx_offset + position][0]));
                 }
             }
             return Ok(loadings);
@@ -508,7 +508,7 @@ impl<'a, T: Scalar> LgmMarketModel<'a, T> {
             row[index] = 1.0;
         }
         for (position, currency) in self.path_fx_currencies.iter().enumerate() {
-            let correlation = self.fx_models[currency].rho_zx_dom_fx.value();
+            let correlation = self.fx_models[currency].domestic_fx_correlation().value();
             if !(-1.0..=1.0).contains(&correlation) {
                 return Err("domestic rate/FX correlation must be in [-1, 1]");
             }
@@ -618,8 +618,8 @@ fn sobol_normal(
 }
 
 /// Read-only pre-computed data shared by all path generators.
-struct LgmPathContext<'a, T: Scalar> {
-    model: &'a LgmMarketModel<'a, T>,
+struct LGMPathContext<'a, T: Scalar> {
+    model: &'a LGMMarketModel<'a, T>,
     times: &'a [f64],
     rate_indices: &'a [MarketIndex],
     fx_currencies: &'a [Currency],
@@ -629,15 +629,15 @@ struct LgmPathContext<'a, T: Scalar> {
     request_indices_by_step: &'a [Vec<usize>],
 }
 
-// SAFETY: `LgmPathContext` is read-only during parallel path generation.
-// The `&dyn InterestRatesTermStructure` references inside `LgmRateModel`
+// SAFETY: `LGMPathContext` is read-only during parallel path generation.
+// The `&dyn InterestRatesTermStructure` references inside `LGMRateModel`
 // are only used for discount-factor lookups (pure reads).
-unsafe impl<T: Scalar> Sync for LgmPathContext<'_, T> {}
-unsafe impl<T: Scalar> Send for LgmPathContext<'_, T> {}
+unsafe impl<T: Scalar> Sync for LGMPathContext<'_, T> {}
+unsafe impl<T: Scalar> Send for LGMPathContext<'_, T> {}
 
-impl<'a, T: Scalar> LgmPathContext<'a, T> {
+impl<'a, T: Scalar> LGMPathContext<'a, T> {
     /// Prepares a path generator with the model factor layout and precomputed correlation data.
-    fn new(model: &'a LgmMarketModel<'a, T>) -> Result<Self> {
+    fn new(model: &'a LGMMarketModel<'a, T>) -> Result<Self> {
         Ok(Self {
             model,
             times: &model.path_times,
@@ -701,10 +701,11 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
 
         let rate_count = self.rate_indices.len();
         let domestic_model = &self.model.curve_models[&self.rate_indices[0]];
-        rate_factors[0] = domestic_model.evolve_domestic_factor_euler(
+        rate_factors[0] = domestic_model.evolve_factor_euler(
             time,
             rate_factors[0],
             time_step,
+            T::zero(),
             increments[0],
         );
 
@@ -796,7 +797,7 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                 continue;
             }
 
-            if let Some(forward_request) = &request.forward_rate_request {
+            if let Some(forward_request) = request.forward_rate_request() {
                 let index = forward_request.market_index();
                 if let Some(curve_model) = self.model.curve_models.get(&index) {
                     let factor_index = self.model.factor_index(&index);
@@ -816,7 +817,7 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                     let start_time = self.model.time_from_date(start);
                     let end_time = self.model.time_from_date(end);
 
-                    response.forward_rates = if (end_time - start_time).abs() < 1e-14 {
+                    let forward_rate = if (end_time - start_time).abs() < 1e-14 {
                         Some(curve_model.instantaneous_forward_rate(
                             evaluation_time,
                             start_time,
@@ -834,20 +835,22 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                                 .div_val(T::scalar(end_time - start_time)),
                         )
                     };
+                    response.set_forward_rates(forward_rate);
                 }
             }
 
-            if let Some(fx_request) = &request.fx_request {
-                response.fx_rates = Some(self.model.fx_conversion(
+            if let Some(fx_request) = request.fx_request() {
+                let fx_rate = self.model.fx_conversion(
                     fx_request,
                     evaluation_date,
                     T::one(),
                     |currency| fx_spots.get(&currency).copied(),
                     T::div_val,
-                )?);
+                )?;
+                response.set_fx_rates(Some(fx_rate));
             }
 
-            if let Some(discount_request) = &request.discount_request {
+            if let Some(discount_request) = request.discount_request() {
                 let index = discount_request.market_index();
                 if let Some(curve_model) = self.model.curve_models.get(&index) {
                     let factor_index = self.model.factor_index(&index);
@@ -858,20 +861,18 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                         .unwrap_or(0);
                     let evaluation_time = self.model.time_from_date(evaluation_date);
                     let payment_time = self.model.time_from_date(discount_request.date());
-                    response.discounts = if payment_time > evaluation_time {
+                    let discount = if payment_time > evaluation_time {
                         curve_model
                             .P_discount(evaluation_time, payment_time, rate_factors[rate_position])
                             .ok()
                     } else {
                         Some(T::one())
                     };
+                    response.set_discounts(discount);
                 }
             }
 
-            response.numeraire = Some(domestic_model.numeraire(next_time, rate_factors[0])?);
-            if request.path_dependent_request.is_some() {
-                response.path_dependent_observations = None;
-            }
+            response.set_numeraire(Some(domestic_model.numeraire(next_time, rate_factors[0])?));
             responses.push(response);
         }
         Ok(responses)
@@ -892,7 +893,7 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                 if !request.is_active_on(self.model.dates[step]) {
                     continue;
                 }
-                let Some(spot_request) = &request.spot_request else {
+                let Some(spot_request) = request.spot_request() else {
                     continue;
                 };
                 let index = spot_request.market_index();
@@ -905,11 +906,11 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
                     .min(self.model.dates.len() - 1);
                 if let Some(currency) = self.model.fx_spot_indices.get(&index) {
                     if let Some(&spot) = fx_history[observation_step].get(currency) {
-                        step_responses[local_index].spots = Some(spot);
+                        step_responses[local_index].set_spots(Some(spot));
                     }
                 } else if let MarketIndex::Equity(name) = &index {
                     if let Some(&spot) = equity_history[observation_step].get(name) {
-                        step_responses[local_index].spots = Some(spot);
+                        step_responses[local_index].set_spots(Some(spot));
                     }
                 }
             }
@@ -971,17 +972,17 @@ impl<'a, T: Scalar> LgmPathContext<'a, T> {
     }
 }
 
-// SAFETY: LgmMarketModel is immutable during simulation — all &dyn
+// SAFETY: LGMMarketModel is immutable during simulation — all &dyn
 // InterestRatesTermStructure references are used for read-only discount-factor
 // lookups.  No interior mutability is involved.
-unsafe impl<T: Scalar> Sync for LgmMarketModel<'_, T> {}
+unsafe impl<T: Scalar> Sync for LGMMarketModel<'_, T> {}
 #[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<T: Scalar> Send for LgmMarketModel<'_, T> {}
+unsafe impl<T: Scalar> Send for LGMMarketModel<'_, T> {}
 
 // ---------------------------------------------------------------------------
 // MarketModel implementation
 // ---------------------------------------------------------------------------
-impl<T: Scalar> LgmMarketModel<'_, T> {
+impl<T: Scalar> LGMMarketModel<'_, T> {
     /// Prepares state evolution and request resolution for native path execution.
     ///
     /// Deterministic model coefficients retain their original AD dependencies;
@@ -1191,7 +1192,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                 responses.push(response);
                 continue;
             }
-            if let Some(forward) = &request.forward_rate_request {
+            if let Some(forward) = request.forward_rate_request() {
                 response.set_forward_rates(self.planned_forward(
                     plan,
                     state,
@@ -1200,7 +1201,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                     &mut discounts,
                 )?);
             }
-            if let Some(fx) = &request.fx_request {
+            if let Some(fx) = request.fx_request() {
                 response.set_fx_rates(Some(self.fx_conversion(
                     fx,
                     evaluation_date,
@@ -1209,7 +1210,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                     |base, quote| plan.operation(Op::Div(base, quote)),
                 )?));
             }
-            if let Some(request) = &request.discount_request {
+            if let Some(request) = request.discount_request() {
                 let index = request.market_index();
                 if let Some(model) = self.curve_models.get(&index) {
                     let position = self
@@ -1314,7 +1315,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
                 if !request.is_active_on(self.dates[step]) {
                     continue;
                 }
-                if let Some(spot) = &request.spot_request {
+                if let Some(spot) = request.spot_request() {
                     let observation = self
                         .dates
                         .iter()
@@ -1343,7 +1344,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
     /// Use the same lookup rules for scalar values and planned operations.
     fn fx_conversion<Value: Copy>(
         &self,
-        request: &FxRequest,
+        request: &FXRequest,
         date: Date,
         one: Value,
         lookup: impl Fn(Currency) -> Option<Value>,
@@ -1375,7 +1376,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
     #[allow(clippy::too_many_arguments)]
     fn planned_discount(
         plan: &mut MarketPathPlan<T>,
-        model: &LgmRateModel<'_, T>,
+        model: &LGMRateModel<'_, T>,
         time: f64,
         maturity: f64,
         state: usize,
@@ -1396,7 +1397,7 @@ impl<T: Scalar> LgmMarketModel<'_, T> {
     }
 }
 
-impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
+impl<T: Scalar + 'static> MarketModel<T> for LGMMarketModel<'_, T> {
     /// Builds equivalent numerical path arithmetic when the model supports preparation.
     fn compiled_path_plan(&self) -> Result<Option<MarketPathPlan<T>>> {
         self.prepare_path_plan().map(Some)
@@ -1407,7 +1408,7 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
     }
 
     fn generate_path(&self, index: usize) -> Result<PathScenario<T>> {
-        let ctx = LgmPathContext::new(self)?;
+        let ctx = LGMPathContext::new(self)?;
         let pair_index = index / 2;
         let sample_index = u32::try_from(pair_index % SOBOL_SEQUENCE_LENGTH)
             .map_err(|_| QSError::UnexpectedErr("Failed to convert sample index to u32".into()))?;
@@ -1482,7 +1483,7 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
         }
     }
 
-    fn resolve_fx_request(&self, eval_date: Date, request: &FxRequest) -> Result<T> {
+    fn resolve_fx_request(&self, eval_date: Date, request: &FXRequest) -> Result<T> {
         self.fx_conversion(
             request,
             eval_date,
@@ -1524,7 +1525,7 @@ impl<T: Scalar + 'static> MarketModel<T> for LgmMarketModel<'_, T> {
 // ---------------------------------------------------------------------------
 // State accessors (used by resolve methods when state is populated externally)
 // ---------------------------------------------------------------------------
-impl<T: Scalar> LgmMarketModel<'_, T> {
+impl<T: Scalar> LGMMarketModel<'_, T> {
     /// Looks up a simulated rate-factor state at the requested index and date.
     fn state_z(&self, index: &MarketIndex, date: Date) -> Option<f64> {
         self.state
@@ -1560,27 +1561,26 @@ mod sampling_tests {
         let expiration_date = Date::new(2026, 1, 3);
         let payment_date = Date::new(2026, 1, 10);
         let curve = FlatForwardTermStructure::new(reference_date, 0.03, RateDefinition::default());
-        let mut model = LgmMarketModel::new(
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference_date,
             DayCounter::Actual365,
         )
         .with_n_paths(1);
-        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::SOFR, LGMRateModel::new(0.03, 0.01, &curve));
         model.set_evaluation_dates(vec![active_date, expiration_date]);
-        model.set_requests(vec![SimulationRequest {
-            expiration_date: Some(expiration_date),
-            discount_request: Some(DiscountRequest::new(MarketIndex::SOFR, payment_date)),
-            ..SimulationRequest::default()
-        }]);
+        let mut request = SimulationRequest::default()
+            .with_discount_request(DiscountRequest::new(MarketIndex::SOFR, payment_date));
+        request.set_expiration_date(Some(expiration_date));
+        model.set_requests(vec![request]);
 
         let scenario = model.generate_path(0)?;
 
         assert_eq!(scenario[0].len(), 1);
-        assert!(scenario[0][0].discounts.is_some());
+        assert!(scenario[0][0].discounts().is_some());
         assert_eq!(scenario[1].len(), 1);
-        assert!(scenario[1][0].discounts.is_none());
+        assert!(scenario[1][0].discounts().is_none());
         Ok(())
     }
 
@@ -1601,19 +1601,19 @@ mod sampling_tests {
         let reference = Date::new(2026, 1, 1);
         let date = Date::new(2026, 7, 1);
         let curve = FlatForwardTermStructure::new(reference, 0.03, RateDefinition::default());
-        let domestic = LgmRateModel::new(0.03, 0.01, &curve);
-        let foreign = LgmRateModel::new(0.03, 0.01, &curve);
-        let mut model = LgmMarketModel::new(
+        let domestic = LGMRateModel::new(0.03, 0.01, &curve);
+        let foreign = LGMRateModel::new(0.03, 0.01, &curve);
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference,
             DayCounter::Actual365,
         );
-        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.03, 0.01, &curve));
-        model.add_curve_model(MarketIndex::ESTR, LgmRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::SOFR, LGMRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::ESTR, LGMRateModel::new(0.03, 0.01, &curve));
         model.add_fx_model(
             Currency::EUR,
-            LgmFxModel::new(&domestic, &foreign, 0.10, 1.15, 0.6),
+            LGMFXModel::new(&domestic, &foreign, 0.10, 1.15, 0.6),
         );
         model.set_evaluation_dates(vec![date]);
         assert!((model.path_loadings()?[2][0] - 0.6).abs() < 1e-12);
@@ -1623,7 +1623,7 @@ mod sampling_tests {
             vec![0.0, 1.0, 0.0],
             vec![-0.5, 0.0, 1.0],
         ]);
-        assert!((model.fx_models[&Currency::EUR].rho_zx_dom_fx + 0.5).abs() < 1e-12);
+        assert!((model.fx_models[&Currency::EUR].domestic_fx_correlation() + 0.5).abs() < 1e-12);
         let before = model.path_loadings()?.clone();
         assert!((before[2][0] + 0.5).abs() < 1e-12);
         model.set_evaluation_dates(vec![date]);
@@ -1656,21 +1656,21 @@ mod sampling_tests {
     fn factor_order_is_stable_and_sorted_by_currency() {
         let reference_date = Date::new(2026, 9, 9);
         let curve = FlatForwardTermStructure::new(reference_date, 0.03, RateDefinition::default());
-        let domestic_fx_rate = LgmRateModel::new(0.03, 0.01, &curve);
-        let eur_fx_rate = LgmRateModel::new(0.03, 0.01, &curve);
-        let jpy_fx_rate = LgmRateModel::new(0.03, 0.01, &curve);
-        let eur_fx = LgmFxModel::new(&domestic_fx_rate, &eur_fx_rate, 0.10, 1.15, 0.0);
-        let jpy_fx = LgmFxModel::new(&domestic_fx_rate, &jpy_fx_rate, 0.10, 0.007, 0.0);
+        let domestic_fx_rate = LGMRateModel::new(0.03, 0.01, &curve);
+        let eur_fx_rate = LGMRateModel::new(0.03, 0.01, &curve);
+        let jpy_fx_rate = LGMRateModel::new(0.03, 0.01, &curve);
+        let eur_fx = LGMFXModel::new(&domestic_fx_rate, &eur_fx_rate, 0.10, 1.15, 0.0);
+        let jpy_fx = LGMFXModel::new(&domestic_fx_rate, &jpy_fx_rate, 0.10, 0.007, 0.0);
 
-        let mut model = LgmMarketModel::new(
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference_date,
             DayCounter::Actual365,
         );
-        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.03, 0.01, &curve));
-        model.add_curve_model(MarketIndex::TONAR, LgmRateModel::new(0.03, 0.01, &curve));
-        model.add_curve_model(MarketIndex::ESTR, LgmRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::SOFR, LGMRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::TONAR, LGMRateModel::new(0.03, 0.01, &curve));
+        model.add_curve_model(MarketIndex::ESTR, LGMRateModel::new(0.03, 0.01, &curve));
         model.add_fx_model(Currency::JPY, jpy_fx);
         model.add_fx_model(Currency::EUR, eur_fx);
 
@@ -1687,45 +1687,42 @@ mod sampling_tests {
         let reference = Date::new(2026, 1, 1);
         let date = Date::new(2026, 7, 1);
         let curve = FlatForwardTermStructure::new(reference, 0.03, RateDefinition::default());
-        let domestic = LgmRateModel::new(0.03, 0.01, &curve);
-        let foreign = LgmRateModel::new(0.03, 0.01, &curve);
-        let mut model = LgmMarketModel::new(
+        let domestic = LGMRateModel::new(0.03, 0.01, &curve);
+        let foreign = LGMRateModel::new(0.03, 0.01, &curve);
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference,
             DayCounter::Actual365,
         );
         for index in [MarketIndex::SOFR, MarketIndex::ESTR, MarketIndex::TONAR] {
-            model.add_curve_model(index, LgmRateModel::new(0.03, 0.01, &curve));
+            model.add_curve_model(index, LGMRateModel::new(0.03, 0.01, &curve));
         }
         model.add_fx_model(
             Currency::EUR,
-            LgmFxModel::new(&domestic, &foreign, 0.10, 1.15, 0.0),
+            LGMFXModel::new(&domestic, &foreign, 0.10, 1.15, 0.0),
         );
         model.add_fx_model(
             Currency::JPY,
-            LgmFxModel::new(&domestic, &foreign, 0.10, 0.007, 0.0),
+            LGMFXModel::new(&domestic, &foreign, 0.10, 0.007, 0.0),
         );
         model.set_evaluation_dates(vec![date]);
         let requests = [
-            FxRequest::single(Currency::USD),
-            FxRequest::pair(Currency::EUR, Currency::USD),
-            FxRequest::single(Currency::JPY),
-            FxRequest::pair(Currency::USD, Currency::EUR),
-            FxRequest::pair(Currency::EUR, Currency::JPY),
+            FXRequest::single(Currency::USD),
+            FXRequest::pair(Currency::EUR, Currency::USD),
+            FXRequest::single(Currency::JPY),
+            FXRequest::pair(Currency::USD, Currency::EUR),
+            FXRequest::pair(Currency::EUR, Currency::JPY),
         ];
-        let observation = |request| SimulationRequest {
-            fx_request: Some(request),
-            ..SimulationRequest::default()
-        };
+        let observation = |request| SimulationRequest::default().with_fx_request(request);
         model.set_requests(requests.iter().cloned().map(observation).collect());
         let path = model.generate_path(0)?;
         let plan = model.prepare_path_plan()?;
         let mut draws = vec![0.0; plan.draw_count()];
         plan.fill_draws(0, &mut draws, &mut vec![0.0; plan.factor_count()])?;
         let replay = plan.replay(plan.parameters(), &draws)?;
-        let euro = path[0][1].fx_rates.ok_or("missing FX rates")?;
-        let yen = path[0][2].fx_rates.ok_or("missing FX rates")?;
+        let euro = path[0][1].fx_rates().ok_or("missing FX rates")?;
+        let yen = path[0][2].fx_rates().ok_or("missing FX rates")?;
         assert!((euro - 1.0).abs() > 0.01 && yen < 0.1);
         model
             .state
@@ -1739,16 +1736,18 @@ mod sampling_tests {
             .into_iter()
             .enumerate()
         {
-            assert!((path[0][index].fx_rates.ok_or("missing FX rates")? - expected).abs() < 1e-10);
             assert!(
-                (replay[0][index].fx_rates.ok_or("missing FX rates")? - expected).abs() < 1e-10
+                (path[0][index].fx_rates().ok_or("missing FX rates")? - expected).abs() < 1e-10
+            );
+            assert!(
+                (replay[0][index].fx_rates().ok_or("missing FX rates")? - expected).abs() < 1e-10
             );
             assert!((model.resolve_fx_request(date, &requests[index])? - expected).abs() < 1e-10);
         }
 
         for missing in [
-            FxRequest::single(Currency::CLP),
-            FxRequest::pair(Currency::EUR, Currency::CLP),
+            FXRequest::single(Currency::CLP),
+            FXRequest::pair(Currency::EUR, Currency::CLP),
         ] {
             model.set_requests(vec![observation(missing.clone())]);
             assert!(matches!(

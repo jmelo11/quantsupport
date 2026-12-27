@@ -15,12 +15,17 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::utils::errors::{QSError, Result};
+//! Connects payoff variables and market observations to the values used along a path.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use crate::{
     core::marketdatahandling::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
-        fxrequest::FxRequest, spotrequest::SpotRequest,
+        fxrequest::FXRequest, spotrequest::SpotRequest,
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
@@ -33,15 +38,14 @@ use crate::{
         request::SimulationDataRequest,
     },
     time::date::Date,
+    utils::errors::{QSError, Result},
 };
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 #[cfg(test)]
 use crate::scripting::nodes::event::Event;
 
-/// # VarIndexer
-/// The VarIndexer is a visitor that traverses the expression tree and indexes all the variables and market requests.
+/// Assigns the observations needed at each event date to their positions in a scenario.
+/// Repeated uses of the same script variable share one position along the path.
 pub struct VarIndexer {
     variables: RefCell<HashMap<String, usize>>,
     market_requests: RefCell<Vec<SimulationDataRequest>>,
@@ -55,297 +59,47 @@ impl NodeVisitor for VarIndexer {
     type Output = Result<()>;
     fn visit(&self, node: &mut Node) -> Self::Output {
         match node {
-            Node::Base(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Add(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Subtract(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Multiply(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Divide(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Assign(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Min(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Max(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Exp(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Pow(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Ln(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Fif(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Append(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Mean(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Std(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Cvg(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::UnaryPlus(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::UnaryMinus(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Equal(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::NotEqual(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::And(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Or(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Not(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Superior(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Inferior(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::SuperiorOrEqual(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::InferiorOrEqual(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::If(children) => {
-                children
-                    .children()
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
             Node::ForEach(data) => {
-                self.visit(&mut data.node)?;
-                match data.id {
-                    Some(id) => {
-                        self.variables.borrow_mut().insert(data.var.clone(), id);
-                    }
-                    None => {
-                        if self.variables.borrow_mut().contains_key(data.var.as_str()) {
-                            let size = self
-                                .variables
-                                .borrow_mut()
-                                .get(data.var.as_str())
-                                .copied()
-                                .unwrap();
-                            data.id = Some(size);
-                        } else {
-                            let size = self.variables.borrow_mut().len();
-                            self.variables.borrow_mut().insert(data.var.clone(), size);
-                            data.id = Some(size);
-                        }
-                    }
-                };
-                data.children
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-            Node::Range(data) => {
-                data.children
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                Ok(())
-            }
-
-            Node::List(data) => {
-                data.children
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
+                self.visit(data.iterable_mut())?;
+                let id = self.variable_id(data.variable(), data.id());
+                data.bind_variable(id);
+                for statement in data.children() {
+                    self.visit(statement)?;
+                }
                 Ok(())
             }
             Node::Index(data) => {
-                data.children
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                self.visit(&mut data.index)?;
-                Ok(())
+                for child in data.children() {
+                    self.visit(child)?;
+                }
+                self.visit(data.index_mut())
             }
-
             Node::Variable(data) => {
-                data.children
-                    .iter_mut()
-                    .try_for_each(|child| self.visit(child))?;
-                match data.id {
-                    Some(id) => {
-                        self.variables.borrow_mut().insert(data.name.clone(), id);
-                    }
-                    None => {
-                        // check if the variable is already in the hashmap
-                        if self.variables.borrow_mut().contains_key(data.name.as_str()) {
-                            let size = self
-                                .variables
-                                .borrow_mut()
-                                .get(data.name.as_str())
-                                .copied()
-                                .unwrap();
-                            // Update the id of the variable
-                            data.id = Some(size);
-                        } else {
-                            let size = self.variables.borrow_mut().len();
-                            self.variables.borrow_mut().insert(data.name.clone(), size);
-                            // Update the id of the variable
-                            data.id = Some(size);
-                        }
-                    }
-                };
+                for child in data.children() {
+                    self.visit(child)?;
+                }
+                let id = self.variable_id(data.name(), data.id());
+                data.bind_variable(id);
                 Ok(())
             }
             Node::Spot(data) => {
-                match data.id {
+                match data.id() {
                     Some(_) => {}
                     None => {
                         let event_date = self
                             .event_date
                             .borrow()
                             .ok_or(QSError::ValueNotSetErr("Event date is not set".to_string()))?;
-                        let ref_date = data.date.unwrap_or(event_date);
+                        let ref_date = data.date().unwrap_or(event_date);
                         let mut requests = self.market_requests.borrow_mut();
                         let last = requests
                             .last_mut()
                             .ok_or(QSError::NotFoundErr("No market requests found".to_string()))?;
-                        match &data.underlying {
-                            SpotUnderlying::Fx { first, second } => {
+                        match data.underlying() {
+                            SpotUnderlying::FX { first, second } => {
                                 let size = last.fxs().len();
-                                last.push_fx(FxRequest::pair(*first, *second).with_date(ref_date));
-                                data.id = Some(size);
+                                last.push_fx(FXRequest::pair(*first, *second).with_date(ref_date));
+                                data.bind_observation(size);
                             }
                             SpotUnderlying::Equity(name) => {
                                 let size = last.spots().len();
@@ -353,15 +107,15 @@ impl NodeVisitor for VarIndexer {
                                     MarketIndex::Equity(name.clone()),
                                     ref_date,
                                 ));
-                                data.id = Some(size);
+                                data.bind_observation(size);
                             }
                         }
                     }
                 };
                 Ok(())
             }
-            Node::Df(data) => {
-                match data.id {
+            Node::DF(data) => {
+                match data.id() {
                     Some(_) => {}
                     None => {
                         let size = self
@@ -371,7 +125,7 @@ impl NodeVisitor for VarIndexer {
                             .ok_or(QSError::NotFoundErr("No market requests found".to_string()))?
                             .dfs()
                             .len();
-                        let market_index = data.curve.as_ref().map_or_else(
+                        let market_index = data.curve().map_or_else(
                             || {
                                 self.local_market_index.borrow().clone().ok_or_else(|| {
                                     QSError::ValueNotSetErr(
@@ -385,14 +139,14 @@ impl NodeVisitor for VarIndexer {
                             .borrow_mut()
                             .last_mut()
                             .ok_or(QSError::NotFoundErr("No market requests found".to_string()))?
-                            .push_df(DiscountRequest::new(market_index, data.date));
-                        data.id = Some(size);
+                            .push_df(DiscountRequest::new(market_index, data.date()));
+                        data.bind_observation(size);
                     }
                 }
                 Ok(())
             }
             Node::RateIndex(data) => {
-                match data.id {
+                match data.id() {
                     Some(_) => {}
                     None => {
                         let size = self
@@ -402,28 +156,29 @@ impl NodeVisitor for VarIndexer {
                             .ok_or(QSError::NotFoundErr("No market requests found".to_string()))?
                             .fwds()
                             .len();
-                        let fwd_request = ForwardRateRequest::new(data.name.parse()?, data.start)
-                            .with_start_date(data.start)
-                            .with_end_date(data.end);
+                        let fwd_request =
+                            ForwardRateRequest::new(data.name().parse()?, data.start())
+                                .with_start_date(data.start())
+                                .with_end_date(data.end());
                         self.market_requests
                             .borrow_mut()
                             .last_mut()
                             .ok_or(QSError::NotFoundErr("No market requests found".to_string()))?
                             .push_fwd(fwd_request);
-                        data.id = Some(size);
+                        data.bind_observation(size);
                     }
                 }
                 Ok(())
             }
             Node::Pays(data) => {
-                data.children
+                data.children()
                     .iter_mut()
                     .try_for_each(|child| self.visit(child))?;
 
-                match data.id {
+                match data.id() {
                     Some(id) => self.payment_count.set(self.payment_count.get().max(id + 1)),
                     None => {
-                        data.id = Some(self.payment_count.get());
+                        data.bind_payment(self.payment_count.get());
                         self.payment_count.set(self.payment_count.get() + 1);
                     }
                 }
@@ -433,10 +188,10 @@ impl NodeVisitor for VarIndexer {
                     .last_mut()
                     .ok_or_else(|| QSError::NotFoundErr("No market requests found".to_string()))?
                     .require_numeraire();
-                match data.df_id {
+                match data.df_id() {
                     Some(_) => {}
                     None => {
-                        let to_date = match data.date {
+                        let to_date = match data.date() {
                             Some(d) => d,
                             None => self.event_date.borrow().ok_or(QSError::ValueNotSetErr(
                                 "Event date is not set".to_string(),
@@ -457,18 +212,18 @@ impl NodeVisitor for VarIndexer {
                             last.push_df(DiscountRequest::new(market_index, to_date));
                             size
                         };
-                        data.df_id = Some(size);
+                        data.bind_discount(size);
                     }
                 };
 
-                if let Some(ccy) = data.currency {
-                    match data.spot_id {
+                if let Some(ccy) = data.currency() {
+                    match data.spot_id() {
                         Some(_) => {}
                         None => {
                             let dom = self.local_currency.borrow().ok_or(
                                 QSError::ValueNotSetErr("Local currency is not set".to_string()),
                             )?;
-                            let event_date = match data.date {
+                            let event_date = match data.date() {
                                 Some(d) => d,
                                 None => self.event_date.borrow().ok_or(QSError::ValueNotSetErr(
                                     "Event date is not set".to_string(),
@@ -480,21 +235,48 @@ impl NodeVisitor for VarIndexer {
                                     "No market requests found".to_string(),
                                 ))?;
                                 let size = last.fxs().len();
-                                last.push_fx(FxRequest::pair(ccy, dom).with_date(event_date));
+                                last.push_fx(FXRequest::pair(ccy, dom).with_date(event_date));
                                 size
                             };
-                            data.spot_id = Some(size);
+                            data.bind_fx(size);
                         }
                     }
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            Node::Constant(_) | Node::String(_) | Node::True | Node::False => Ok(()),
+            Node::If(data) => {
+                for statement in data.children() {
+                    self.visit(statement)?;
+                }
+                Ok(())
+            }
+            _ => {
+                for child in node.children_mut() {
+                    self.visit(child)?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
 impl VarIndexer {
+    /// A preassigned variable keeps its position even when an event is indexed again.
+    fn variable_id(&self, name: &str, assigned: Option<usize>) -> usize {
+        let mut variables = self.variables.borrow_mut();
+        if let Some(id) = assigned {
+            variables.insert(name.to_owned(), id);
+            return id;
+        }
+        if let Some(&id) = variables.get(name) {
+            return id;
+        }
+        let id = variables.len();
+        variables.insert(name.to_owned(), id);
+        id
+    }
+
     /// Creates an empty variable and market-request indexer.
     pub fn new() -> Self {
         VarIndexer {
@@ -734,7 +516,7 @@ mod ai_gen_tests {
 
     #[test]
     fn test_df_request_with_curve() {
-        let script = "x = Df(\"2025-06-01\", \"OTHER:curve\");";
+        let script = "x = DF(\"2025-06-01\", \"OTHER:curve\");";
         let expr = Node::try_from(script).unwrap();
         let event = Event::new(Date::new(2025, 1, 1), expr);
         let mut events = EventStream::new().with_events(vec![event]);
@@ -750,7 +532,7 @@ mod ai_gen_tests {
 
     #[test]
     fn test_df_request_without_curve() {
-        let script = "x = Df(\"2025-06-01\");";
+        let script = "x = DF(\"2025-06-01\");";
         let expr = Node::try_from(script).unwrap();
         let event_date = Date::new(2025, 1, 1);
         let event = Event::new(event_date, expr);

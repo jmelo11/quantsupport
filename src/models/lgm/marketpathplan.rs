@@ -230,15 +230,17 @@ impl<T: Scalar> MarketPathPlan<T> {
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|layout| SimulationResponse {
-                        discounts: layout.discounts.map(|i| values[i]),
-                        forward_rates: layout.forward_rates.map(|i| values[i]),
-                        fx_rates: layout.fx_rates.map(|i| values[i]),
-                        spots: layout.spots.map(|i| values[i]),
-                        path_dependent_observations: layout
-                            .path_dependent_observations
-                            .map(|i| values[i]),
-                        numeraire: layout.numeraire.map(|i| values[i]),
+                    .map(|layout| {
+                        let mut response = SimulationResponse::new();
+                        response.set_discounts(layout.discounts.map(|i| values[i]));
+                        response.set_forward_rates(layout.forward_rates.map(|i| values[i]));
+                        response.set_fx_rates(layout.fx_rates.map(|i| values[i]));
+                        response.set_spots(layout.spots.map(|i| values[i]));
+                        response.set_path_dependent_observations(
+                            layout.path_dependent_observations.map(|i| values[i]),
+                        );
+                        response.set_numeraire(layout.numeraire.map(|i| values[i]));
+                        response
                     })
                     .collect()
             })
@@ -266,10 +268,10 @@ mod tests {
         plan.fill_draws(1, &mut second, &mut [0.0])?;
         assert_eq!(first[0], -second[0]);
         let scenario = plan.replay(plan.parameters(), &first)?;
-        assert_eq!(scenario[0][0].discounts, Some((2.0 * first[0]).exp()));
+        assert_eq!(scenario[0][0].discounts(), Some((2.0 * first[0]).exp()));
         let changed = plan.map_parameters(|parameter| parameter * 2.0);
         assert_eq!(
-            changed.replay(changed.parameters(), &first)?[0][0].discounts,
+            changed.replay(changed.parameters(), &first)?[0][0].discounts(),
             Some((4.0 * first[0]).exp())
         );
         assert!(plan.fill_draws(0, &mut [], &mut [0.0]).is_err());

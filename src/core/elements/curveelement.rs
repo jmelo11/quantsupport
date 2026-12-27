@@ -1,5 +1,6 @@
-use std::cell::{Ref, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 
+use super::PillarSource;
 use crate::{
     ad::Recorded,
     core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
@@ -153,14 +154,16 @@ impl DiscountCurveElement {
         DiscountTermStructure::<f64>::new(dates, dfs, day_counter, Interpolator::LogLinear, true)
     }
 
-    pub(crate) fn try_register_pillars(&self) -> Result<()> {
-        super::register_shared_pillars(&self.curve, &self.market_index, "discount curve")
-    }
-
     /// Returns a mutable reference to the curve associated with the discount curve element.
     #[must_use]
     pub fn curve_mut(&mut self) -> RefMut<'_, dyn ADCurveElement> {
         self.curve.borrow_mut()
+    }
+}
+
+impl PillarSource for DiscountCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "discount curve", self.curve.as_ref())
     }
 }
 
@@ -195,14 +198,16 @@ impl DividendCurveElement {
         self.curve.borrow()
     }
 
-    pub(crate) fn try_register_pillars(&self) -> Result<()> {
-        super::register_shared_pillars(&self.curve, &self.market_index, "dividend curve")
-    }
-
     /// Returns a mutable reference to the curve associated with the dividend curve element.
     #[must_use]
     pub fn curve_mut(&mut self) -> RefMut<'_, dyn ADCurveElement> {
         self.curve.borrow_mut()
+    }
+}
+
+impl PillarSource for DividendCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "dividend curve", self.curve.as_ref())
     }
 }
 
@@ -253,13 +258,15 @@ impl CreditCurveElement {
         self.curve.borrow()
     }
 
-    pub(crate) fn try_register_pillars(&self) -> Result<()> {
-        super::register_shared_pillars(&self.curve, &self.market_index, "credit curve")
-    }
-
     /// Returns a mutable reference to the survival curve.
     #[must_use]
     pub fn curve_mut(&mut self) -> RefMut<'_, dyn ADCurveElement> {
         self.curve.borrow_mut()
+    }
+}
+
+impl PillarSource for CreditCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "credit curve", self.curve.as_ref())
     }
 }

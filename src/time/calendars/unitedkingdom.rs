@@ -11,13 +11,6 @@ pub struct UnitedKingdom {
     added_holidays: HashSet<Date>,
     removed_holidays: HashSet<Date>,
 }
-impl UnitedKingdom {
-    /// Creates the London settlement calendar.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 impl ImplCalendar for UnitedKingdom {
     fn impl_name(&self) -> String {
         "UnitedKingdom(Settlement)".into()
@@ -104,7 +97,7 @@ mod tests {
     use super::*;
     #[test]
     fn london_holidays_and_substitutions() {
-        let cal = UnitedKingdom::new();
+        let cal = UnitedKingdom::default();
         for (year, month, day) in [
             (2026, 4, 3),
             (2026, 4, 6),
@@ -137,7 +130,7 @@ mod tests {
     }
     #[test]
     fn lists_respect_overrides_and_boundaries() {
-        let mut cal = UnitedKingdom::new();
+        let mut cal = UnitedKingdom::default();
         let holiday = Date::new(2023, 5, 8);
         cal.remove_holiday(holiday);
         assert!(cal.is_business_day(&holiday));
@@ -280,7 +273,7 @@ mod tests {
 
     #[test]
     fn matches_announced_holidays_for_every_day() {
-        let cal = UnitedKingdom::new();
+        let cal = UnitedKingdom::default();
         for &(year, holidays) in ANNOUNCED_HOLIDAYS {
             let mut date = Date::new(year, 1, 1);
             while date.year() == year {
@@ -293,7 +286,7 @@ mod tests {
     }
     #[test]
     fn easter_matches_existing_dates_and_extends_beyond_lookup_range() {
-        let calendar = UnitedKingdom::new();
+        let calendar = UnitedKingdom::default();
         for year in 1901..=2199 {
             assert_eq!(
                 calendar.easter_monday(year),

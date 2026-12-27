@@ -166,14 +166,14 @@ impl Discountable for CreditDefaultSwap {
 ///
 /// [`Side::LongReceive`] represents the protection buyer (pays the premium,
 /// receives protection); [`Side::PayShort`] the protection seller.
-pub struct CdsTrade {
+pub struct CDSTrade {
     instrument: CreditDefaultSwap,
     trade_date: Date,
     notional: f64,
     side: Side,
 }
 
-impl CdsTrade {
+impl CDSTrade {
     /// Creates a new CDS trade.
     #[must_use]
     pub const fn new(
@@ -197,7 +197,7 @@ impl CdsTrade {
     }
 }
 
-impl Trade<CreditDefaultSwap> for CdsTrade {
+impl Trade<CreditDefaultSwap> for CDSTrade {
     fn instrument(&self) -> &CreditDefaultSwap {
         &self.instrument
     }

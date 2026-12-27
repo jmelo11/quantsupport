@@ -12,7 +12,7 @@ use crate::{
     models::modelconfiguration::SimulationConfiguration,
     quotes::{
         fixingstore::FixingStore,
-        fxstore::{FxRateRecord, FxStore},
+        fxstore::{FXRateRecord, FXStore},
         quote::Level,
         quotestore::QuoteStore,
     },
@@ -41,7 +41,7 @@ pub struct MarketSnapshot {
     market_advancement_details: Option<MarketAdvancementDetails>,
     quotes: QuoteStore,
     #[serde(default)]
-    fx: Vec<FxRateRecord>,
+    fx: Vec<FXRateRecord>,
     #[serde(default)]
     curves: Vec<CurveConfiguration>,
     #[serde(default)]
@@ -113,7 +113,7 @@ impl MarketSnapshot {
         let context = PricingContext::new()
             .with_quote_store(self.quotes.clone())
             .with_quote_level(level)
-            .with_fx_store(FxStore::from_records(self.fx.clone()))
+            .with_fx_store(FXStore::from_records(self.fx.clone()))
             .with_fixing_store(fixings)
             .with_curve_configurations(self.curves.clone())
             .with_dividend_curve_configurations(self.dividend_curves.clone())

@@ -12,33 +12,93 @@ use crate::{
     utils::errors::QSError,
 };
 
-/// Serde-friendly single quote record, e.g. `{"identifier": "OIS_USD_SOFR_1Y", "mid": 0.041}`.
+/// Bid, mid and ask observations for a market instrument, for example `{"identifier": "OIS_USD_SOFR_1Y", "mid": 0.041}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuoteRecord {
-    /// Quote identifier parseable into [`QuoteDetails`].
-    pub identifier: String,
-    /// Mid level.
+    identifier: String,
     #[serde(default)]
-    pub mid: Option<f64>,
-    /// Bid level.
+    mid: Option<f64>,
     #[serde(default)]
-    pub bid: Option<f64>,
-    /// Ask level.
+    bid: Option<f64>,
     #[serde(default)]
-    pub ask: Option<f64>,
+    ask: Option<f64>,
 }
 
-/// Serde-friendly quote store input:
+impl QuoteRecord {
+    /// Stores the available market levels for a single quote identifier.
+    #[must_use]
+    pub const fn new(
+        identifier: String,
+        mid: Option<f64>,
+        bid: Option<f64>,
+        ask: Option<f64>,
+    ) -> Self {
+        Self {
+            identifier,
+            mid,
+            bid,
+            ask,
+        }
+    }
+
+    /// Quote identifier parseable into [`QuoteDetails`].
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Mid level.
+    #[must_use]
+    pub const fn mid(&self) -> Option<f64> {
+        self.mid
+    }
+
+    /// Bid level.
+    #[must_use]
+    pub const fn bid(&self) -> Option<f64> {
+        self.bid
+    }
+
+    /// Ask level.
+    #[must_use]
+    pub const fn ask(&self) -> Option<f64> {
+        self.ask
+    }
+}
+
+/// Market quotes observed on the same reference date.
+///
 /// `{"reference_date": "2025-11-11", "quotes": [{"identifier": ..., "mid": ...}, ...]}`.
 ///
-/// Deserializable from JSON files or Python dicts, and convertible into a
-/// [`QuoteStore`] via [`TryFrom`]. Duplicate identifiers are rejected regardless of case.
+/// Convert the records into a [`QuoteStore`] with [`TryFrom`]. Quote identifiers
+/// must be unique regardless of case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuoteStoreRecords {
+    reference_date: Date,
+    quotes: Vec<QuoteRecord>,
+}
+
+impl QuoteStoreRecords {
+    /// Groups the quotes observed on a common valuation date.
+    #[must_use]
+    pub const fn new(reference_date: Date, quotes: Vec<QuoteRecord>) -> Self {
+        Self {
+            reference_date,
+            quotes,
+        }
+    }
+
     /// Reference date of the quotes.
-    pub reference_date: Date,
+    #[must_use]
+    pub const fn reference_date(&self) -> Date {
+        self.reference_date
+    }
+
     /// The quote records.
-    pub quotes: Vec<QuoteRecord>,
+    #[must_use]
+    pub fn quotes(&self) -> &[QuoteRecord] {
+        &self.quotes
+    }
 }
 
 impl TryFrom<QuoteStoreRecords> for QuoteStore {

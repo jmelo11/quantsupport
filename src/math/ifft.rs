@@ -15,8 +15,8 @@
 //! samples[0] = Complex::new(8.0, 0.0);
 //! ifft(&mut samples)?;
 //! for sample in samples {
-//!     assert!((sample.re - 2.0_f64).abs() < 1e-12);
-//!     assert!(sample.im.abs() < 1e-12);
+//!     assert!((sample.re() - 2.0_f64).abs() < 1e-12);
+//!     assert!(sample.im().abs() < 1e-12);
 //! }
 //! # Ok::<(), quantsupport::prelude::QSError>(())
 //! ```
@@ -75,8 +75,8 @@ mod tests {
             fft(&mut recovered)?;
             ifft(&mut recovered)?;
             for (actual, expected) in recovered.iter().zip(&original) {
-                assert!((actual.re - expected.re).abs() < 1e-10);
-                assert!((actual.im - expected.im).abs() < 1e-10);
+                assert!((actual.re() - expected.re()).abs() < 1e-10);
+                assert!((actual.im() - expected.im()).abs() < 1e-10);
             }
         }
         Ok(())

@@ -85,7 +85,7 @@ Default conventions:
 Optional positional fields in the identifier override these conventions. Empty
 fields keep the default. For example, `OIS_USD_SOFR_1Y___0_3` keeps the
 frequencies and sets settlement to zero days and payment lag to three days.
-Calendars use their full names, such as `UnitedStates(Sofr)`, not just a
+Calendars use their full names, such as `UnitedStates(SOFR)`, not just a
 country name.
 
 How OIS coupons are computed:

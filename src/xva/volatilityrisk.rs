@@ -16,7 +16,7 @@ use crate::{
 
 /// One row per volatility interval, one column per labelled surface or cube node.
 #[derive(Clone)]
-pub(super) struct VolatilityRisk {
+pub struct VolatilityRisk {
     quotes: Vec<(String, f64)>,
     jacobian: Vec<Vec<f64>>,
 }
@@ -24,7 +24,11 @@ pub(super) struct VolatilityRisk {
 impl VolatilityRisk {
     /// Each calibration instrument samples the smile at its effective strike.
     /// Its identifier selects the contract, while the grid labels identify risk.
-    pub(super) fn from_calibration(
+    ///
+    /// # Errors
+    /// Returns an error for inconsistent calibration dimensions, missing quotes
+    /// or interpolation sensitivities, or non-finite interval sensitivities.
+    pub fn from_calibration(
         store: &ConstructedElementStore,
         source: &CalibrationSource,
         records: &[HullWhiteCalibrationRecord],
@@ -53,7 +57,7 @@ impl VolatilityRisk {
                     .clone_surface()?;
                 let mut grid = surface.borrow_mut();
                 Self::project(&mut *grid, records, calibration, |grid, record| {
-                    grid.volatility_from_period(record.expiry, record.effective_strike)
+                    grid.volatility_from_period(record.expiry(), record.effective_strike())
                 })
             }
             CalibrationSource::Cube { market_index } => {
@@ -67,13 +71,13 @@ impl VolatilityRisk {
                 let mut grid = cube.borrow_mut();
                 Self::project(&mut *grid, records, calibration, |grid, record| {
                     let tenor = record
-                        .identifier
+                        .identifier()
                         .parse::<QuoteDetails>()?
                         .tenor()
                         .ok_or_else(|| {
-                            QSError::NotFoundErr(format!("Swap tenor for {}", record.identifier))
+                            QSError::NotFoundErr(format!("Swap tenor for {}", record.identifier()))
                         })?;
-                    grid.volatility_from_period(record.expiry, tenor, record.effective_strike)
+                    grid.volatility_from_period(record.expiry(), tenor, record.effective_strike())
                 })
             }
         }
@@ -144,11 +148,7 @@ impl VolatilityRisk {
 
     /// Quote changes vanish at the calibration point. The fitted levels are
     /// preserved and every interval uses the same input for a given quote.
-    pub(super) fn record(
-        &self,
-        schedule: &mut [(f64, Recorded)],
-        leaves: &mut Vec<(String, Recorded)>,
-    ) {
+    pub fn record(&self, schedule: &mut [(f64, Recorded)], leaves: &mut Vec<(String, Recorded)>) {
         let changes: Vec<_> = self
             .quotes
             .iter()

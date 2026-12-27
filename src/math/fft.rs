@@ -16,7 +16,7 @@
 //!     Complex::new(1.0, 0.0),
 //! ];
 //! fft(&mut data).unwrap();
-//! assert!((data[0].re - 4.0).abs() < 1e-12);
+//! assert!((data[0].re() - 4.0).abs() < 1e-12);
 //! ```
 
 use crate::ad::scalar::Scalar;
@@ -29,9 +29,23 @@ use crate::utils::errors::{QSError, Result};
 #[derive(Clone, Copy, Debug)]
 pub struct Complex<T> {
     /// Real part.
-    pub re: T,
+    re: T,
     /// Imaginary part.
-    pub im: T,
+    im: T,
+}
+
+impl<T: Scalar> Complex<T> {
+    /// Real part.
+    #[must_use]
+    pub const fn re(&self) -> T {
+        self.re
+    }
+
+    /// Imaginary part.
+    #[must_use]
+    pub const fn im(&self) -> T {
+        self.im
+    }
 }
 
 impl<T: Scalar> Complex<T> {

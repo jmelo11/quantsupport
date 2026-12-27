@@ -51,7 +51,9 @@ Market functions:
 - `RateIndex` asks for a forward rate over the given period.
 - `Spot("AAPL")` asks for an equity spot price.
 - `Spot("USD","CLP")` asks for an FX rate, here CLP per USD.
-- `Df` asks for a discount factor.
+- `DF("2027-06-09")` requests the discount factor from the event date to
+  9 June on the local curve. Use `DF("2027-06-09", "SOFR")` to specify the
+  curve. Both forms also accept the spelling `Df`.
 - `cvg` computes a year fraction with a named day counter.
 
 The model must support every observation the script asks for. Writing a name in

@@ -2,8 +2,9 @@
 
 mod utils;
 
-use quantsupport::prelude::*;
 use std::path::Path;
+
+use quantsupport::prelude::*;
 
 type ExampleResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -55,7 +56,8 @@ impl Study {
 
 fn run_study() -> ExampleResult<Study> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-    let quotes = utils::load_quotes(&directory.join("quotes.json"))?;
+    let records: QuoteStoreRecords = utils::read_json(&directory.join("quotes.json"))?;
+    let quotes = QuoteStore::try_from(records)?;
     let market = utils::build_market(&directory, &quotes)?;
     let config: SimulationConfiguration = utils::read_json(&directory.join("simulation.json"))?;
     let ModelConfiguration::HullWhite {
@@ -88,14 +90,14 @@ fn print_caplets(quality: &HullWhiteCalibrationQuality) {
     const NOTIONAL: f64 = 1_000_000.0;
     println!("\nATM caplets | premium in USD per million");
     println!("Expiry   Strike   Black vol   Equivalent sigma     Premium");
-    for record in &quality.records {
+    for record in quality.records() {
         println!(
             "{:>6} {:>7.3}% {:>10.3}% {:>17.6} {:>12.2}",
-            record.expiry.to_string(),
-            100.0 * record.effective_strike,
-            100.0 * record.market_vol,
-            record.calibrated_sigma,
-            NOTIONAL * record.schedule_price
+            record.expiry().to_string(),
+            100.0 * record.effective_strike(),
+            100.0 * record.market_vol(),
+            record.calibrated_sigma(),
+            NOTIONAL * record.schedule_price()
         );
     }
 }
@@ -111,20 +113,20 @@ mod tests {
         record: &HullWhiteCalibrationRecord,
         curve: &DiscountTermStructure<f64>,
     ) -> ExampleResult<f64> {
-        let accrual = record.big_t - record.t;
-        let discount = curve.discount_factor_from_time(record.big_t)?;
-        let target = record.schedule_price / (discount * accrual);
+        let accrual = record.big_t() - record.t();
+        let discount = curve.discount_factor_from_time(record.big_t())?;
+        let target = record.schedule_price() / (discount * accrual);
         let price = |volatility| {
             black_call(
-                record.forward_rate,
-                record.effective_strike,
+                record.forward_rate(),
+                record.effective_strike(),
                 volatility,
-                record.t,
+                record.t(),
             )
         };
         let (mut lower, mut upper) = (1e-7, 5.0);
         if !(price(lower)? <= target && target <= price(upper)?) {
-            return Err(format!("Black volatility out of range at {}", record.expiry).into());
+            return Err(format!("Black volatility out of range at {}", record.expiry()).into());
         }
         for _ in 0..60 {
             let midpoint = 0.5 * (lower + upper);
@@ -158,19 +160,19 @@ mod tests {
         let mut start = 0.0;
         let mut shift = 0.0;
         let mut variance = 0.0;
-        for (index, record) in quality.records.iter().enumerate() {
-            let duration = record.t - start;
-            let target = record.calibrated_sigma.powi(2) * weight(record.t);
+        for (index, record) in quality.records().iter().enumerate() {
+            let duration = record.t() - start;
+            let target = record.calibrated_sigma().powi(2) * weight(record.t());
             let carried = previous_variance * (-2.0 * alpha * duration).exp();
             let sigma_squared = (target - carried) / weight(duration);
             if duration <= 0.0 || !sigma_squared.is_finite() || sigma_squared < 0.0 {
-                return Err(format!("Invalid incremental variance at {}", record.expiry).into());
+                return Err(format!("Invalid incremental variance at {}", record.expiry()).into());
             }
             // Extrapolate the last interval's volatility beyond the final expiry.
-            let end = if index + 1 == quality.records.len() {
+            let end = if index + 1 == quality.records().len() {
                 horizon
             } else {
-                horizon.min(record.t)
+                horizon.min(record.t())
             };
             let remaining = horizon - end;
             variance += sigma_squared * (weight(horizon - start) - weight(remaining));
@@ -180,7 +182,7 @@ mod tests {
             if end >= horizon {
                 break;
             }
-            start = record.t;
+            start = record.t();
             previous_variance = target;
         }
         Ok((shift, variance))
@@ -226,24 +228,24 @@ mod tests {
             .simulation
             .calibration_quality()
             .ok_or("Missing fit")?;
-        assert_eq!(quality.records.len(), 9);
-        for record in &quality.records {
+        assert_eq!(quality.records().len(), 9);
+        for record in quality.records() {
             // One cent per million of notional for each caplet under both fits.
             assert!(
-                (record.model_price - record.market_price).abs() <= 1e-8,
+                (record.model_price() - record.market_price()).abs() <= 1e-8,
                 "Constant volatility price at {}",
-                record.expiry
+                record.expiry()
             );
             assert!(
-                (record.schedule_price - record.market_price).abs() <= 1e-8,
+                (record.schedule_price() - record.market_price()).abs() <= 1e-8,
                 "Volatility schedule price at {}",
-                record.expiry
+                record.expiry()
             );
             let implied = implied_black_vol(record, &study.curve)?;
             assert!(
-                (implied - record.market_vol).abs() <= 1e-7,
+                (implied - record.market_vol()).abs() <= 1e-7,
                 "Implied Black volatility at {}",
-                record.expiry
+                record.expiry()
             );
         }
         let paths = study.simulation.simulation().borrow();

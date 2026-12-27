@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -341,7 +341,7 @@ impl Pricer for EquityForwardPricer {
             .with_constructed_elements_request(elements)
             .with_fixings_request(fixings);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);

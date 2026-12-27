@@ -14,12 +14,6 @@ pub struct Japan {
     removed_holidays: HashSet<Date>,
 }
 impl Japan {
-    /// Creates the Japan bank calendar.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Estimates the March or September equinox day using the calendar year formula.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn equinox(year: i32, spring: bool) -> u32 {
@@ -152,7 +146,7 @@ mod tests {
     use super::*;
     #[test]
     fn japanese_holidays_and_rule_changes() {
-        let cal = Japan::new();
+        let cal = Japan::default();
         for (year, month, day) in [
             (2026, 1, 2),
             (2026, 1, 12),
@@ -400,7 +394,7 @@ mod tests {
 
     #[test]
     fn matches_announced_holidays_for_every_day() {
-        let cal = Japan::new();
+        let cal = Japan::default();
         for &(year, holidays) in ANNOUNCED_HOLIDAYS {
             let mut date = Date::new(year, 1, 1);
             while date.year() == year {

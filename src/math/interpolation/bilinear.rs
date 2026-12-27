@@ -23,32 +23,41 @@ impl BilinearValue for Recorded {
 /// Input point for bilinear interpolation.
 #[derive(Clone)]
 pub struct BilinearPoint<T: Scalar> {
+    x: f64,
+    y: f64,
+    value: T,
+}
+
+impl<T: Scalar> BilinearPoint<T> {
+    /// Associates an observed value with its interpolation coordinates.
+    #[must_use]
+    pub const fn new(x: f64, y: f64, value: T) -> Self {
+        Self { x, y, value }
+    }
+
     /// X coordinate.
-    pub x: f64,
+    #[must_use]
+    pub const fn x(&self) -> f64 {
+        self.x
+    }
+
     /// Y coordinate.
-    pub y: f64,
+    #[must_use]
+    pub const fn y(&self) -> f64 {
+        self.y
+    }
+
     /// Point value.
-    pub value: T,
+    #[must_use]
+    pub const fn value(&self) -> T {
+        self.value
+    }
 }
 
 /// Bilinear interpolation over rectangular or sparse x/y slices.
 pub struct BilinearInterpolator;
 
 impl BilinearInterpolator {
-    /// Interpolates y within each x slice, then along x without extrapolation.
-    ///
-    /// Exact boundaries and singleton axes are supported. Slices may contain
-    /// different inner coordinates. Returns `None` for out-of-range queries,
-    /// empty grids, duplicate nodes, or non-finite coordinates or values.
-    #[must_use]
-    pub fn interpolate<T: BilinearValue>(
-        x: f64,
-        y: f64,
-        points: Vec<BilinearPoint<T>>,
-    ) -> Option<T> {
-        Self::interpolate_with_extrapolation(x, y, points, ExtrapolationPolicy::Reject)
-    }
-
     /// Interpolates with an explicit policy for queries outside each slice.
     ///
     /// `Flat` clamps each axis to its nearest available boundary, treating a
@@ -98,8 +107,13 @@ mod tests {
         ];
         for x in [0.0, 0.25, 1.0] {
             for y in [0.0, 0.75, 1.0] {
-                let actual = BilinearInterpolator::interpolate(x, y, points.clone())
-                    .ok_or("in-grid query")?;
+                let actual = BilinearInterpolator::interpolate_with_extrapolation(
+                    x,
+                    y,
+                    points.clone(),
+                    ExtrapolationPolicy::Reject,
+                )
+                .ok_or("in-grid query")?;
                 assert!((actual - point(x, y).value).abs() < 1e-12);
             }
         }
@@ -113,11 +127,23 @@ mod tests {
             (0.5, 0.0, vec![point(0.0, 0.0), point(1.0, 0.0)], 2.0),
             (0.0, 0.0, vec![point(0.0, 0.0)], 1.0),
         ] {
-            let actual = BilinearInterpolator::interpolate(x, y, points).ok_or("singleton axes")?;
+            let actual = BilinearInterpolator::interpolate_with_extrapolation(
+                x,
+                y,
+                points,
+                ExtrapolationPolicy::Reject,
+            )
+            .ok_or("singleton axes")?;
             assert!((actual - expected).abs() < 1e-12);
         }
         let points = vec![point(0.0, 0.0), point(0.0, 1.0)];
-        assert!(BilinearInterpolator::interpolate(5.0, 0.5, points.clone()).is_none());
+        assert!(BilinearInterpolator::interpolate_with_extrapolation(
+            5.0,
+            0.5,
+            points.clone(),
+            ExtrapolationPolicy::Reject
+        )
+        .is_none());
         let actual = BilinearInterpolator::interpolate_with_extrapolation(
             5.0,
             0.5,
@@ -137,16 +163,32 @@ mod tests {
             point(1.0, 1.0),
             point(1.0, 3.0),
         ];
-        let actual = BilinearInterpolator::interpolate(0.5, 1.5, points.clone())
-            .ok_or("overlapping sparse smiles")?;
+        let actual = BilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            1.5,
+            points.clone(),
+            ExtrapolationPolicy::Reject,
+        )
+        .ok_or("overlapping sparse smiles")?;
         assert!((actual - point(0.5, 1.5).value).abs() < 1e-12);
         for node in &points {
             assert_eq!(
-                BilinearInterpolator::interpolate(node.x, node.y, points.clone()),
+                BilinearInterpolator::interpolate_with_extrapolation(
+                    node.x,
+                    node.y,
+                    points.clone(),
+                    ExtrapolationPolicy::Reject
+                ),
                 Some(node.value)
             );
         }
-        assert!(BilinearInterpolator::interpolate(0.5, 0.0, points.clone()).is_none());
+        assert!(BilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            0.0,
+            points.clone(),
+            ExtrapolationPolicy::Reject
+        )
+        .is_none());
         let actual = BilinearInterpolator::interpolate_with_extrapolation(
             0.5,
             4.0,
@@ -212,8 +254,13 @@ mod tests {
                 value: Recorded::from(4.0),
             },
         ];
-        let out =
-            BilinearInterpolator::interpolate(0.5, 0.5, points).ok_or("center interpolation")?;
+        let out = BilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            0.5,
+            points,
+            ExtrapolationPolicy::Reject,
+        )
+        .ok_or("center interpolation")?;
         assert!((out.value() - 2.5).abs() < 1e-12);
         Ok(())
     }

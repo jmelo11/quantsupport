@@ -12,7 +12,10 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// One-factor Hull-White analytic helpers and short-rate path generator.
+// Width in model years used to estimate instantaneous forwards and their slope.
+const FORWARD_DIFFERENCE_STEP: f64 = 1.0 / 365.0;
+
+/// One-factor Hull–White model for bond and option prices and simulated short rates.
 ///
 /// `alpha` is mean reversion in inverse years. Method times are year fractions
 /// from the input curve's reference date; `sigma` is absolute short-rate
@@ -26,7 +29,7 @@ use crate::{
 /// zero limit. Bond-option formulas also require positive option time,
 /// volatility, and bond strike; zero-variance intrinsic-value limits are not
 /// handled here. The separate
-/// [`LgmRateModel`](crate::models::lgm::lgmcomponents::LgmRateModel) supports
+/// [`LGMRateModel`](crate::models::lgm::lgmcomponents::LGMRateModel) supports
 /// zero mean reversion.
 ///
 /// [`PathGenerator::generate`] uses exact Gaussian transitions, including
@@ -125,7 +128,7 @@ impl HullWhite<'_, f64> {
         let p_0_t = curve.discount_factor_from_time(t)?;
         let p_0_T = curve.discount_factor_from_time(T)?;
 
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
         let p_0_t_h = curve.discount_factor_from_time(t + h)?;
         let f_0_t = -(p_0_t_h / p_0_t).ln() / h;
 
@@ -175,7 +178,7 @@ impl HullWhite<'_, f64> {
         curve: &dyn InterestRatesTermStructure<f64>,
     ) -> Result<f64> {
         let alpha = self.alpha;
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
 
         let df_t = curve.discount_factor_from_time(t)?;
         let df_plus = curve.discount_factor_from_time(t + h)?;
@@ -395,7 +398,7 @@ impl HullWhite<'_, f64> {
     /// Computes the instantaneous forward rate f(0,t) from the discount curve
     /// via finite differences.
     fn forward_rate_from_curve(&self, t: f64) -> Result<f64> {
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
         let df_t = self.curve.discount_factor_from_time(t)?;
         let df_plus = self.curve.discount_factor_from_time(t + h)?;
         Ok(-(df_plus / df_t).ln() / h)
@@ -774,12 +777,12 @@ mod tests {
     #[test]
     fn all_generators_reject_misaligned_buffers_before_writing() -> Result<()> {
         use crate::{
-            models::{brownianmotion::BrownianMotion, lgm::lgmcomponents::LgmRateModel},
+            models::{brownianmotion::BrownianMotion, lgm::lgmcomponents::LGMRateModel},
             volatility::volatilitysource::ConstantVolatility,
         };
         let curve = flat_curve()?;
         let hull_white = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
-        let lgm = LgmRateModel::new(ALPHA, SIGMA, &curve);
+        let lgm = LGMRateModel::new(ALPHA, SIGMA, &curve);
         let brownian =
             BrownianMotion::new(100.0, 0.03, Box::new(ConstantVolatility::new(0.2)), None);
         let models: [&dyn PathGenerator<f64>; 3] = [&hull_white, &lgm, &brownian];

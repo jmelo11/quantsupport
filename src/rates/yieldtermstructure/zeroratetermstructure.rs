@@ -14,7 +14,6 @@ use crate::{
         date::Date,
         daycounter::DayCounter,
         enums::{Frequency, TimeUnit},
-        period::Period,
     },
     utils::errors::{QSError, Result},
 };
@@ -275,26 +274,14 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
     }
 }
 
-// InterestRate has scalar-specific compounding and implied-rate methods.
-// Share the curve behavior while selecting those methods for each scalar.
+// InterestRate uses scalar-specific compounding for plain and recorded rates.
 macro_rules! impl_zero_curve {
     ($scalar:ty) => {
         impl ZeroRateTermStructure<$scalar> {
-            /// Rolls the curve forward, preserving discount-factor ratios at shifted pillars.
-            ///
-            /// # Errors
-            /// Returns an error for differentiate rolls or unavailable shifted discount factors.
-            pub fn advance_to_period(
-                &self,
-                period: Period,
-            ) -> Result<Rc<dyn InterestRatesTermStructure<$scalar>>> {
-                self.advance_to_date(self.reference_date + period)
-            }
-
             /// Rolls the curve to a new reference date.
             ///
             /// # Errors
-            /// Returns an error for differentiate rolls or unavailable shifted discount factors.
+            /// Returns an error for a reference date before the curve origin or unavailable shifted discount factors.
             pub fn advance_to_date(
                 &self,
                 date: Date,
@@ -322,14 +309,8 @@ macro_rules! impl_zero_curve {
                         if time == 0.0 {
                             return self.zero_rate(date);
                         }
-                        Ok(InterestRate::<$scalar>::implied_rate(
-                            start_df.div_val(self.discount_factor(*pillar)?),
-                            self.rate_definition.day_counter(),
-                            self.rate_definition.compounding(),
-                            self.rate_definition.frequency(),
-                            time,
-                        )?
-                        .rate())
+                        let factor = start_df.div_val(self.discount_factor(*pillar)?);
+                        self.rate_definition.rate_from_factor(factor, time)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut curve = Self::new(
@@ -373,18 +354,9 @@ macro_rules! impl_zero_curve {
                 let compound = self
                     .discount_factor(start_date)?
                     .div_val(self.discount_factor(end_date)?);
-                let time = self
-                    .rate_definition
-                    .day_counter()
-                    .year_fraction(start_date, end_date);
-                Ok(InterestRate::<$scalar>::implied_rate(
-                    compound,
-                    self.rate_definition.day_counter(),
-                    comp,
-                    freq,
-                    time,
-                )?
-                .rate())
+                let day_counter = self.rate_definition.day_counter();
+                let time = day_counter.year_fraction(start_date, end_date);
+                RateDefinition::new(day_counter, comp, freq).rate_from_factor(compound, time)
             }
 
             fn nodes(&self) -> Option<Vec<(Date, $scalar)>> {
@@ -492,7 +464,7 @@ impl ADCurveElement for ZeroRateTermStructure<Recorded> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ad::Recording;
+    use crate::{ad::Recording, time::period::Period};
 
     fn curve_values<T: Scalar>(
         curve: &dyn InterestRatesTermStructure<T>,
@@ -697,7 +669,7 @@ mod tests {
             .map_err(|error| QSError::InvalidValueErr(error.to_string()))?;
         assert_eq!(restored.discount_factor(end)?, curve.discount_factor(end)?);
         assert_eq!(restored.labels(), curve.labels());
-        let rolled = curve.advance_to_period(Period::new(1, TimeUnit::Years))?;
+        let rolled = curve.advance_to_date(start)?;
         let shifted = end + Period::new(365, TimeUnit::Days);
         assert!(
             (rolled.discount_factor(shifted)?
@@ -833,9 +805,7 @@ mod tests {
         )?;
         assert!(curve.discount_factor_from_time(2.0).is_err());
         assert!(curve.discount_factor_from_time(-1.0).is_err());
-        assert!(curve
-            .advance_to_period(Period::new(-1, TimeUnit::Days))
-            .is_err());
+        assert!(curve.advance_to_date(reference - 1).is_err());
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ use serde::Deserialize;
 pub const CLP_PER_USD: f64 = 935.0;
 
 #[derive(Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<CurveConfiguration>,
 }
 
@@ -18,11 +18,11 @@ pub fn load_market(
 ) -> std::result::Result<PricingContext, Box<dyn std::error::Error>> {
     let quotes: QuoteStoreRecords =
         serde_json::from_reader(BufReader::new(File::open(data_dir.join("quotes.json"))?))?;
-    let specs: JsonCurveSpecs = serde_json::from_reader(BufReader::new(File::open(
+    let specs: JSONCurveSpecs = serde_json::from_reader(BufReader::new(File::open(
         data_dir.join("curve_specs.json"),
     )?))?;
 
-    let mut fx_store = FxStore::new();
+    let mut fx_store = FXStore::new();
     fx_store.add_fx_rate(Currency::USD, Currency::CLP, Recorded::new(CLP_PER_USD));
     let mut context = PricingContext::new()
         .with_quote_store(quotes.try_into()?)

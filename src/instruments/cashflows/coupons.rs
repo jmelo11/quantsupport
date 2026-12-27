@@ -63,11 +63,15 @@ pub trait NonLinearCoupon<T> {
     fn payment_date(&self) -> Date;
 }
 
-/// Validates a range and returns its cumulative contractual accrual increment.
+/// Returns the year fraction earned during the overlap of `[start, end)`
+/// with the coupon period.
+///
+/// Measuring both cumulative fractions from `coupon_start` ensures adjacent
+/// windows reconcile even for non-additive day counts.
 ///
 /// # Errors
 /// Rejects reversed request/contract dates and invalid day-count increments.
-pub(crate) fn accrual_fraction(
+pub fn accrual_fraction(
     day_counter: DayCounter,
     coupon_start: Date,
     coupon_end: Date,
@@ -180,7 +184,7 @@ mod accrual_tests {
             Date::new(2026, 1, 1),
             Date::new(2026, 4, 1),
             Date::new(2026, 4, 1),
-        );
+        )?;
         assert_eq!(
             coupon.accrued_amount(Date::new(2025, 1, 1), Date::new(2026, 1, 1))?,
             0.0
@@ -255,8 +259,8 @@ mod accrual_tests {
         let start = Date::new(2026, 1, 1);
         let end = Date::new(2026, 4, 1);
         let mut coupon =
-            FloatingRateCoupon::<f64>::new(1_000.0, 0.0, MarketIndex::SOFR, start, end, end);
-        coupon.set_overnight_conventions(OvernightCouponConventions::new())?;
+            FloatingRateCoupon::<f64>::new(1_000.0, 0.0, MarketIndex::SOFR, start, end, end)?;
+        coupon.set_overnight_conventions(OvernightCouponConventions::default())?;
         coupon.set_fixing(0.04);
         assert!(coupon.accrued_amount(start, Date::new(2026, 2, 1)).is_err());
         assert!((coupon.accrued_amount(start, end)? - coupon.amount()?).abs() < 1e-12);

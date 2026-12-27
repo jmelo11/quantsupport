@@ -4,14 +4,10 @@ use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::{Interpolate, Interpolator},
-    rates::{
-        compounding::Compounding,
-        interestrate::InterestRate,
-        yieldtermstructure::interestratestermstructure::{
-            numerical_local_forward, InterestRatesTermStructure,
-        },
+    rates::yieldtermstructure::{
+        interestratestermstructure::InterestRatesTermStructure, numerical_local_forward,
     },
-    time::{date::Date, daycounter::DayCounter, enums::Frequency},
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
 
@@ -363,25 +359,6 @@ impl InterestRatesTermStructure<f64> for DiscountTermStructure<f64> {
         Ok(discount_factor)
     }
 
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<f64> {
-        let discount_factor_to_star = self.discount_factor(start_date)?;
-        let discount_factor_to_end = self.discount_factor(end_date)?;
-
-        let comp_factor = discount_factor_to_star / discount_factor_to_end;
-        let t = self.day_counter().year_fraction(start_date, end_date);
-
-        Ok(
-            InterestRate::<f64>::implied_rate(comp_factor, self.day_counter(), comp, freq, t)?
-                .rate(),
-        )
-    }
-
     /// Returns the curve nodes in their interpolation order.
     fn nodes(&self) -> Option<Vec<(Date, f64)>> {
         Some(
@@ -471,25 +448,6 @@ impl InterestRatesTermStructure<Recorded> for DiscountTermStructure<Recorded> {
         Ok(discount_factor)
     }
 
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<Recorded> {
-        let discount_factor_to_star = self.discount_factor(start_date)?;
-        let discount_factor_to_end = self.discount_factor(end_date)?;
-
-        let comp_factor = discount_factor_to_star / discount_factor_to_end;
-        let t = self.day_counter().year_fraction(start_date, end_date);
-
-        Ok(
-            InterestRate::<Recorded>::implied_rate(comp_factor, self.day_counter(), comp, freq, t)?
-                .rate(),
-        )
-    }
-
     /// Returns the curve nodes in their interpolation order.
     fn nodes(&self) -> Option<Vec<(Date, Recorded)>> {
         Some(
@@ -571,7 +529,17 @@ impl ADCurveElement for DiscountTermStructure<Recorded> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::DiscountTermStructure;
+    use crate::{
+        ad::Recorded,
+        math::interpolation::interpolator::Interpolator,
+        rates::{
+            compounding::Compounding,
+            yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
+        },
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::Result,
+    };
 
     #[test]
     fn rectangular_discount_map_checks_both_axes() -> Result<()> {

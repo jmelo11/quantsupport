@@ -29,7 +29,7 @@ market index determines curve currency.
 
 ## Reading the risk output
 
-`XvaEngine::run_with_cs01` returns the ordinary risk list and separate CDS
+`XVAEngine::run_with_cs01` returns the ordinary risk list and separate CDS
 CS01 rows. The list reports `survival_per_unit` in USD per unit of survival
 probability and `derived_forward_spread_per_unit` in USD per unit of annual
 decimal forward spread. The date identifies each survival pillar or the end

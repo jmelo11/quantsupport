@@ -2,10 +2,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     quotes::fixingstore::FixingStore,
     time::{date::Date, daycounter::DayCounter},
-    xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy,
-        contigentclaim::{ContingentClaim, Fixing, PartialFixing},
-    },
+    xva::{claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim},
 };
 
 use super::claimpreprocessor::ClaimPreprocessor;
@@ -98,7 +95,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
         if !in_arrears {
             // Term rate: single historical fixing at fixing_date.
             if let Ok(rate) = self.fixing_store.fixing(&market_index, fixing_date) {
-                claim.set_historical_fixing(Fixing::Realized(rate));
+                claim.apply_historical_rate(rate);
             }
         } else if accrual_end <= self.ref_date {
             // In-arrears, fully realized: compound daily fixings.
@@ -108,7 +105,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
                 let tau = self.day_counter.year_fraction(accrual_start, accrual_end);
                 if tau.abs() > 1e-14 {
                     let rate = (factor - 1.0) / tau;
-                    claim.set_historical_fixing(Fixing::Realized(rate));
+                    claim.apply_historical_rate(rate);
                 }
             }
         } else if accrual_start < self.ref_date {
@@ -116,13 +113,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
             if let Some(realized_factor) =
                 self.compound_daily_fixings(&market_index, accrual_start, self.ref_date)
             {
-                claim.set_historical_fixing(Fixing::Partial {
-                    details: PartialFixing {
-                        realized_accrual_factor: realized_factor,
-                        original_accrual_start: accrual_start,
-                    },
-                    forecast_start: self.ref_date,
-                });
+                claim.apply_historical_accrual(realized_factor, accrual_start, self.ref_date);
             }
         }
     }

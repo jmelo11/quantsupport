@@ -24,7 +24,7 @@ use crate::{
     models::{
         brownianmotion::BrownianMotion,
         hullwhite::hullwhitemodel::HullWhite,
-        lgm::lgmcomponents::LgmRateModel,
+        lgm::lgmcomponents::LGMRateModel,
         modelconfiguration::{ModelConfiguration, ParameterSource, SimulationConfiguration},
         montecarloengine::{PathGenerator, TimeDependentVolatility},
     },
@@ -127,7 +127,7 @@ impl SimulationBuilder {
                 match parameter_source {
                     ParameterSource::Fixed(fixed) => {
                         fixed.validate()?;
-                        hw = hw.with_constant_volatility(fixed.sigma);
+                        hw = hw.with_constant_volatility(fixed.sigma());
                     }
                     ParameterSource::Calibrated(configuration) => {
                         hw.calibrate_with_configuration(
@@ -151,7 +151,7 @@ impl SimulationBuilder {
                 let vol_func: Box<dyn TimeDependentVolatility<f64>> = match parameter_source {
                     ParameterSource::Fixed(fixed) => {
                         fixed.validate()?;
-                        Box::new(ConstantVolatility::new(fixed.volatility))
+                        Box::new(ConstantVolatility::new(fixed.volatility()))
                     }
                     ParameterSource::Calibrated(configuration) => {
                         Box::new(bootstrap_black_term_volatility(
@@ -177,9 +177,9 @@ impl SimulationBuilder {
                 }
                 scenarios
             }
-            ModelConfiguration::Lgm { .. } => {
+            ModelConfiguration::LGM { .. } => {
                 let lgm =
-                    LgmRateModel::from_configuration(spec.model(), &curve, store, selector, level)?;
+                    LGMRateModel::from_configuration(spec.model(), &curve, store, selector, level)?;
                 generate_paths(&lgm, &times, spec.n_paths(), spec.seed())?
             }
         };
@@ -273,6 +273,7 @@ mod tests {
             7,
             Period::new(2, TimeUnit::Years),
             Frequency::Monthly,
+            DayCounter::Actual365,
         )
     }
 
@@ -352,6 +353,7 @@ mod tests {
                 42,
                 Period::new(years, TimeUnit::Years),
                 Frequency::Annual,
+                DayCounter::Actual365,
             )
         };
         let simulate = |configs| {
@@ -422,7 +424,7 @@ mod tests {
                 alpha: 0.1,
                 parameter_source: volatility.clone(),
             },
-            ModelConfiguration::Lgm {
+            ModelConfiguration::LGM {
                 lambda: 0.05,
                 parameter_source: volatility,
             },
@@ -532,7 +534,7 @@ mod tests {
             calibration.calibration_basket().tenors().map(<[_]>::len),
             Some(1)
         );
-        assert_eq!(calibration.calibration_basket().strike(), Some(Strike::Atm));
+        assert_eq!(calibration.calibration_basket().strike(), Some(Strike::ATM));
 
         let ambiguous_name = json.replace("calibration_basket", "basket");
         assert!(serde_json::from_str::<SimulationConfiguration>(&ambiguous_name).is_err());

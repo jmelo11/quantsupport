@@ -4,7 +4,7 @@ use crate::{
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::cashflows::leg::Leg,
-    quotes::{fixingstore::FixingStore, fxstore::FxStore},
+    quotes::{fixingstore::FixingStore, fxstore::FXStore},
     rates::bootstrapping::{
         bootstrapdiscountpolicy::BootstrapDiscountPolicy, bootstrappedcurve::BootstrappedCurve,
     },
@@ -18,7 +18,7 @@ use crate::{
 pub struct BootstrapStep<'a> {
     curves: HashMap<MarketIndex, &'a BootstrappedCurve>,
     discount_policy: &'a BootstrapDiscountPolicy,
-    fx_store: &'a FxStore,
+    fx_store: &'a FXStore,
     fixing_store: Option<&'a FixingStore>,
     reference_date: Date,
 }
@@ -30,7 +30,7 @@ impl<'a> BootstrapStep<'a> {
         trial: &'a BootstrappedCurve,
         other_curves: &'a HashMap<MarketIndex, BootstrappedCurve>,
         discount_policy: &'a BootstrapDiscountPolicy,
-        fx_store: &'a FxStore,
+        fx_store: &'a FXStore,
     ) -> Self {
         let mut curves: HashMap<MarketIndex, &BootstrappedCurve> =
             other_curves.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -108,7 +108,7 @@ impl<'a> BootstrapStep<'a> {
     /// Looks up the FX spot rate.
     ///
     /// # Errors
-    /// Returns an error if the exchange rate for the given currency pair is not available in the [`FxStore`].
+    /// Returns an error if the exchange rate for the given currency pair is not available in the [`FXStore`].
     /// The error message will indicate the missing currency pair to aid in debugging bootstr
     pub fn fx_spot(&self, base: Currency, quote: Currency) -> Result<f64> {
         Ok(self.fx_store.get_fx_rate(base, quote)?.value())

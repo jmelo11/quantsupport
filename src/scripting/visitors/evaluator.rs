@@ -15,14 +15,13 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::utils::errors::{QSError, Result};
-
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::{
     cell::RefCell,
     collections::HashMap,
     ops::{Add, AddAssign, Div, Mul, Sub, SubAssign},
 };
+
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
     currencies::currency::Currency,
@@ -38,6 +37,7 @@ use crate::{
         NumericType,
     },
     time::{date::Date, daycounter::DayCounter},
+    utils::errors::{QSError, Result},
 };
 
 /// Payment recorded by an evaluator when cashflow capture is enabled:
@@ -124,6 +124,7 @@ impl Div for Value {
 }
 
 /// Evaluates a payoff script along one simulated market path.
+#[derive(Default)]
 pub struct SingleScenarioEvaluator<'a> {
     variables: RefCell<Vec<Value>>,
     digit_stack: RefCell<Vec<NumericType>>,
@@ -271,27 +272,19 @@ impl<'a> SingleScenarioEvaluator<'a> {
     }
 }
 
-impl Default for SingleScenarioEvaluator<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Arithmetic shared by ordinary and smoothed evaluation. Each visitor still
 /// dispatches its own children so nested conditionals retain their semantics.
 pub(super) trait NumericVisitor: NodeConstVisitor<Output = Result<()>> {
     fn numbers(&self) -> &RefCell<Vec<NumericType>>;
 
-    fn market(&self) -> Result<&SimulationData>;
-
     fn observe(
         &self,
         index: Option<usize>,
         name: &str,
-        lookup: impl FnOnce(&SimulationData, usize) -> Result<NumericType>,
+        lookup: impl FnOnce(usize) -> Result<NumericType>,
     ) -> Result<()> {
         let index = index.ok_or_else(|| QSError::ValueNotSetErr(format!("{name} not indexed")))?;
-        let value = lookup(self.market()?, index)?;
+        let value = lookup(index)?;
         self.numbers().borrow_mut().push(value);
         Ok(())
     }
@@ -362,37 +355,33 @@ pub(super) trait NumericVisitor: NodeConstVisitor<Output = Result<()>> {
             .push(value_if_negative + slope * distance_in_band);
         Ok(())
     }
-}
 
-/// Discounts the payment, converts currencies when required, then divides
-/// by the numeraire before the evaluator applies the branch weight.
-pub(super) fn payment_value(
-    data: &PaysData,
-    amount: NumericType,
-    market: &SimulationData,
-) -> Result<NumericType> {
-    let discount_index = data
-        .df_id
-        .ok_or_else(|| QSError::ValueNotSetErr("Pays not indexed".into()))?;
-    let discounted = amount * market.get_df(discount_index)?;
-    let converted = if data.currency.is_some() {
-        let fx_index = data
-            .spot_id
-            .ok_or_else(|| QSError::ValueNotSetErr("Pays FX not indexed".into()))?;
-        discounted * market.get_fx(fx_index)?
-    } else {
-        discounted
-    };
-    Ok(converted / market.numeraire())
+    /// Discounts the payment, converts currencies when required, then divides
+    /// by the numeraire before the evaluator applies the branch weight.
+    fn payment_value(
+        data: &PaysData,
+        amount: NumericType,
+        market: &SimulationData,
+    ) -> Result<NumericType> {
+        let discount_index = data
+            .df_id()
+            .ok_or_else(|| QSError::ValueNotSetErr("Pays not indexed".into()))?;
+        let discounted = amount * market.get_df(discount_index)?;
+        let converted = if data.currency().is_some() {
+            let fx_index = data
+                .spot_id()
+                .ok_or_else(|| QSError::ValueNotSetErr("Pays FX not indexed".into()))?;
+            discounted * market.get_fx(fx_index)?
+        } else {
+            discounted
+        };
+        Ok(converted / market.numeraire())
+    }
 }
 
 impl NumericVisitor for SingleScenarioEvaluator<'_> {
     fn numbers(&self) -> &RefCell<Vec<NumericType>> {
         &self.digit_stack
-    }
-
-    fn market(&self) -> Result<&SimulationData> {
-        self.current_market_data()
     }
 }
 
@@ -402,8 +391,8 @@ impl SingleScenarioEvaluator<'_> {
             *self.lhs_variable.borrow_mut() = Some(node.clone());
             return Ok(());
         }
-        let index = data.id.ok_or_else(|| {
-            QSError::ValueNotSetErr(format!("Variable {} not indexed", data.name))
+        let index = data.id().ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", data.name()))
         })?;
         let variables = self.variables.borrow();
         match variables.get(index) {
@@ -414,7 +403,7 @@ impl SingleScenarioEvaluator<'_> {
             Some(Value::Null) | None => {
                 return Err(QSError::ValueNotSetErr(format!(
                     "Variable {} not initialized",
-                    data.name
+                    data.name()
                 )))
             }
         }
@@ -422,13 +411,13 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_payment(&self, data: &PaysData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
 
         let amount = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
             QSError::EvaluationErr("payment expression produced no numeric value".to_string())
         })?;
 
-        let payment_date = data.date.or(*self.current_event_date.borrow());
+        let payment_date = data.date().or(*self.current_event_date.borrow());
         if self
             .valuation_date
             .zip(payment_date)
@@ -438,17 +427,17 @@ impl SingleScenarioEvaluator<'_> {
             return Ok(());
         }
 
-        if self.captured_payment_id == data.id {
+        if self.captured_payment_id == data.id() {
             let mut captured = self.captured_payment_value.borrow_mut();
             *captured = Some(captured.map_or(amount, |value| value + amount));
         }
 
-        let value = payment_value(data, amount, self.current_market_data()?)?;
+        let value = Self::payment_value(data, amount, self.current_market_data()?)?;
         if self.capture_cashflows {
             if let Some(date) = payment_date {
                 self.captured_cashflows
                     .borrow_mut()
-                    .push((date, data.currency, amount, value));
+                    .push((date, data.currency(), amount, value));
             }
         }
 
@@ -457,7 +446,7 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_year_fraction(&self, data: &NodeData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
 
         let basis_str = self.string_stack.borrow_mut().pop().unwrap();
         let end_str = self.string_stack.borrow_mut().pop().unwrap();
@@ -484,7 +473,7 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn assignment(&self, data: &NodeData) -> Result<(usize, Value)> {
-        let [target, expression] = data.children.as_slice() else {
+        let [target, expression] = data.operands() else {
             return Err(QSError::EvaluationErr(
                 "Expected assignment target and value".into(),
             ));
@@ -496,8 +485,8 @@ impl SingleScenarioEvaluator<'_> {
         let Some(Node::Variable(variable)) = self.lhs_variable.borrow_mut().take() else {
             return Err(QSError::EvaluationErr("Invalid assignment target".into()));
         };
-        let index = variable.id.ok_or_else(|| {
-            QSError::ValueNotSetErr(format!("Variable {} not indexed", variable.name))
+        let index = variable.id().ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", variable.name()))
         })?;
         self.const_visit(expression)?;
         Ok((index, self.pop_value()?))
@@ -514,7 +503,7 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_mean(&self, data: &NodeData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
         let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let mut sum = NumericType::new(0.0);
         let mut count = 0.0;
@@ -532,7 +521,7 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_std(&self, data: &NodeData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
         let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let mut sum = NumericType::new(0.0);
         let mut count = 0.0;
@@ -559,7 +548,7 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_range(&self, data: &NodeData) -> Result<()> {
-        let (start, end) = self.operands(&data.children)?;
+        let (start, end) = self.operands(data.operands())?;
         let range = (start.value().round() as i64)..=(end.value().round() as i64);
         self.array_stack.borrow_mut().push(
             range
@@ -570,8 +559,8 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_list(&self, data: &NodeData) -> Result<()> {
-        let mut values = Vec::with_capacity(data.children.len());
-        for child in &data.children {
+        let mut values = Vec::with_capacity(data.operands().len());
+        for child in data.operands() {
             self.const_visit(child)?;
             values.push(self.pop_value()?);
         }
@@ -580,8 +569,8 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_index(&self, data: &IndexData) -> Result<()> {
-        self.visit_all(&data.children)?;
-        self.const_visit(&data.index)?;
+        self.visit_all(data.operands())?;
+        self.const_visit(data.index())?;
         let index_value = self.digit_stack.borrow_mut().pop().unwrap();
         let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let index = index_value.value().round() as usize;
@@ -602,14 +591,14 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_loop(&self, data: &ForEachData) -> Result<()> {
-        self.const_visit(&data.node)?;
+        self.const_visit(data.iterable())?;
         let array = self.array_stack.borrow_mut().pop().unwrap_or_default();
-        let index = data.id.ok_or(QSError::ValueNotSetErr(
+        let index = data.id().ok_or(QSError::ValueNotSetErr(
             "Loop variable not indexed".to_string(),
         ))?;
         for value in array {
             self.set_variable(index, value);
-            self.visit_all(&data.children)?;
+            self.visit_all(data.statements())?;
         }
         Ok(())
     }
@@ -638,14 +627,12 @@ impl SingleScenarioEvaluator<'_> {
     }
 
     fn evaluate_conditional(&self, data: &IfData) -> Result<()> {
-        self.const_visit(&data.children[0])?;
-        let condition = self.boolean_stack.borrow_mut().pop().unwrap();
-        let first_else = data.first_else.unwrap_or(data.children.len());
-        if condition {
-            self.visit_all(&data.children[1..first_else])
-        } else {
-            self.visit_all(&data.children[first_else..])
-        }
+        let (condition, then_nodes, else_nodes) = data.branches()?;
+        self.const_visit(condition)?;
+        let satisfied = self.boolean_stack.borrow_mut().pop().ok_or_else(|| {
+            QSError::EvaluationErr("Payoff condition did not produce a truth value".into())
+        })?;
+        self.visit_all(if satisfied { then_nodes } else { else_nodes })
     }
 }
 
@@ -654,36 +641,43 @@ impl NodeConstVisitor for SingleScenarioEvaluator<'_> {
 
     fn const_visit(&self, node: &Node) -> Self::Output {
         match node {
-            Node::Base(data) | Node::UnaryPlus(data) => self.visit_all(&data.children),
+            Node::Base(data) | Node::UnaryPlus(data) => self.visit_all(data.operands()),
             Node::Variable(data) => self.evaluate_variable(node, data),
-            Node::Spot(data) => {
-                self.observe(data.id, "Spot", |market, index| match &data.underlying {
-                    SpotUnderlying::Fx { .. } => market.get_fx(index),
+            Node::Spot(data) => self.observe(data.id(), "Spot", |index| {
+                let market = self.current_market_data()?;
+                match data.underlying() {
+                    SpotUnderlying::FX { .. } => market.get_fx(index),
                     SpotUnderlying::Equity(_) => market.get_spot(index),
-                })
-            }
-            Node::Df(data) => self.observe(data.id, "Df", SimulationData::get_df),
-            Node::RateIndex(data) => self.observe(data.id, "RateIndex", SimulationData::get_fwd),
+                }
+            }),
+            Node::DF(data) => self.observe(data.id(), "Df", |index| {
+                self.current_market_data()?.get_df(index)
+            }),
+            Node::RateIndex(data) => self.observe(data.id(), "RateIndex", |index| {
+                self.current_market_data()?.get_fwd(index)
+            }),
             Node::Pays(data) => self.evaluate_payment(data),
             Node::Constant(data) => {
-                self.digit_stack.borrow_mut().push(data.const_value.into());
+                self.digit_stack
+                    .borrow_mut()
+                    .push(data.const_value().into());
                 Ok(())
             }
             Node::String(value) => {
                 self.string_stack.borrow_mut().push(value.clone());
                 Ok(())
             }
-            Node::Add(data) => self.binary(&data.children, |left, right| left + right),
-            Node::Subtract(data) => self.binary(&data.children, |left, right| left - right),
-            Node::Multiply(data) => self.binary(&data.children, |left, right| left * right),
-            Node::Divide(data) => self.binary(&data.children, |left, right| left / right),
-            Node::Min(data) => self.binary(&data.children, NumericType::min),
-            Node::Max(data) => self.binary(&data.children, NumericType::max),
-            Node::Pow(data) => self.binary(&data.children, NumericType::pow_expr),
-            Node::UnaryMinus(data) => self.unary(&data.children, |value| -value),
-            Node::Exp(data) => self.unary(&data.children, NumericType::exp),
-            Node::Ln(data) => self.unary(&data.children, NumericType::ln),
-            Node::Fif(data) => self.evaluate_fif(&data.children),
+            Node::Add(data) => self.binary(data.operands(), |left, right| left + right),
+            Node::Subtract(data) => self.binary(data.operands(), |left, right| left - right),
+            Node::Multiply(data) => self.binary(data.operands(), |left, right| left * right),
+            Node::Divide(data) => self.binary(data.operands(), |left, right| left / right),
+            Node::Min(data) => self.binary(data.operands(), NumericType::min),
+            Node::Max(data) => self.binary(data.operands(), NumericType::max),
+            Node::Pow(data) => self.binary(data.operands(), NumericType::pow_expr),
+            Node::UnaryMinus(data) => self.unary(data.operands(), |value| -value),
+            Node::Exp(data) => self.unary(data.operands(), NumericType::exp),
+            Node::Ln(data) => self.unary(data.operands(), NumericType::ln),
+            Node::Fif(data) => self.evaluate_fif(data.operands()),
             Node::Cvg(data) => self.evaluate_year_fraction(data),
             Node::Assign(data) => {
                 let (index, value) = self.assignment(data)?;
@@ -697,24 +691,26 @@ impl NodeConstVisitor for SingleScenarioEvaluator<'_> {
             Node::List(data) => self.evaluate_list(data),
             Node::Index(data) => self.evaluate_index(data),
             Node::ForEach(data) => self.evaluate_loop(data),
-            Node::NotEqual(data) => self.compare(&data.children, |left, right| {
+            Node::NotEqual(data) => self.compare(data.operands(), |left, right| {
                 (right - left).abs() >= f64::EPSILON
             }),
-            Node::Equal(data) => self.compare(&data.children, |left, right| {
+            Node::Equal(data) => self.compare(data.operands(), |left, right| {
                 (right - left).abs() < f64::EPSILON
             }),
-            Node::Superior(data) => self.compare(&data.children, |left, right| left > right),
-            Node::Inferior(data) => self.compare(&data.children, |left, right| left < right),
+            Node::Superior(data) => self.compare(data.operands(), |left, right| left > right),
+            Node::Inferior(data) => self.compare(data.operands(), |left, right| left < right),
             Node::SuperiorOrEqual(data) => {
-                self.compare(&data.children, |left, right| left >= right)
+                self.compare(data.operands(), |left, right| left >= right)
             }
             Node::InferiorOrEqual(data) => {
-                self.compare(&data.children, |left, right| left <= right)
+                self.compare(data.operands(), |left, right| left <= right)
             }
-            Node::And(data) => self.combine_conditions(&data.children, |left, right| left && right),
-            Node::Or(data) => self.combine_conditions(&data.children, |left, right| left || right),
+            Node::And(data) => {
+                self.combine_conditions(data.operands(), |left, right| left && right)
+            }
+            Node::Or(data) => self.combine_conditions(data.operands(), |left, right| left || right),
             Node::Not(data) => {
-                self.visit_all(&data.children)?;
+                self.visit_all(data.operands())?;
 
                 let value = self.boolean_stack.borrow_mut().pop().unwrap();
                 self.boolean_stack.borrow_mut().push(!value);
@@ -1438,18 +1434,13 @@ mod evaluator_tests {
 
     #[test]
     fn test_pays_node_discount_and_fx() {
-        // Pays should apply discount and fx conversion
-        let mut base = Node::new_base();
-        let mut pays = Node::new_pays();
-        pays.add_child(Node::new_constant(100.0));
-        // set currency EUR
-        if let Node::Pays(ref mut data) = pays {
-            data.date = Some(Date::new(2024, 1, 1));
-            data.currency = Some(Currency::EUR);
-        }
-        base.add_child(pays);
-
         let event_date = Date::new(2024, 1, 1);
+        let mut base = Node::new_base();
+        base.add_child(Node::Pays(PaysData::new(
+            vec![Node::new_constant(100.0)],
+            Some(event_date),
+            Some(Currency::EUR),
+        )));
         let simulation_path = vec![SimulationData::new(
             NumericType::new(2.0),
             vec![NumericType::new(0.5)],

@@ -3,11 +3,8 @@ use std::{cell::RefCell, marker::PhantomData, rc::Rc};
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
-    rates::{
-        compounding::Compounding, interestrate::InterestRate,
-        yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
-    },
-    time::{date::Date, daycounter::DayCounter, enums::Frequency},
+    rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::Result,
 };
 
@@ -18,26 +15,13 @@ use crate::{
 ///    \text{df}_{\text{composite}}(t) = \text{df}_{\text{spread}}(t) \cdot \text{df}_{\text{base}}(t)
 /// $$
 ///
-/// Forward rates are derived from the composite discount factors via
-/// [`InterestRate::implied_rate`], ensuring correctness regardless of
-/// the compounding convention.
+/// Forward rates use the base curve's day count to annualize the ratio
+/// of the composite discount factors at the two accrual dates.
 pub struct CompositeTermStructure<T: Scalar, C = Rc<RefCell<dyn InterestRatesTermStructure<T>>>> {
     reference_date: Date,
     spread_curve: C,
     base_curve: C,
     scalar: PhantomData<T>,
-}
-
-impl<T: Scalar> CompositeTermStructure<T> {
-    /// Creates a new `CompositeTermStructure` by combining a spread curve and a base curve.
-    ///
-    /// The reference date is taken from the base curve.
-    pub fn new(
-        spread_curve: Rc<RefCell<dyn InterestRatesTermStructure<T>>>,
-        base_curve: Rc<RefCell<dyn InterestRatesTermStructure<T>>>,
-    ) -> Self {
-        Self::from_curves(spread_curve, base_curve)
-    }
 }
 
 impl<T: Scalar, C: InterestRatesTermStructure<T>> CompositeTermStructure<T, C> {
@@ -68,21 +52,6 @@ impl<C: InterestRatesTermStructure<f64>> InterestRatesTermStructure<f64>
         let spread_df = self.spread_curve.discount_factor(date)?;
         let base_df = self.base_curve.discount_factor(date)?;
         Ok(spread_df * base_df)
-    }
-
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<f64> {
-        let df_start = self.discount_factor(start_date)?;
-        let df_end = self.discount_factor(end_date)?;
-        let comp_factor = df_start / df_end;
-        let dc = self.day_counter().unwrap_or(DayCounter::Actual365);
-        let t = dc.year_fraction(start_date, end_date);
-        Ok(InterestRate::<f64>::implied_rate(comp_factor, dc, comp, freq, t)?.rate())
     }
 
     /// Returns the curve nodes in their interpolation order.
@@ -129,21 +98,6 @@ impl<C: InterestRatesTermStructure<Recorded>> InterestRatesTermStructure<Recorde
         let spread_df = self.spread_curve.discount_factor(date)?;
         let base_df = self.base_curve.discount_factor(date)?;
         Ok(spread_df * base_df)
-    }
-
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<Recorded> {
-        let df_start = self.discount_factor(start_date)?;
-        let df_end = self.discount_factor(end_date)?;
-        let comp_factor = df_start / df_end;
-        let dc = self.day_counter().unwrap_or(DayCounter::Actual365);
-        let t = dc.year_fraction(start_date, end_date);
-        Ok(InterestRate::<Recorded>::implied_rate(comp_factor, dc, comp, freq, t)?.rate())
     }
 
     /// Returns the curve nodes in their interpolation order.
@@ -210,9 +164,21 @@ impl<C: ADCurveElement> ADCurveElement for CompositeTermStructure<Recorded, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::rates::interestrate::RateDefinition;
-    use crate::rates::yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure;
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::CompositeTermStructure;
+    use crate::{
+        rates::{
+            compounding::Compounding,
+            interestrate::RateDefinition,
+            yieldtermstructure::{
+                flatforwardtermstructure::FlatForwardTermStructure,
+                interestratestermstructure::InterestRatesTermStructure,
+            },
+        },
+        time::{date::Date, enums::Frequency},
+        utils::errors::Result,
+    };
 
     #[test]
     fn composite_multiplicative_df() -> Result<()> {
@@ -223,7 +189,7 @@ mod tests {
         let target = Date::new(2025, 1, 1);
         let expected_df = spread.discount_factor(target)? * base.discount_factor(target)?;
 
-        let composite = CompositeTermStructure::<f64>::new(
+        let composite = CompositeTermStructure::<f64>::from_curves(
             Rc::new(RefCell::new(spread)),
             Rc::new(RefCell::new(base)),
         );
@@ -238,7 +204,7 @@ mod tests {
         let spread = FlatForwardTermStructure::new(ref_date, 0.005, RateDefinition::default());
         let base = FlatForwardTermStructure::new(ref_date, 0.03, RateDefinition::default());
 
-        let composite = CompositeTermStructure::<f64>::new(
+        let composite = CompositeTermStructure::<f64>::from_curves(
             Rc::new(RefCell::new(spread)),
             Rc::new(RefCell::new(base)),
         );

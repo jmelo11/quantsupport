@@ -15,7 +15,7 @@ Notation:
 - \\(U_{p,k}\\) is the exposure after the netting and collateral rules for the
   adjustment;
 - \\(D_k\\) is the system discount factor;
-- \\(\Delta t_k\\) is the ACT/365 year fraction between consecutive grid dates.
+- \\(\Delta t_k\\) is the funding year fraction between consecutive grid dates.
 
 The sums use the exposure at the end of each grid interval.
 
@@ -38,12 +38,17 @@ For counterparty survival probability \\(Q_k\\) and recovery \\(R\\),
 DVA uses own-credit survival and recovery, and \\(\max(-U,0)\\). A negative
 exposure therefore gives a positive DVA.
 
-`XvaEngine::run` computes CVA and FVA only. For DVA, use `DvaAggregator` and its
+`XVAEngine::run` computes CVA and FVA only. For DVA, use `DVAAggregator` and its
 factory from the lower-level interface.
 
 Aggregators return named measures. They do not decide whether a measure is
 added to or subtracted from a clean price. Choose and document that sign in
 your application.
+
+For flat credit spreads, the engine measures survival time using the domestic
+curve's day-count convention. A calibrated credit curve uses its own convention
+when interpolating survival probabilities. When you build a flat CVA or DVA
+estimator directly, supply the day count used to quote the spread.
 
 ## Signed funding integration
 
@@ -63,6 +68,14 @@ The funding spread can be flat, a dated curve of spreads, or derived from a
 funding curve relative to the system curve. At the lower level, system discount
 factors are optional. If you leave them out, the result is not discounted. The
 high-level engine always supplies them.
+
+For a flat funding spread, the engine uses the domestic curve's day count.
+Forward spreads derived from a funding curve accrue on that curve's basis.
+An explicit spread curve uses the basis in its rate definition. When both
+curves apply, the engine adds the two accruals for each interval. For example,
+a 90-day interval with a 20 bp forward spread on ACT/365 and a 40 bp overlay
+on ACT/360 contributes `0.002 × 90/365 + 0.004 × 90/360` per unit of signed
+exposure before discounting.
 
 ## What the returned sensitivities mean
 

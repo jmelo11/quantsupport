@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     indices::marketindex::MarketIndex,
-    math::solvers::solvertraits::{OptimizerSolution, SolutionStatus},
     quotes::calibrationinstrument::CalibrationInstrument,
     rates::bootstrapping::{
         bootstrapdiscountpolicy::BootstrapDiscountPolicy, curveconfiguration::CurveConfiguration,
@@ -10,22 +9,6 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
-
-/// Absolute residual tolerance used to solve and accept curve calibrations.
-pub(super) const CALIBRATION_TOLERANCE: f64 = 1e-12;
-
-/// An exhausted solver may still supply a candidate and a Jacobian.
-pub(super) fn require_convergence<T>(solution: &OptimizerSolution<T>) -> Result<()> {
-    if matches!(solution.status, SolutionStatus::Converged)
-        && solution.f.abs() < CALIBRATION_TOLERANCE
-    {
-        return Ok(());
-    }
-    Err(QSError::SolverErr(format!(
-        "calibration status {:?}, residual {:e}, tolerance {CALIBRATION_TOLERANCE:e}",
-        solution.status, solution.f
-    )))
-}
 
 /// Computes the pillar time grid from instruments.
 #[must_use]
@@ -118,14 +101,52 @@ pub fn dependency_order<S: ::std::hash::BuildHasher>(
 /// Cross-curve dependency: how a child curve's DFs depend on a parent curve.
 #[derive(Clone)]
 pub struct CrossCurveDep {
+    cross_df_sens: Vec<Vec<f64>>,
+    parent_ift_sens: Vec<Vec<f64>>,
+    parent_quote_values: Vec<f64>,
+    parent_pillar_labels: Vec<String>,
+}
+
+impl CrossCurveDep {
+    /// Links a calibrated curve to the market quotes of its parent curve.
+    #[must_use]
+    pub const fn new(
+        cross_df_sens: Vec<Vec<f64>>,
+        parent_ift_sens: Vec<Vec<f64>>,
+        parent_quote_values: Vec<f64>,
+        parent_pillar_labels: Vec<String>,
+    ) -> Self {
+        Self {
+            cross_df_sens,
+            parent_ift_sens,
+            parent_quote_values,
+            parent_pillar_labels,
+        }
+    }
+
     /// Child curve's sensitivity matrix.
-    pub cross_df_sens: Vec<Vec<f64>>,
+    #[must_use]
+    pub fn cross_df_sens(&self) -> &[Vec<f64>] {
+        &self.cross_df_sens
+    }
+
     /// Parent curve's IFT sensitivity matrix.
-    pub parent_ift_sens: Vec<Vec<f64>>,
+    #[must_use]
+    pub fn parent_ift_sens(&self) -> &[Vec<f64>] {
+        &self.parent_ift_sens
+    }
+
     /// Parent curve's quote values (for AD linkage).
-    pub parent_quote_values: Vec<f64>,
+    #[must_use]
+    pub fn parent_quote_values(&self) -> &[f64] {
+        &self.parent_quote_values
+    }
+
     /// Parent curve's pillar labels.
-    pub parent_pillar_labels: Vec<String>,
+    #[must_use]
+    pub fn parent_pillar_labels(&self) -> &[String] {
+        &self.parent_pillar_labels
+    }
 }
 
 #[cfg(test)]

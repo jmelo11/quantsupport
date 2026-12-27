@@ -1,3 +1,9 @@
+//! Business days for Chilean bank fixings and Santiago exchange trading.
+//!
+//! Both markets observe national holidays and the 31 December closure.
+//! Separate identifiers allow a market-specific closure to be added to one
+//! calendar without changing the observation dates of the other.
+
 use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate, Weekday};
@@ -5,17 +11,21 @@ use chrono::{Datelike, NaiveDate, Weekday};
 use super::traits::{easter_monday, ImplCalendar, IsCalendar};
 use crate::time::date::Date;
 
-/// # Chile
-/// A calendar for Chile
-///
-
+/// Market whose operating days determine observation or settlement dates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Market {
-    /// Santiago Stock Exchange
+    /// Chilean banking days for overnight rates and the ICP.
+    Banking,
+    /// Santiago Stock Exchange.
     SSE,
 }
 
-/// Chile calendar for business day calculations.
+/// Chilean business days for fixing, accrual and settlement schedules.
+///
+/// The default market is the Santiago Stock Exchange. For ICP observations,
+/// use [`Market::Banking`]. The June solstice dates cover 2021 through 2100,
+/// assuming Santiago observes UTC−4 in June. Apply any exceptional closures
+/// announced for a specific market through [`ImplCalendar::add_holiday`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chile {
     market: Market,
@@ -34,157 +44,64 @@ impl Chile {
         }
     }
 
-    /// Checks whether the weekday is Saturday or Sunday.
-    fn is_weekend(day: Weekday) -> bool {
-        day == Weekday::Sat || day == Weekday::Sun
-    }
-
-    /// Checks the date against this calendar's New Year's Day observance rule.
-    fn is_new_years_day(day: u32, month: u32, year: i32) -> bool {
-        let w = NaiveDate::from_ymd_opt(year, month, day)
-            .unwrap_or_else(|| panic!("valid date for New Year's Day rules"))
-            .weekday();
-        (day == 1 && month == 1) || (day == 2 && month == 1 && w == Weekday::Mon && year >= 2016)
-    }
-
-    /// Checks the date against this calendar's Good Friday observance rule.
-    fn is_good_friday(day: u32, month: u32, year: i32) -> bool {
-        let easter_friday = easter_monday(year) - 3;
-        let dd = Date::new(year, month, day).day_of_year();
-        dd == easter_friday
-    }
-
-    /// Checks the date against this calendar's Easter Saturday observance rule.
-    fn is_easter_saturday(day: u32, month: u32, year: i32) -> bool {
-        let easter_saturday = easter_monday(year) - 2;
-        let dd = Date::new(year, month, day).day_of_year();
-        dd == easter_saturday
-    }
-
-    /// Checks the date against this calendar's Labour Day observance rule.
-    const fn is_labour_day(day: u32, month: u32) -> bool {
-        day == 1 && month == 5
-    }
-
-    /// Checks the date against this calendar's Navy Day observance rule.
-    const fn is_navy_day(day: u32, month: u32) -> bool {
-        day == 21 && month == 5
-    }
-
-    /// Checks the date against this calendar's Aboriginal Peoples Day observance rule.
-    const fn is_aboriginal_peoples_day(day: u32, month: u32, year: i32) -> bool {
-        day == 21 && month == 6 && year >= 2021
-    }
-
-    /// Checks the date against this calendar's Saint Peter and Saint Paul Day observance rule.
-    fn is_saint_peter_and_saint_paul_day(day: u32, month: u32) -> bool {
-        let w = NaiveDate::from_ymd_opt(2001, month, day)
-            .unwrap_or_else(|| panic!("valid date for Saint Peter and Saint Paul day rules"))
-            .weekday();
-        (26..=29).contains(&day) && month == 6 && w == Weekday::Mon
-            || day == 2 && month == 7 && w == Weekday::Mon
-    }
-
-    /// Checks the date against this calendar's Our Lady of Mount Carmel Day observance rule.
-    const fn is_our_lady_of_mount_carmel_day(day: u32, month: u32) -> bool {
-        day == 16 && month == 7
-    }
-
-    /// Checks the date against this calendar's Assumption Day observance rule.
-    const fn is_assumption_day(day: u32, month: u32) -> bool {
-        day == 15 && month == 8
-    }
-
-    /// Checks the date against this calendar's Independence Day observance rule.
-    fn is_independence_day(day: u32, month: u32, year: i32) -> bool {
-        let w = NaiveDate::from_ymd_opt(1810, month, day)
-            .unwrap_or_else(|| panic!("valid date for Independence Day rules"))
-            .weekday();
-        (day == 17
-            && month == 9
-            && ((w == Weekday::Mon && year >= 2007) || (w == Weekday::Fri && year >= 2016)))
-            || (day == 18 && month == 9)
-    }
-
-    /// Checks the date against this calendar's Army Day observance rule.
-    fn is_army_day(day: u32, month: u32, year: i32) -> bool {
-        let w = NaiveDate::from_ymd_opt(1810, month, day)
-            .unwrap_or_else(|| panic!("valid date for Army Day rules"))
-            .weekday();
-        (day == 19 && month == 9) || (day == 20 && month == 9 && w == Weekday::Fri && year >= 2007)
-    }
-
-    /// Checks the date against this calendar's Discovery of Two Worlds observance rule.
-    fn is_discovery_of_two_worlds(day: u32, month: u32) -> bool {
-        let w = NaiveDate::from_ymd_opt(1492, month, day)
-            .unwrap_or_else(|| panic!("valid date for Discovery of Two Worlds rules"))
-            .weekday();
-        !(month != 10 || w != Weekday::Mon || !(9..=12).contains(&day) && day != 15)
-    }
-
-    /// Checks the date against this calendar's Reformation Day observance rule.
-    fn is_reformation_day(day: u32, month: u32, year: i32) -> bool {
-        let w = NaiveDate::from_ymd_opt(year, month, day)
-            .unwrap_or_else(|| panic!("valid date for Reformation Day rules"))
-            .weekday();
-        ((day == 27 && month == 10 && w == Weekday::Fri)
-            || (day == 31 && month == 10 && w != Weekday::Tue && w != Weekday::Wed)
-            || (day == 2 && month == 11 && w == Weekday::Fri))
-            && year >= 2008
-    }
-
-    /// Checks the date against this calendar's All Saints Day observance rule.
-    const fn is_all_saints_day(day: u32, month: u32) -> bool {
-        day == 1 && month == 11
-    }
-
-    /// Checks the date against this calendar's Immaculate Conception observance rule.
-    const fn is_immaculate_conception(day: u32, month: u32) -> bool {
-        day == 8 && month == 12
-    }
-
-    /// Checks the date against this calendar's Christmas Day observance rule.
-    const fn is_christmas_day(day: u32, month: u32) -> bool {
-        day == 25 && month == 12
-    }
-
-    /// Checks the date against this calendar's the year-end bank holiday observance rule.
-    const fn is_bank_holiday(day: u32, month: u32) -> bool {
-        day == 31 && month == 12
-    }
-
-    /// Determines if a given date is a business day in the Chilean market.
+    /// Checks the regular Chilean holiday schedule before individual overrides.
     #[must_use]
     pub fn is_business_day(&self, date: NaiveDate) -> bool {
         let weekday = date.weekday();
-        let day = date.day();
-        let month = date.month();
-        let year = date.year();
-        if Self::is_weekend(weekday) {
+        if matches!(weekday, Weekday::Sat | Weekday::Sun) {
             return false;
         }
-
-        match self.market {
-            Market::SSE => {
-                !(Self::is_new_years_day(day, month, year)
-                    || Self::is_good_friday(day, month, year)
-                    || Self::is_easter_saturday(day, month, year)
-                    || Self::is_labour_day(day, month)
-                    || Self::is_navy_day(day, month)
-                    || Self::is_aboriginal_peoples_day(day, month, year)
-                    || Self::is_saint_peter_and_saint_paul_day(day, month)
-                    || Self::is_our_lady_of_mount_carmel_day(day, month)
-                    || Self::is_assumption_day(day, month)
-                    || Self::is_independence_day(day, month, year)
-                    || Self::is_army_day(day, month, year)
-                    || Self::is_discovery_of_two_worlds(day, month)
-                    || Self::is_reformation_day(day, month, year)
-                    || Self::is_all_saints_day(day, month)
-                    || Self::is_immaculate_conception(day, month)
-                    || Self::is_christmas_day(day, month)
-                    || Self::is_bank_holiday(day, month))
+        let year = date.year();
+        let holiday = match (date.month(), date.day()) {
+            (1, 2) => year >= 2017 && weekday == Weekday::Mon,
+            (3 | 4, _) => i64::from(date.ordinal()) == i64::from(easter_monday(year)) - 3,
+            // Law 21.357 observes the local winter solstice. In the first
+            // year the holiday was Monday 21 June. Subsequent dates follow
+            // the June solstice in Santiago (UTC−4).
+            (6, day @ (20 | 21)) if (2021..=2100).contains(&year) => {
+                let solstice = match year {
+                    2021..=2023
+                    | 2026..=2027
+                    | 2030..=2031
+                    | 2034..=2035
+                    | 2038..=2039
+                    | 2042..=2043
+                    | 2046..=2047
+                    | 2051
+                    | 2055
+                    | 2059
+                    | 2063
+                    | 2067
+                    | 2071
+                    | 2075
+                    | 2100 => 21,
+                    _ => 20,
+                };
+                day == solstice
             }
-        }
+            // Law 19.668 moves 29 June and 12 October to the preceding
+            // Monday for Tuesday–Thursday, or the next Monday for Friday.
+            (6, 26..=29) | (7, 2) | (10, 9..=12 | 15) if year >= 2000 => weekday == Weekday::Mon,
+            (1 | 11, 1)
+            | (5, 1 | 21)
+            | (6, 29)
+            | (8, 15)
+            | (9, 18 | 19)
+            | (10, 12)
+            | (12, 8 | 25 | 31) => true,
+            (7, 16) => year >= 2007,
+            (9, 16) => year == 2022,
+            (9, 17) => {
+                year == 2010
+                    || (year >= 2007 && weekday == Weekday::Mon)
+                    || (year >= 2017 && weekday == Weekday::Fri)
+            }
+            (9, 20) => year == 2010 || (year >= 2007 && weekday == Weekday::Fri),
+            (10, 27) | (11, 2) => year >= 2008 && weekday == Weekday::Fri,
+            (10, 31) => year >= 2008 && !matches!(weekday, Weekday::Tue | Weekday::Wed),
+            _ => false,
+        };
+        !holiday
     }
 }
 
@@ -226,22 +143,23 @@ impl Default for Chile {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Chile, Market};
     use crate::time::date::Date;
 
     #[test]
-    fn test_chile_settlement() {
+    fn santiago_exchange_observes_chilean_holidays() {
         let cal = Chile::new(Market::SSE);
         let expected_hol = vec![
             Date::new(2024, 1, 1),
             Date::new(2024, 3, 29),
             Date::new(2024, 5, 1),
             Date::new(2024, 5, 21),
-            Date::new(2024, 6, 21),
+            Date::new(2024, 6, 20),
             Date::new(2024, 7, 16),
             Date::new(2024, 8, 15),
             Date::new(2024, 9, 18),
             Date::new(2024, 9, 19),
+            Date::new(2024, 9, 20),
             Date::new(2024, 10, 31),
             Date::new(2024, 11, 1),
             Date::new(2024, 12, 25),
@@ -249,6 +167,30 @@ mod tests {
         ];
         for d in expected_hol {
             assert!(!cal.is_business_day(d.base_date()));
+        }
+    }
+
+    #[test]
+    fn bank_holidays_follow_the_observation_year() {
+        let banks = Chile::new(Market::Banking);
+        for (year, month, day) in [
+            (2024, 6, 20),
+            (2024, 9, 20),
+            (2025, 6, 20),
+            (2026, 6, 29),
+            (2026, 10, 12),
+            (2027, 6, 28),
+        ] {
+            assert!(!banks.is_business_day(Date::new(year, month, day).base_date()));
+        }
+        for (year, month, day) in [
+            (2024, 2, 29),
+            (2024, 6, 21),
+            (2026, 7, 2),
+            (2026, 9, 17),
+            (2027, 6, 29),
+        ] {
+            assert!(banks.is_business_day(Date::new(year, month, day).base_date()));
         }
     }
 }

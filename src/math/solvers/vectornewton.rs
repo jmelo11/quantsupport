@@ -57,12 +57,12 @@ where
                 } else {
                     problem.jacobian(&x)?
                 };
-                return Ok(OptimizerSolution {
+                return Ok(OptimizerSolution::new(
                     x,
-                    f: norm,
-                    status: SolutionStatus::Converged,
-                    jacobian: Some(jacobian),
-                });
+                    norm,
+                    SolutionStatus::Converged,
+                    Some(jacobian),
+                ));
             }
 
             let j = problem.jacobian(&x)?;
@@ -130,12 +130,12 @@ where
 
         let final_norm = Self::norm_inf(&problem.call(&x)?);
         let final_jacobian = problem.jacobian(&x)?;
-        Ok(OptimizerSolution {
+        Ok(OptimizerSolution::new(
             x,
-            f: final_norm,
-            status: SolutionStatus::NotConverged,
-            jacobian: Some(final_jacobian),
-        })
+            final_norm,
+            SolutionStatus::NotConverged,
+            Some(final_jacobian),
+        ))
     }
 
     /// Returns the largest absolute vector component for the solver convergence check.
@@ -185,12 +185,12 @@ mod tests {
         let solver = VectorNewton::<SquareRootProblem>::new(1e-12, 32);
         let solution = solver.solve(&SquareRootProblem { target: 4.0 }, &[1.5])?;
 
-        assert!((solution.x[0] - 2.0).abs() < 1e-10);
-        let jacobian = solution.jacobian.as_ref().ok_or("solver jacobian")?;
+        assert!((solution.x()[0] - 2.0).abs() < 1e-10);
+        let jacobian = solution.jacobian().ok_or("solver jacobian")?;
         assert!((jacobian[0][0] - 4.0).abs() < 1e-8);
 
         let problem = SquareRootProblem { target: 4.0 };
-        let ift = problem.solve_ift(&solution.x, &[1.0])?;
+        let ift = problem.solve_ift(solution.x(), &[1.0])?;
         assert!((ift[0][0] + 0.25).abs() < 1e-8);
         Ok(())
     }

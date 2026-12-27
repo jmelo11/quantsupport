@@ -11,7 +11,7 @@ use crate::{
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -284,7 +284,7 @@ impl Pricer for BlackMCEuropeanOptionPricer {
 
         let mut request = MarketDataRequest::default().with_constructed_elements_request(elements);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -478,6 +478,7 @@ mod tests {
             42,
             Period::new(1, TimeUnit::Years),
             Frequency::Monthly,
+            DayCounter::Actual365,
         )]);
         let simulations = builder.build(&store, &quotes, &fixing_store, Level::Mid)?;
         for (idx, simulation) in simulations {

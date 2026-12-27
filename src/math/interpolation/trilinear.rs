@@ -5,35 +5,48 @@ use super::{bilinear::BilinearValue, extrapolation::ExtrapolationPolicy};
 /// Input point for trilinear interpolation.
 #[derive(Clone)]
 pub struct TrilinearPoint<T: Scalar> {
+    x: f64,
+    y: f64,
+    z: f64,
+    value: T,
+}
+
+impl<T: Scalar> TrilinearPoint<T> {
+    /// Associates an observed value with its interpolation coordinates.
+    #[must_use]
+    pub const fn new(x: f64, y: f64, z: f64, value: T) -> Self {
+        Self { x, y, z, value }
+    }
+
     /// X coordinate.
-    pub x: f64,
+    #[must_use]
+    pub const fn x(&self) -> f64 {
+        self.x
+    }
+
     /// Y coordinate.
-    pub y: f64,
+    #[must_use]
+    pub const fn y(&self) -> f64 {
+        self.y
+    }
+
     /// Z coordinate.
-    pub z: f64,
+    #[must_use]
+    pub const fn z(&self) -> f64 {
+        self.z
+    }
+
     /// Point value.
-    pub value: T,
+    #[must_use]
+    pub const fn value(&self) -> T {
+        self.value
+    }
 }
 
 /// Trilinear interpolation over rectangular or sparse x/y/z slices.
 pub struct TrilinearInterpolator;
 
 impl TrilinearInterpolator {
-    /// Interpolates z within each (x, y) slice, then along y and x without extrapolation.
-    ///
-    /// Exact boundaries and singleton axes are supported. Slices may contain
-    /// different inner coordinates. Returns `None` for out-of-range queries,
-    /// empty grids, duplicate nodes, or non-finite coordinates or values.
-    #[must_use]
-    pub fn interpolate<T: BilinearValue>(
-        x: f64,
-        y: f64,
-        z: f64,
-        points: Vec<TrilinearPoint<T>>,
-    ) -> Option<T> {
-        Self::interpolate_with_extrapolation(x, y, z, points, ExtrapolationPolicy::Reject)
-    }
-
     /// Interpolates with an explicit policy for queries outside each slice.
     ///
     /// `Flat` clamps each axis to its nearest available boundary, treating a
@@ -98,10 +111,22 @@ mod tests {
                 value: Recorded::from(point.value),
             })
             .collect();
-        let plain =
-            TrilinearInterpolator::interpolate(0.5, 0.5, 0.5, points).ok_or("cube center")?;
-        let active = TrilinearInterpolator::interpolate(0.5, 0.5, 0.5, recorded)
-            .ok_or("recorded cube center")?;
+        let plain = TrilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            0.5,
+            0.5,
+            points,
+            ExtrapolationPolicy::Reject,
+        )
+        .ok_or("cube center")?;
+        let active = TrilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            0.5,
+            0.5,
+            recorded,
+            ExtrapolationPolicy::Reject,
+        )
+        .ok_or("recorded cube center")?;
         assert!((plain - 5.5).abs() < 1e-12);
         assert!((active.value() - plain).abs() < 1e-12);
         Ok(())
@@ -109,8 +134,22 @@ mod tests {
 
     #[test]
     fn trilinear_out_of_grid_returns_none() {
-        assert!(TrilinearInterpolator::interpolate(-0.1, 0.5, 0.5, cube_points_f64()).is_none());
-        assert!(TrilinearInterpolator::interpolate(0.5, 0.5, 1.5, cube_points_f64()).is_none());
+        assert!(TrilinearInterpolator::interpolate_with_extrapolation(
+            -0.1,
+            0.5,
+            0.5,
+            cube_points_f64(),
+            ExtrapolationPolicy::Reject
+        )
+        .is_none());
+        assert!(TrilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            0.5,
+            1.5,
+            cube_points_f64(),
+            ExtrapolationPolicy::Reject
+        )
+        .is_none());
     }
 
     #[test]
@@ -132,8 +171,14 @@ mod tests {
         for x in [0.0, 0.25, 1.0] {
             for y in [0.0, 0.5, 1.0] {
                 for z in [0.0, 0.75, 1.0] {
-                    let actual = TrilinearInterpolator::interpolate(x, y, z, points.clone())
-                        .ok_or("closed cube bounds")?;
+                    let actual = TrilinearInterpolator::interpolate_with_extrapolation(
+                        x,
+                        y,
+                        z,
+                        points.clone(),
+                        ExtrapolationPolicy::Reject,
+                    )
+                    .ok_or("closed cube bounds")?;
                     assert!((actual - value(x, y, z)).abs() < 1e-12);
                 }
             }
@@ -155,8 +200,14 @@ mod tests {
             let x = if singleton_axes & 1 == 0 { 0.5 } else { 0.0 };
             let y = if singleton_axes & 2 == 0 { 0.5 } else { 0.0 };
             let z = if singleton_axes & 4 == 0 { 0.5 } else { 0.0 };
-            let actual =
-                TrilinearInterpolator::interpolate(x, y, z, points).ok_or("degenerate cube")?;
+            let actual = TrilinearInterpolator::interpolate_with_extrapolation(
+                x,
+                y,
+                z,
+                points,
+                ExtrapolationPolicy::Reject,
+            )
+            .ok_or("degenerate cube")?;
             assert!((actual - linear_value(x, y, z)).abs() < 1e-12);
         }
         Ok(())
@@ -214,12 +265,24 @@ mod tests {
                 value: 24.0,
             },
         ];
-        let actual = TrilinearInterpolator::interpolate(0.5, 1.5, 1.5, points.clone())
-            .ok_or("ragged cube")?;
+        let actual = TrilinearInterpolator::interpolate_with_extrapolation(
+            0.5,
+            1.5,
+            1.5,
+            points.clone(),
+            ExtrapolationPolicy::Reject,
+        )
+        .ok_or("ragged cube")?;
         assert!((actual - 12.5).abs() < 1e-12);
         for point in &points {
             assert_eq!(
-                TrilinearInterpolator::interpolate(point.x, point.y, point.z, points.clone()),
+                TrilinearInterpolator::interpolate_with_extrapolation(
+                    point.x,
+                    point.y,
+                    point.z,
+                    points.clone(),
+                    ExtrapolationPolicy::Reject
+                ),
                 Some(point.value)
             );
         }

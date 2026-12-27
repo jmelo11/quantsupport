@@ -108,10 +108,10 @@ fn main() -> Result<()> {
     for row in cashflows.rows() {
         println!(
             "{}   {:<22} {:>14.2} {}",
-            row.payment_date,
-            row.kind.as_str(),
-            row.amount,
-            row.currency
+            row.payment_date(),
+            row.kind().as_str(),
+            row.amount(),
+            row.currency()
         );
     }
     Ok(())

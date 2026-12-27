@@ -27,8 +27,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     quotes::quote::{Level, Quote, QuoteDetails, QuoteLevels},
     rates::{
-        compounding::Compounding,
-        interestrate::{InterestRate, RateDefinition},
+        compounding::Compounding, interestrate::RateDefinition,
         yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     },
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
@@ -319,14 +318,7 @@ impl PricingContext {
                 }
                 Recording::reset_derivatives();
                 let factor = curve.discount_factor(date)?;
-                let rate = InterestRate::<Recorded>::implied_rate(
-                    Recorded::one() / factor,
-                    definition.day_counter(),
-                    definition.compounding(),
-                    definition.frequency(),
-                    time,
-                )?
-                .rate();
+                let rate = definition.rate_from_factor(Recorded::one() / factor, time)?;
                 rate.differentiate()?;
                 let mut row = vec![0.0; sources.len()];
                 for (label, pillar) in curve.pillars().unwrap_or_default() {
@@ -517,7 +509,7 @@ impl Pillars<Recorded> for MappedCurve {
             .iter()
             .zip(&self.mapping)
         {
-            native.install_linearization(&self.values, row);
+            native.set_linearization_terms(self.values.iter().copied().zip(row.iter().copied()));
         }
     }
 }

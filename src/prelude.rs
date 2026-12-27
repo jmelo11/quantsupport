@@ -45,7 +45,7 @@ pub use crate::{
             discountrequest::DiscountRequest,
             fixingrequest::FixingRequest,
             forwardraterequest::ForwardRateRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
             marketview::MarketView,
             pathdependentrequest::PathDependentRequest,
@@ -75,7 +75,7 @@ pub use crate::{
     },
     currencies::{currency::Currency, currencydetails::CurrencyDetails},
     indices::{
-        fxpair::FxPair,
+        fxpair::FXPair,
         marketindex::{MarketIndex, MarketIndexDetails},
         quotetype::QuoteType,
         rateindex::{RateIndexDetails, SwapConventions},
@@ -90,7 +90,7 @@ pub use crate::{
             leg::Leg,
             makeleg::{MakeLeg, PaymentStructure, RateType},
         },
-        credit::creditdefaultswap::{CdsTrade, CreditDefaultSwap},
+        credit::creditdefaultswap::{CDSTrade, CreditDefaultSwap},
         credit::makecreditdefaultswap::MakeCreditDefaultSwap,
         equity::{
             equityeuropeanoption::{
@@ -119,10 +119,10 @@ pub use crate::{
             steppedcouponbond::{SteppedCouponBond, SteppedCouponBondTrade},
         },
         fx::{
-            fxeuropeanoption::{FxEuropeanOption, FxEuropeanOptionTrade},
-            fxforward::{FxForward, FxForwardSettlement, FxForwardTrade},
-            makefxeuropeanoption::MakeFxEuropeanOption,
-            makefxforward::MakeFxForward,
+            fxeuropeanoption::{FXEuropeanOption, FXEuropeanOptionTrade},
+            fxforward::{FXForward, FXForwardSettlement, FXForwardTrade},
+            makefxeuropeanoption::MakeFXEuropeanOption,
+            makefxforward::MakeFXForward,
         },
         rates::{
             basisswap::{BasisSwap, BasisSwapTrade},
@@ -145,7 +145,7 @@ pub use crate::{
             makeratefutures::MakeRateFutures,
             makeswap::MakeSwap,
             oisconventions::{
-                OisConventions, OisPillar, OvernightAveraging, OvernightCouponConventions,
+                OISConventions, OISPillar, OvernightAveraging, OvernightCouponConventions,
             },
             overnightindexswap::{OvernightIndexSwap, OvernightIndexSwapTrade},
             ratefutures::{RateFutures, RateFuturesTrade},
@@ -169,8 +169,8 @@ pub use crate::{
             hullwhitemodel::HullWhite,
         },
         lgm::{
-            lgmcomponents::{LgmEquityModel, LgmFxModel, LgmRateModel},
-            lgmmarketmodel::LgmMarketModel,
+            lgmcomponents::{LGMEquityModel, LGMFXModel, LGMRateModel},
+            lgmmarketmodel::LGMMarketModel,
         },
         modelconfiguration::{
             GaussianRateModelParameters, GaussianRateParameterSource, LognormalModelParameters,
@@ -183,7 +183,7 @@ pub use crate::{
     },
     pricers::{
         cashflows::discountedcashflowpricer::DiscountedCashflowPricer,
-        credit::cdspricer::CdsPricer,
+        credit::cdspricer::CDSPricer,
         equity::{
             blackeuropeanoptionpricer::BlackEuropeanOptionPricer,
             blackmceuropeanoptionpricer::BlackMCEuropeanOptionPricer,
@@ -193,7 +193,7 @@ pub use crate::{
             bondpricer::BondPricer, loanpricer::LoanPricer,
             treebasedbondpricer::TreeBasedBondPricer,
         },
-        fx::{fxeuropeanoptionpricer::FxEuropeanOptionPricer, fxforwardpricer::FxForwardPricer},
+        fx::{fxeuropeanoptionpricer::FXEuropeanOptionPricer, fxforwardpricer::FXForwardPricer},
         portfoliopricer::PortfolioPricer,
         rates::{
             closedformblackcapletpricer::ClosedFormBlackCapletPricer,
@@ -204,9 +204,9 @@ pub use crate::{
     },
     quotes::{
         fixingstore::FixingStore,
-        fxstore::{FxRateRecord, FxStore},
+        fxstore::{FXRateRecord, FXStore},
         quote::{
-            BondCalibrationStrategy, FxForwardCalibrationStrategy, Level, Quote, QuoteDetails,
+            BondCalibrationStrategy, FXForwardCalibrationStrategy, Level, Quote, QuoteDetails,
             QuoteInstrument, QuoteLevels,
         },
         quoteselector::QuoteSelector,
@@ -265,7 +265,7 @@ pub use crate::{
         interpolatedvolatilitycube::InterpolatedVolatilityCube,
         interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
         modelcalibration::{CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration},
-        orientedfxvolsurface::OrientedFxVolSurface,
+        orientedfxvolsurface::OrientedFXVolSurface,
         volatilitycube::VolatilityCube,
         volatilitycubebuilder::VolatilityCubeBuilder,
         volatilitycubeconfiguration::VolatilityCubeConfiguration,
@@ -280,21 +280,21 @@ pub use crate::{
     },
     xva::{
         aggregator::{
-            CreditCurveCvaFactory, CvaAggregator, CvaFactory, DvaAggregator, DvaFactory,
-            FundingCurveFvaFactory, FvaAggregator, FvaFactory, XvaAggregator, XvaAggregatorFactory,
+            CVAAggregator, CVAFactory, CreditCurveCVAFactory, DVAAggregator, DVAFactory,
+            FVAAggregator, FVAFactory, FundingCurveFVAFactory, XVAAggregator, XVAAggregatorFactory,
         },
-        contigentclaim::ContingentClaim,
-        csa::CsaTerms,
-        engine::{CdsSpreadSensitivity, FxModelConfig, LgmModelConfig, XvaEngine, XvaEngineConfig},
+        contigentclaim::{ContingentClaim, PartialFixing},
+        csa::CSATerms,
+        engine::{CDSSpreadSensitivity, FXModelConfig, LGMModelConfig, XVAEngine, XVAEngineConfig},
         makecontigentclaim::IntoContingentClaims,
         nettingset::NettingSet,
         visitors::{
             claimcompressionpreprocessor::ClaimCompressionPreprocessor,
             claimpreprocessor::ClaimPreprocessor,
-            exposureevaluator::{ExposureEvaluator, ExposureResult, NpvCube, XvaValue},
+            exposureevaluator::{ExposureEvaluator, ExposureResult, NPVCube, XVAValue},
             fixingpreprocessor::FixingPreprocessor,
-            marketmodel::MarketModel,
-            preprocessorexecutor::PreprocessorExecutor,
+            marketmodel::{MarketModel, SimulationResponse},
+            preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
         },
     },
 };
@@ -310,7 +310,15 @@ pub use crate::pricers::equity::equityforwardpricer::EquityForwardPricer;
 
 // Additional market calendars.
 pub use crate::time::calendars::{
-    australia::Australia, canada::Canada, china::China, denmark::Denmark, newzealand::NewZealand,
-    norway::Norway, southafrica::SouthAfrica, southkorea::SouthKorea, sweden::Sweden,
+    australia::Australia,
+    canada::Canada,
+    chile::{Chile, Market as ChileMarket},
+    china::China,
+    denmark::Denmark,
+    newzealand::NewZealand,
+    norway::Norway,
+    southafrica::SouthAfrica,
+    southkorea::SouthKorea,
+    sweden::Sweden,
     switzerland::Switzerland,
 };

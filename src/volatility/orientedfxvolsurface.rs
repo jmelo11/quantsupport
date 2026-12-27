@@ -35,12 +35,12 @@ use crate::{
 /// When `inverted` is false this behaves as a transparent pass-through.
 /// When `inverted` is true, strikes are reciprocated before querying the
 /// underlying surface.
-pub struct OrientedFxVolSurface<'a> {
+pub struct OrientedFXVolSurface<'a> {
     element: &'a VolatilitySurfaceElement,
     inverted: bool,
 }
 
-impl<'a> OrientedFxVolSurface<'a> {
+impl<'a> OrientedFXVolSurface<'a> {
     /// Creates a new oriented view.
     ///
     /// * `element` — the stored volatility surface element.

@@ -8,7 +8,7 @@ use crate::{
     math::interpolation::interpolator::Interpolator,
     quotes::{
         calibrationinstrument::CalibrationInstrument,
-        quote::{BondCalibrationStrategy, CalibrationInstrumentType, FxForwardCalibrationStrategy},
+        quote::{BondCalibrationStrategy, CalibrationInstrumentType, FXForwardCalibrationStrategy},
     },
     rates::{
         bootstrapping::{bootstrappedcurve::BootstrappedCurve, bootstrapstep::BootstrapStep},
@@ -308,7 +308,7 @@ impl CalibrationInstrumentPricer for BootstrapStepEvaluation<'_> {
                     curve.forward_rate(rf.start_date(), rf.end_date(), rf.rate_definition())?;
                 Ok(implied - rf.implied_rate())
             }
-            CalibrationInstrumentType::FxForward(fxf, strategy) => {
+            CalibrationInstrumentType::FXForward(fxf, strategy) => {
                 let base_ccy = fxf.base_currency();
                 let quote_ccy = fxf.quote_currency();
                 let spot = self.step.fx_spot(base_ccy, quote_ccy)?;
@@ -334,10 +334,10 @@ impl CalibrationInstrumentPricer for BootstrapStepEvaluation<'_> {
                 let implied_fwd = spot * df_base / df_quote;
 
                 match strategy {
-                    FxForwardCalibrationStrategy::AnchorOutrightPrice => {
+                    FXForwardCalibrationStrategy::AnchorOutrightPrice => {
                         Ok(implied_fwd - instrument.quote_value())
                     }
-                    FxForwardCalibrationStrategy::AnchorForwardPoints => {
+                    FXForwardCalibrationStrategy::AnchorForwardPoints => {
                         Ok(implied_fwd - spot - instrument.quote_value())
                     }
                 }
@@ -352,7 +352,7 @@ impl CalibrationInstrumentPricer for BootstrapStepEvaluation<'_> {
     fn sensitivity(&self, instrument: &CalibrationInstrument) -> Result<f64> {
         match instrument.built() {
             CalibrationInstrumentType::FixedRateDeposit(_)
-            | CalibrationInstrumentType::FxForward(_, _) => Ok(-1.0),
+            | CalibrationInstrumentType::FXForward(_, _) => Ok(-1.0),
             CalibrationInstrumentType::FixedRateBond(bond, strategy) => match strategy {
                 BondCalibrationStrategy::AnchorPrice => Ok(-1.0),
                 BondCalibrationStrategy::AnchorYield => {

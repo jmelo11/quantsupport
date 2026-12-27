@@ -1,13 +1,10 @@
 //! Backward Fourier evolution valuation of callable bond trades.
-use super::bondpricer::{
-    bond_market_data_request, contractual_market_request, discounted_value, evaluate_bond,
-    BondPricingEngine, BondState, BondValuation,
-};
+
 use super::{
-    bondevents::BondEventGrid,
+    bondevents::{bond_event_grid, BondEventGrid},
+    bondpricer::{BondPricingEngine, BondState, BondValuation},
     callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
 };
-use crate::instruments::fixedincome::bondterms::BondTerms;
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{
@@ -15,23 +12,19 @@ use crate::{
         evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
+        pricerconfiguration::{FourierGridConfiguration, InstrumentType, PricerImplementation},
         request::{HandleCashflows, Request},
     },
     indices::marketindex::MarketIndex,
-    utils::errors::Result,
-};
-use crate::{
-    core::pricerconfiguration::FourierGridConfiguration,
+    instruments::fixedincome::{bondterms::BondTerms, steppedcouponbond::SteppedCouponBondTrade},
     math::{
         fft::{fft, Complex},
         ifft::ifft,
     },
+    models::hullwhite::parameters::transition_variances,
+    utils::errors::{QSError, Result},
 };
-use crate::{
-    core::pricerconfiguration::PricerImplementation,
-    instruments::fixedincome::steppedcouponbond::SteppedCouponBondTrade,
-    models::hullwhite::parameters::transition_variances, utils::errors::QSError,
-};
+
 /// Prices issuer-call bonds by backward Fourier evolution.
 ///
 /// Enter the option-adjusted spread as an annual decimal. For example,
@@ -43,8 +36,10 @@ pub struct BackwardFourierEvolutionBondPricer {
 impl BackwardFourierEvolutionBondPricer {
     /// Creates an engine that reads quote and settlement terms from each trade.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            discount_policy: None,
+        }
     }
 }
 /// Applies the Gaussian transition semigroup to values on a periodic uniform
@@ -79,7 +74,7 @@ fn gaussian_fourier_evolution<T: Scalar>(
         *coefficient = *coefficient * multiplier;
     }
     ifft(&mut spectrum)?;
-    Ok(spectrum.into_iter().map(|value| value.re).collect())
+    Ok(spectrum.into_iter().map(|value| value.re()).collect())
 }
 
 /// Linearly interpolates a scalar value on an ordered uniform grid, clamping
@@ -185,13 +180,9 @@ pub fn backward_fourier_value<T: Scalar>(
     grid: FourierGridConfiguration,
 ) -> Result<T> {
     grid.validate()?;
-    let time_step =
-        terms.maturity_time
-            / f64::from(u32::try_from(terms.steps).map_err(|_| {
-                QSError::InvalidValueErr("Fourier time-step count exceeds u32".into())
-            })?);
+    let time_step = terms.time_step();
     let decay = (-alpha * time_step).exp();
-    let variances = transition_variances(alpha, sigma_schedule, terms.steps, time_step)?;
+    let variances = transition_variances(alpha, sigma_schedule, terms.steps(), time_step)?;
     let mut state_variance = T::zero();
     let mut maximum_variance = T::zero();
     let mut maximum_innovation = T::zero();
@@ -215,11 +206,11 @@ pub fn backward_fourier_value<T: Scalar>(
         .collect::<Vec<_>>();
     let shifts = fourier_curve_shifts(discount_factor, time_step, alpha, &variances)?;
 
-    let mut values = vec![terms.cashflows[terms.steps]; points];
-    for step in (0..terms.steps).rev() {
+    let mut values = vec![terms.cashflows()[terms.steps()]; points];
+    for step in (0..terms.steps()).rev() {
         let evolved = gaussian_fourier_evolution(&values, variances[step], spacing)?;
-        let event = terms.calls[step];
-        let cashflow = terms.cashflows[step];
+        let event = terms.calls()[step];
+        let cashflow = terms.cashflows()[step];
         let mut previous = Vec::with_capacity(points);
         for state in &states {
             let expectation =
@@ -234,12 +225,8 @@ pub fn backward_fourier_value<T: Scalar>(
 }
 
 impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
-    const INSTRUMENT_TYPE: crate::core::pricerconfiguration::InstrumentType =
-        crate::core::pricerconfiguration::InstrumentType::SteppedCouponBond;
+    const INSTRUMENT_TYPE: InstrumentType = InstrumentType::SteppedCouponBond;
     type Model<T: Scalar> = (Option<CallableBondModel<T>>, FourierGridConfiguration);
-    fn policy(&self) -> Option<&dyn DiscountPolicy> {
-        self.discount_policy.as_deref()
-    }
     fn prepare(
         &self,
         trade: &impl BondTerms<Recorded>,
@@ -247,7 +234,7 @@ impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
         context: &impl MarketDataProvider,
     ) -> Result<(MarketData, Self::Model<f64>)> {
         if trade.call_schedule().is_empty() {
-            let request = contractual_market_request(
+            let request = BondState::contractual_market_request(
                 trade,
                 Some(index),
                 context.evaluation_date(),
@@ -287,17 +274,24 @@ impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
         spread: T,
     ) -> Result<T> {
         if let Some(callable) = &model.0 {
-            let terms = callable.events(valuation)?;
+            let terms = bond_event_grid(
+                valuation.leg(),
+                valuation.units(),
+                valuation.calls(),
+                valuation.cashflows(),
+                valuation.reference_date(),
+                callable.time_grid(),
+            )?;
             backward_fourier_value(
-                |time| valuation.curve.discount_factor_from_time(time),
+                |time| valuation.curve().discount_factor_from_time(time),
                 &terms,
-                callable.parameters.alpha(),
-                callable.parameters.sigma_schedule(),
+                callable.parameters().alpha(),
+                callable.parameters().sigma_schedule(),
                 spread,
                 model.1,
             )
         } else {
-            discounted_value(valuation, spread)
+            valuation.discounted_value(spread)
         }
     }
 }
@@ -312,10 +306,10 @@ impl Pricer for BackwardFourierEvolutionBondPricer {
         requests: &[Request],
         context: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        evaluate_bond(self, trade, requests, context)
+        BondState::evaluate(self, trade, requests, context)
     }
     fn market_data_request(&self, trade: &Self::Item) -> Option<MarketDataRequest> {
-        bond_market_data_request(self.policy(), trade, Self::INSTRUMENT_TYPE)
+        BondState::market_data_request(self, trade)
     }
     fn set_discount_policy(&mut self, policy: Box<Self::Policy>) {
         self.discount_policy = Some(policy);
@@ -328,10 +322,9 @@ impl Pricer for BackwardFourierEvolutionBondPricer {
 /// Shared fixtures for callable-bond Fourier tests.
 #[cfg(test)]
 pub mod test_support {
-    use super::super::bondpricer::test_support::{policy, provider_with_method, TestProvider};
+    use super::super::bondpricer::test_support::{policy, TestProvider};
     use super::BackwardFourierEvolutionBondPricer;
     use crate::prelude::*;
-    use crate::rates::yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure;
 
     /// Creates a Fourier pricer with the test discount policy.
     #[must_use]
@@ -339,15 +332,6 @@ pub mod test_support {
         let mut pricer = BackwardFourierEvolutionBondPricer::new();
         pricer.set_discount_policy(policy());
         pricer
-    }
-
-    /// Creates a market provider with Fourier controls and a benchmark flat curve.
-    #[must_use]
-    pub fn fourier_provider(
-        evaluation_date: Date,
-        steps_per_year: usize,
-    ) -> (TestProvider, FlatForwardTermStructure<f64>) {
-        provider_with_method(evaluation_date, steps_per_year, true)
     }
 
     /// Returns a bond's Fourier value.
@@ -370,13 +354,16 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::super::treebasedbondpricer::test_support::{bond, callable_zero_coupon};
+    use super::super::{
+        bondpricer::test_support::provider_with_method,
+        treebasedbondpricer::test_support::{bond, callable_zero_coupon},
+    };
     use super::test_support::*;
     use crate::{instruments::fixedincome::callschedule::CallScheduleEntry, prelude::*};
 
     #[test]
     fn backward_fourier_zero_coupon_matches_hull_white_bond_option_formula() -> Result<()> {
-        let (provider, curve) = fourier_provider(Date::new(2025, 1, 1), 96);
+        let (provider, curve) = provider_with_method(Date::new(2025, 1, 1), 96, true);
         let (trade, benchmark) = callable_zero_coupon(&curve)?;
         let fourier = fourier_value(&fourier_pricer(), &trade, &provider);
         assert!(
@@ -389,7 +376,7 @@ mod tests {
     #[test]
     fn backward_fourier_oas_sensitivity_is_in_common_table() -> crate::TestResult {
         let evaluation_date = Date::new(2025, 1, 1);
-        let (provider, _) = fourier_provider(evaluation_date, 24);
+        let (provider, _) = provider_with_method(evaluation_date, 24, true);
         let trade = bond(
             evaluation_date,
             Date::new(2028, 1, 1),

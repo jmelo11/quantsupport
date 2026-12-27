@@ -140,7 +140,7 @@ impl TryFrom<String> for Calendar {
                 super::calendars::canada::Market::TSX,
             ))),
             "canada" => Ok(Self::Canada(Canada::default())),
-            "switzerland" => Ok(Self::Switzerland(Switzerland::new())),
+            "switzerland" => Ok(Self::Switzerland(Switzerland::default())),
             "newzealand(wellington)" => Ok(Self::NewZealand(NewZealand::new(
                 super::calendars::newzealand::Market::Wellington,
             ))),
@@ -148,9 +148,9 @@ impl TryFrom<String> for Calendar {
                 super::calendars::newzealand::Market::Auckland,
             ))),
             "newzealand" => Ok(Self::NewZealand(NewZealand::default())),
-            "norway" => Ok(Self::Norway(Norway::new())),
-            "sweden" => Ok(Self::Sweden(Sweden::new())),
-            "denmark" => Ok(Self::Denmark(Denmark::new())),
+            "norway" => Ok(Self::Norway(Norway::default())),
+            "sweden" => Ok(Self::Sweden(Sweden::default())),
+            "denmark" => Ok(Self::Denmark(Denmark::default())),
             "southkorea(settlement)" => Ok(Self::SouthKorea(SouthKorea::new(
                 super::calendars::southkorea::Market::Settlement,
             ))),
@@ -158,14 +158,14 @@ impl TryFrom<String> for Calendar {
                 super::calendars::southkorea::Market::KRX,
             ))),
             "southkorea" => Ok(Self::SouthKorea(SouthKorea::default())),
-            "southafrica" => Ok(Self::SouthAfrica(SouthAfrica::new())),
+            "southafrica" => Ok(Self::SouthAfrica(SouthAfrica::default())),
             "china(sse)" => Ok(Self::China(China::new(
                 super::calendars::china::Market::SSE,
             ))),
             "china(ib)" => Ok(Self::China(China::new(super::calendars::china::Market::IB))),
             "china" => Ok(Self::China(China::default())),
-            "unitedkingdom(settlement)" => Ok(Self::UnitedKingdom(UnitedKingdom::new())),
-            "japan" => Ok(Self::Japan(Japan::new())),
+            "unitedkingdom(settlement)" => Ok(Self::UnitedKingdom(UnitedKingdom::default())),
+            "japan" => Ok(Self::Japan(Japan::default())),
             name if name.starts_with("jointcalendar(") => parse_joint_calendar(name),
             "nullcalendar" => Ok(Self::NullCalendar(NullCalendar::new())),
             "weekendsonly" => Ok(Self::WeekendsOnly(WeekendsOnly::new())),
@@ -178,13 +178,13 @@ impl TryFrom<String> for Calendar {
                 super::calendars::unitedstates::Market::LiborImpact,
             ))),
             "unitedstates(nyse)" => Ok(Self::UnitedStates(UnitedStates::new(
-                super::calendars::unitedstates::Market::Nyse,
+                super::calendars::unitedstates::Market::NYSE,
             ))),
             "unitedstates(governmentbond)" => Ok(Self::UnitedStates(UnitedStates::new(
                 super::calendars::unitedstates::Market::GovernmentBond,
             ))),
             "unitedstates(nerc)" => Ok(Self::UnitedStates(UnitedStates::new(
-                super::calendars::unitedstates::Market::Nerc,
+                super::calendars::unitedstates::Market::NERC,
             ))),
             "unitedstates(federalreserve)" => Ok(Self::UnitedStates(UnitedStates::new(
                 super::calendars::unitedstates::Market::FederalReserve,
@@ -192,6 +192,9 @@ impl TryFrom<String> for Calendar {
             "brazil(settlement)" => Ok(Self::Brazil(Brazil::default())),
             "brazil(exchange)" => Ok(Self::Brazil(Brazil::new(
                 super::calendars::brazil::Market::Exchange,
+            ))),
+            "chile(banking)" => Ok(Self::Chile(Chile::new(
+                super::calendars::chile::Market::Banking,
             ))),
             "chile(sse)" => Ok(Self::Chile(Chile::default())),
             "colombia(bvc)" | "colombia" => Ok(Self::Colombia(Colombia::default())),
@@ -596,7 +599,7 @@ mod test {
         let calendar = Calendar::TARGET(TARGET::new());
         assert_eq!(calendar.impl_name(), "TARGET");
         let calendar = Calendar::UnitedStates(UnitedStates::default());
-        assert_eq!(calendar.impl_name(), "UnitedStates(Sofr)");
+        assert_eq!(calendar.impl_name(), "UnitedStates(SOFR)");
         let calendar = Calendar::Brazil(Brazil::default());
         assert_eq!(calendar.impl_name(), "Brazil(Settlement)");
         let calendar = Calendar::Chile(Chile::default());
@@ -611,21 +614,22 @@ mod test {
             "NullCalendar",
             "WeekendsOnly",
             "TARGET",
-            "UnitedStates(Sofr)",
+            "UnitedStates(SOFR)",
             "UnitedStates(Settlement)",
             "UnitedStates(LiborImpact)",
-            "UnitedStates(Nyse)",
+            "UnitedStates(NYSE)",
             "UnitedStates(GovernmentBond)",
-            "UnitedStates(Nerc)",
+            "UnitedStates(NERC)",
             "UnitedStates(FederalReserve)",
             "Brazil(Settlement)",
             "Brazil(Exchange)",
             "Chile(SSE)",
+            "Chile(Banking)",
             "Colombia(BVC)",
             "Japan",
             "UnitedKingdom(Settlement)",
             "JointCalendar(JoinHolidays,UnitedKingdom(Settlement),Japan)",
-            "JointCalendar(JoinBusinessDays,TARGET,JointCalendar(JoinHolidays,Japan,UnitedStates(Sofr)))",
+            "JointCalendar(JoinBusinessDays,TARGET,JointCalendar(JoinHolidays,Japan,UnitedStates(SOFR)))",
         ] {
             let calendar = Calendar::try_from(name.to_string())?;
             assert_eq!(String::from(calendar.clone()), name);

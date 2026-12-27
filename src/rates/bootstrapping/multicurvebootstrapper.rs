@@ -1,3 +1,7 @@
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
+
+use nalgebra::{linalg::LU, DMatrix, DVector, Dyn};
+
 use crate::{
     ad::{scalar::Scalar, Recorded},
     calibration::{
@@ -16,7 +20,7 @@ use crate::{
         },
     },
     quotes::{
-        calibrationinstrument::CalibrationInstrument, fixingstore::FixingStore, fxstore::FxStore,
+        calibrationinstrument::CalibrationInstrument, fixingstore::FixingStore, fxstore::FXStore,
         quote::Level, quoteselector::QuoteSelector,
     },
     rates::{
@@ -25,10 +29,9 @@ use crate::{
             bootstrapdiscountpolicy::BootstrapDiscountPolicy,
             bootstrappedcurve::BootstrappedCurve,
             bootstrapstep::BootstrapStep,
-            bootstraputils::{
-                dependency_order, require_convergence, CrossCurveDep, CALIBRATION_TOLERANCE,
-            },
+            bootstraputils::{dependency_order, CrossCurveDep},
             curveconfiguration::CurveConfiguration,
+            require_convergence, CALIBRATION_TOLERANCE,
         },
         yieldtermstructure::{
             compositetermstructure::CompositeTermStructure,
@@ -38,8 +41,6 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
-use nalgebra::{linalg::LU, DMatrix, DVector, Dyn};
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Multi-curve bootstrapping engine.
 ///
@@ -76,7 +77,7 @@ use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 pub struct MultiCurveBootstrapper<'a> {
     curve_specs: Vec<CurveConfiguration>,
     discount_policy: BootstrapDiscountPolicy,
-    fx_store: Cow<'a, FxStore>,
+    fx_store: Cow<'a, FXStore>,
     fixing_store: Option<Cow<'a, FixingStore>>,
 }
 
@@ -90,15 +91,15 @@ impl<'a> MultiCurveBootstrapper<'a> {
         Self {
             curve_specs,
             discount_policy,
-            fx_store: Cow::Owned(FxStore::new()),
+            fx_store: Cow::Owned(FXStore::new()),
             fixing_store: None,
         }
     }
 
-    /// Registers an [`FxStore`] for FX spot rates. Required for
+    /// Registers an [`FXStore`] for FX spot rates. Required for
     /// instruments referencing multiple currencies (e.g. cross-currency swaps, FX forwards).
     #[must_use]
-    pub fn with_fx_store(mut self, store: FxStore) -> Self {
+    pub fn with_fx_store(mut self, store: FXStore) -> Self {
         self.fx_store = Cow::Owned(store);
         self
     }
@@ -112,7 +113,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
 
     /// Borrows FX rates and historical observations during construction.
     #[must_use]
-    pub fn with_market_stores(mut self, fx: &'a FxStore, fixings: &'a FixingStore) -> Self {
+    pub fn with_market_stores(mut self, fx: &'a FXStore, fixings: &'a FixingStore) -> Self {
         self.fx_store = Cow::Borrowed(fx);
         self.fixing_store = Some(Cow::Borrowed(fixings));
         self
@@ -336,12 +337,12 @@ impl<'a> MultiCurveBootstrapper<'a> {
 
         let solution = Self::solve_discount_factors(&problem, max_iterations)
             .map_err(|error| error.context(format!("discount curve {target_index}")))?;
-        let converged_x = &solution.x;
+        let converged_x = solution.x();
         let solved_dfs = std::iter::once(1.0)
             .chain(converged_x.iter().copied())
             .collect();
         let jacobian = solution
-            .jacobian
+            .jacobian()
             .ok_or_else(|| QSError::SolverErr("Newton solver did not return a Jacobian".into()))?;
         let quote_sensitivities = Self::compute_quote_sensitivities(&problem, converged_x)?;
         let n = converged_x.len();
@@ -459,12 +460,12 @@ impl<'a> MultiCurveBootstrapper<'a> {
                     |_| Vec::new(),
                     |values| values.iter().map(Scalar::value).collect(),
                 );
-                cross_deps.push(CrossCurveDep {
+                cross_deps.push(CrossCurveDep::new(
                     cross_df_sens,
-                    parent_ift_sens: parent_ift,
+                    parent_ift,
                     parent_quote_values,
-                    parent_pillar_labels: parent_labels,
-                });
+                    parent_labels,
+                ));
             }
         }
         Ok(cross_deps)
@@ -552,13 +553,13 @@ impl<'a> MultiCurveBootstrapper<'a> {
             labels: curve_config.pillar_labels(),
         };
         for dep in cross_deps {
-            let parent_n_quotes = dep.parent_quote_values.len();
-            for (row, cross_row) in sensitivities.matrix.iter_mut().zip(&dep.cross_df_sens) {
+            let parent_n_quotes = dep.parent_quote_values().len();
+            for (row, cross_row) in sensitivities.matrix.iter_mut().zip(dep.cross_df_sens()) {
                 let mut row_ext = Vec::with_capacity(parent_n_quotes);
                 for quote_index in 0..parent_n_quotes {
                     let mut combined = 0.0_f64;
                     for (parent_row, &cross_sensitivity) in
-                        dep.parent_ift_sens.iter().zip(cross_row)
+                        dep.parent_ift_sens().iter().zip(cross_row)
                     {
                         combined = cross_sensitivity.mul_add(parent_row[quote_index], combined);
                     }
@@ -568,10 +569,10 @@ impl<'a> MultiCurveBootstrapper<'a> {
             }
             sensitivities
                 .quotes
-                .extend(dep.parent_quote_values.iter().copied().map(Recorded::new));
+                .extend(dep.parent_quote_values().iter().copied().map(Recorded::new));
             sensitivities
                 .labels
-                .extend(dep.parent_pillar_labels.iter().cloned());
+                .extend(dep.parent_pillar_labels().iter().cloned());
         }
         sensitivities
     }
@@ -682,16 +683,16 @@ fn bumped_residual(
 /// * **Rate futures** → `implied_forward - market_rate`
 /// * **FX forwards** → `implied_FX - market_FX`
 struct BootstrapObjectiveFunc<'a> {
-    pub target_index: MarketIndex,
-    pub reference_date: Date,
-    pub times: Vec<f64>,
-    pub day_counter: DayCounter,
-    pub interpolator: Interpolator,
-    pub instruments: &'a [CalibrationInstrument],
-    pub other_curves: &'a HashMap<MarketIndex, BootstrappedCurve>,
-    pub discount_policy: &'a BootstrapDiscountPolicy,
-    pub fx_store: &'a FxStore,
-    pub fixing_store: Option<&'a FixingStore>,
+    target_index: MarketIndex,
+    reference_date: Date,
+    times: Vec<f64>,
+    day_counter: DayCounter,
+    interpolator: Interpolator,
+    instruments: &'a [CalibrationInstrument],
+    other_curves: &'a HashMap<MarketIndex, BootstrappedCurve>,
+    discount_policy: &'a BootstrapDiscountPolicy,
+    fx_store: &'a FXStore,
+    fixing_store: Option<&'a FixingStore>,
 }
 
 impl BootstrapObjectiveFunc<'_> {
@@ -772,7 +773,7 @@ mod tests {
         indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
         quotes::{
-            fxstore::FxStore,
+            fxstore::FXStore,
             quote::{Level, Quote, QuoteDetails, QuoteLevels},
             quoteselector::QuoteSelector,
         },
@@ -1395,10 +1396,10 @@ mod tests {
         // A EUR/USD forward gives USD per EUR. Inverting the stored spot
         // must leave both the collateral curve and the implied points unchanged.
         let usd_per_eur = 1.0 / 1.08;
-        let mut direct = FxStore::new();
+        let mut direct = FXStore::new();
         direct.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(usd_per_eur));
         direct.add_fx_rate(Currency::CLP, Currency::USD, Recorded::new(1.0 / 900.0));
-        let mut inverse = FxStore::new();
+        let mut inverse = FXStore::new();
         inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(1.08));
 
         for store in [direct, inverse] {

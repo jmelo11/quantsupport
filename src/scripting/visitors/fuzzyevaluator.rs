@@ -15,8 +15,6 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::utils::errors::{QSError, Result};
-
 use std::cell::{Cell, RefCell};
 
 use crate::{
@@ -29,10 +27,11 @@ use crate::{
             },
             traits::NodeConstVisitor,
         },
-        visitors::evaluator::{payment_value, CapturedCashflow, NumericVisitor, Value},
+        visitors::evaluator::{CapturedCashflow, NumericVisitor, Value},
         NumericType,
     },
     time::{date::Date, daycounter::DayCounter},
+    utils::errors::{QSError, Result},
 };
 
 const EPS: f64 = 1.0e-12;
@@ -282,14 +281,14 @@ impl<'a> FuzzyEvaluator<'a> {
     fn comparison_input(&self, node: &Node) -> Result<(NumericType, f64)> {
         if self.auto_scale_comparisons {
             if let Node::Subtract(data) = node {
-                if data.children.len() == 2 {
-                    self.const_visit(&data.children[0])?;
+                if data.operands().len() == 2 {
+                    self.const_visit(&data.operands()[0])?;
                     let left = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
                         QSError::EvaluationErr(
                             "comparison left side produced no numeric value".into(),
                         )
                     })?;
-                    self.const_visit(&data.children[1])?;
+                    self.const_visit(&data.operands()[1])?;
                     let right = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
                         QSError::EvaluationErr(
                             "comparison right side produced no numeric value".into(),
@@ -315,10 +314,6 @@ impl NumericVisitor for FuzzyEvaluator<'_> {
     fn numbers(&self) -> &RefCell<Vec<NumericType>> {
         &self.digit_stack
     }
-
-    fn market(&self) -> Result<&SimulationData> {
-        self.current_market_data()
-    }
 }
 
 impl FuzzyEvaluator<'_> {
@@ -327,8 +322,8 @@ impl FuzzyEvaluator<'_> {
             *self.lhs_variable.borrow_mut() = Some(node.clone());
             return Ok(());
         }
-        let index = data.id.ok_or_else(|| {
-            QSError::ValueNotSetErr(format!("Variable {} not indexed", data.name))
+        let index = data.id().ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", data.name()))
         })?;
         let variables = self.variables.borrow();
         match variables.get(index) {
@@ -339,7 +334,7 @@ impl FuzzyEvaluator<'_> {
             Some(Value::Null) | None => {
                 return Err(QSError::ValueNotSetErr(format!(
                     "Variable {} not initialized",
-                    data.name
+                    data.name()
                 )))
             }
         }
@@ -347,12 +342,12 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_payment(&self, data: &PaysData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
         let amount = self.digit_stack.borrow_mut().pop().ok_or_else(|| {
             QSError::EvaluationErr("payment expression produced no numeric value".to_string())
         })?;
 
-        let payment_date = data.date.or(*self.current_event_date.borrow());
+        let payment_date = data.date().or(*self.current_event_date.borrow());
         if self
             .valuation_date
             .zip(payment_date)
@@ -362,13 +357,13 @@ impl FuzzyEvaluator<'_> {
             return Ok(());
         }
 
-        if self.captured_payment_id == data.id {
+        if self.captured_payment_id == data.id() {
             let weighted_value = *self.branch_weight.borrow() * amount;
             let mut captured = self.captured_payment_value.borrow_mut();
             *captured = Some(captured.map_or(weighted_value, |value| value + weighted_value));
         }
 
-        let value = payment_value(data, amount, self.current_market_data()?)?;
+        let value = Self::payment_value(data, amount, self.current_market_data()?)?;
         if self.capture_cashflows {
             if let Some(date) = payment_date {
                 let weight = *self.branch_weight.borrow();
@@ -376,7 +371,7 @@ impl FuzzyEvaluator<'_> {
                 let discounted: NumericType = weight * value;
                 self.captured_cashflows.borrow_mut().push((
                     date,
-                    data.currency,
+                    data.currency(),
                     undiscounted,
                     discounted,
                 ));
@@ -387,7 +382,7 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_year_fraction(&self, data: &NodeData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
         let basis = self.string_stack.borrow_mut().pop().unwrap();
         let end = self.string_stack.borrow_mut().pop().unwrap();
         let start = self.string_stack.borrow_mut().pop().unwrap();
@@ -413,7 +408,7 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn assignment(&self, data: &NodeData) -> Result<(usize, Value)> {
-        let [target, expression] = data.children.as_slice() else {
+        let [target, expression] = data.operands() else {
             return Err(QSError::EvaluationErr(
                 "Expected assignment target and value".into(),
             ));
@@ -425,8 +420,8 @@ impl FuzzyEvaluator<'_> {
         let Some(Node::Variable(variable)) = self.lhs_variable.borrow_mut().take() else {
             return Err(QSError::EvaluationErr("Invalid assignment target".into()));
         };
-        let index = variable.id.ok_or_else(|| {
-            QSError::ValueNotSetErr(format!("Variable {} not indexed", variable.name))
+        let index = variable.id().ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Variable {} not indexed", variable.name()))
         })?;
         self.const_visit(expression)?;
         Ok((index, self.pop_value()?))
@@ -443,7 +438,7 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_statistic(&self, node: &Node, data: &NodeData) -> Result<()> {
-        self.visit_all(&data.children)?;
+        self.visit_all(data.operands())?;
         let values = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let numbers: Vec<NumericType> = values
             .into_iter()
@@ -478,7 +473,7 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_range(&self, data: &NodeData) -> Result<()> {
-        let (start, end) = self.operands(&data.children)?;
+        let (start, end) = self.operands(data.operands())?;
         let range = (start.value().round() as i64)..=(end.value().round() as i64);
         self.array_stack.borrow_mut().push(
             range
@@ -489,8 +484,8 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_list(&self, data: &NodeData) -> Result<()> {
-        let mut values = Vec::with_capacity(data.children.len());
-        for child in &data.children {
+        let mut values = Vec::with_capacity(data.operands().len());
+        for child in data.operands() {
             self.const_visit(child)?;
             values.push(self.pop_value()?);
         }
@@ -499,8 +494,8 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_index(&self, data: &IndexData) -> Result<()> {
-        self.visit_all(&data.children)?;
-        self.const_visit(&data.index)?;
+        self.visit_all(data.operands())?;
+        self.const_visit(data.index())?;
         let index = self.digit_stack.borrow_mut().pop().unwrap().value().round() as usize;
         let values = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let value = values.get(index).cloned().ok_or_else(|| {
@@ -520,14 +515,14 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_loop(&self, data: &ForEachData) -> Result<()> {
-        self.const_visit(&data.node)?;
+        self.const_visit(data.iterable())?;
         let values = self.array_stack.borrow_mut().pop().unwrap_or_default();
         let id = data
-            .id
+            .id()
             .ok_or_else(|| QSError::ValueNotSetErr("Loop variable not indexed".to_string()))?;
         for value in values {
             self.set_variable(id, value);
-            self.visit_all(&data.children)?;
+            self.visit_all(data.statements())?;
         }
         Ok(())
     }
@@ -546,7 +541,7 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_inequality(&self, data: &CompData) -> Result<()> {
-        let (left, right) = self.operands(&data.children)?;
+        let (left, right) = self.operands(data.operands())?;
         self.boolean_stack
             .borrow_mut()
             .push((right - left).abs() >= f64::EPSILON);
@@ -554,10 +549,10 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_equal(&self, data: &CompData) -> Result<()> {
-        let (difference, width) = self.comparison_input(&data.children[0])?;
+        let (difference, width) = self.comparison_input(&data.operands()[0])?;
 
-        let truth_weight = if data.discrete {
-            self.butterfly_bounds(difference, data.lb, data.rb)
+        let truth_weight = if let Some((lower, upper)) = data.discrete_bounds() {
+            self.butterfly_bounds(difference, lower, upper)
         } else {
             self.butterfly(difference, width)
         };
@@ -566,10 +561,10 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_superior(&self, data: &CompData) -> Result<()> {
-        let (difference, width) = self.comparison_input(&data.children[0])?;
+        let (difference, width) = self.comparison_input(&data.operands()[0])?;
 
-        let truth_weight = if data.discrete {
-            self.call_spread_bounds(difference, data.lb, data.rb)
+        let truth_weight = if let Some((lower, upper)) = data.discrete_bounds() {
+            self.call_spread_bounds(difference, lower, upper)
         } else {
             self.call_spread(difference, width)
         };
@@ -578,11 +573,11 @@ impl FuzzyEvaluator<'_> {
     }
 
     fn evaluate_conditional(&self, data: &IfData) -> Result<()> {
-        self.const_visit(&data.children[0])?;
-        let weight = self.truth_weights.borrow_mut().pop().unwrap();
-        let first_else = data.first_else.unwrap_or(data.children.len());
-        let then_nodes = &data.children[1..first_else];
-        let else_nodes = &data.children[first_else..];
+        let (condition, then_nodes, else_nodes) = data.branches()?;
+        self.const_visit(condition)?;
+        let weight = self.truth_weights.borrow_mut().pop().ok_or_else(|| {
+            QSError::EvaluationErr("Payoff condition did not produce a smoothing weight".into())
+        })?;
         if weight.value() > ONE_MINUS_EPS {
             return self.visit_all(then_nodes);
         }
@@ -593,7 +588,14 @@ impl FuzzyEvaluator<'_> {
         let depth = self.conditional_depth.get();
         let parent_weight = *self.branch_weight.borrow();
         self.conditional_depth.set(depth + 1);
-        let result = self.blend_branches(data, weight, depth, parent_weight);
+        let result = self.blend_branches(
+            then_nodes,
+            else_nodes,
+            data.affected_vars(),
+            weight,
+            depth,
+            parent_weight,
+        );
         self.conditional_depth.set(depth);
         *self.branch_weight.borrow_mut() = parent_weight;
         result
@@ -610,28 +612,29 @@ impl FuzzyEvaluator<'_> {
 
     fn blend_branches(
         &self,
-        data: &IfData,
+        then_nodes: &[Node],
+        else_nodes: &[Node],
+        affected_vars: &[usize],
         weight: NumericType,
         depth: usize,
         parent_weight: NumericType,
     ) -> Result<()> {
-        let first_else = data.first_else.unwrap_or(data.children.len());
         // Do not hold a mutable store borrow across recursive evaluation.
-        for &index in &data.affected_vars {
+        for &index in affected_vars {
             self.original_values.borrow_mut()[depth][index] = self.numeric_variable(index)?;
         }
 
         *self.branch_weight.borrow_mut() = parent_weight * weight;
-        self.visit_all(&data.children[1..first_else])?;
-        for &index in &data.affected_vars {
+        self.visit_all(then_nodes)?;
+        for &index in affected_vars {
             self.then_values.borrow_mut()[depth][index] = self.numeric_variable(index)?;
             self.variables.borrow_mut()[index] =
                 Value::Number(self.original_values.borrow()[depth][index]);
         }
 
         *self.branch_weight.borrow_mut() = parent_weight * (NumericType::one() - weight);
-        self.visit_all(&data.children[first_else..])?;
-        for &index in &data.affected_vars {
+        self.visit_all(else_nodes)?;
+        for &index in affected_vars {
             let then_value = self.then_values.borrow()[depth][index];
             let else_value = self.numeric_variable(index)?;
             self.variables.borrow_mut()[index] =
@@ -646,36 +649,43 @@ impl NodeConstVisitor for FuzzyEvaluator<'_> {
 
     fn const_visit(&self, node: &Node) -> Self::Output {
         match node {
-            Node::Base(data) | Node::UnaryPlus(data) => self.visit_all(&data.children),
+            Node::Base(data) | Node::UnaryPlus(data) => self.visit_all(data.operands()),
             Node::Variable(data) => self.evaluate_variable(node, data),
-            Node::Spot(data) => {
-                self.observe(data.id, "Spot", |market, index| match &data.underlying {
-                    SpotUnderlying::Fx { .. } => market.get_fx(index),
+            Node::Spot(data) => self.observe(data.id(), "Spot", |index| {
+                let market = self.current_market_data()?;
+                match data.underlying() {
+                    SpotUnderlying::FX { .. } => market.get_fx(index),
                     SpotUnderlying::Equity(_) => market.get_spot(index),
-                })
-            }
-            Node::Df(data) => self.observe(data.id, "Df", SimulationData::get_df),
-            Node::RateIndex(data) => self.observe(data.id, "RateIndex", SimulationData::get_fwd),
+                }
+            }),
+            Node::DF(data) => self.observe(data.id(), "Df", |index| {
+                self.current_market_data()?.get_df(index)
+            }),
+            Node::RateIndex(data) => self.observe(data.id(), "RateIndex", |index| {
+                self.current_market_data()?.get_fwd(index)
+            }),
             Node::Pays(data) => self.evaluate_payment(data),
             Node::Constant(data) => {
-                self.digit_stack.borrow_mut().push(data.const_value.into());
+                self.digit_stack
+                    .borrow_mut()
+                    .push(data.const_value().into());
                 Ok(())
             }
             Node::String(value) => {
                 self.string_stack.borrow_mut().push(value.clone());
                 Ok(())
             }
-            Node::Add(data) => self.binary(&data.children, |left, right| left + right),
-            Node::Subtract(data) => self.binary(&data.children, |left, right| left - right),
-            Node::Multiply(data) => self.binary(&data.children, |left, right| left * right),
-            Node::Divide(data) => self.binary(&data.children, |left, right| left / right),
-            Node::Min(data) => self.binary(&data.children, NumericType::min),
-            Node::Max(data) => self.binary(&data.children, NumericType::max),
-            Node::Pow(data) => self.binary(&data.children, NumericType::pow_expr),
-            Node::UnaryMinus(data) => self.unary(&data.children, |value| -value),
-            Node::Exp(data) => self.unary(&data.children, NumericType::exp),
-            Node::Ln(data) => self.unary(&data.children, NumericType::ln),
-            Node::Fif(data) => self.evaluate_fif(&data.children),
+            Node::Add(data) => self.binary(data.operands(), |left, right| left + right),
+            Node::Subtract(data) => self.binary(data.operands(), |left, right| left - right),
+            Node::Multiply(data) => self.binary(data.operands(), |left, right| left * right),
+            Node::Divide(data) => self.binary(data.operands(), |left, right| left / right),
+            Node::Min(data) => self.binary(data.operands(), NumericType::min),
+            Node::Max(data) => self.binary(data.operands(), NumericType::max),
+            Node::Pow(data) => self.binary(data.operands(), NumericType::pow_expr),
+            Node::UnaryMinus(data) => self.unary(data.operands(), |value| -value),
+            Node::Exp(data) => self.unary(data.operands(), NumericType::exp),
+            Node::Ln(data) => self.unary(data.operands(), NumericType::ln),
+            Node::Fif(data) => self.evaluate_fif(data.operands()),
             Node::Cvg(data) => self.evaluate_year_fraction(data),
             Node::Assign(data) => {
                 let (index, value) = self.assignment(data)?;
@@ -699,12 +709,12 @@ impl NodeConstVisitor for FuzzyEvaluator<'_> {
             }
             Node::Equal(data) => self.evaluate_equal(data),
             Node::Superior(data) | Node::SuperiorOrEqual(data) => self.evaluate_superior(data),
-            Node::And(data) => self.combine_weights(&data.children, |left, right| left * right),
+            Node::And(data) => self.combine_weights(data.operands(), |left, right| left * right),
             Node::Or(data) => {
-                self.combine_weights(&data.children, |left, right| left + right - left * right)
+                self.combine_weights(data.operands(), |left, right| left + right - left * right)
             }
             Node::Not(data) => {
-                self.const_visit(&data.children[0])?;
+                self.const_visit(&data.operands()[0])?;
                 let weight = self.truth_weights.borrow_mut().pop().unwrap();
                 let combined: NumericType = NumericType::one() - weight;
                 self.truth_weights.borrow_mut().push(combined);
@@ -823,9 +833,7 @@ mod tests {
                 .with_eps(1.0);
 
         // x is an independent market input; the literal assignment is setup only.
-        if let Node::Base(data) = &mut nodes {
-            data.children.remove(0);
-        }
+        nodes.children_mut().remove(0);
         fuzzy_evaluator.set_variable(0, Value::Number(NumericType::new(0.0)));
         fuzzy_evaluator.const_visit(&nodes).unwrap();
 

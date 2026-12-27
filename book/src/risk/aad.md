@@ -194,7 +194,7 @@ The cost of AD depends on how you use it:
   matching compiled code. This keeps results correct when inputs or branches
   change. For small calculations, recording and compiling can dominate the
   run time.
-- **`XvaEngine::run`** compiles a program for all simulated paths, for
+- **`XVAEngine::run`** compiles a program for all simulated paths, for
   supported workloads. Call `prepare` to pay this cost before `run`. Each run
   then takes the random draws and current model coefficients, computes fresh
   exposures and adjustments, and maps the gradients back to the market labels.

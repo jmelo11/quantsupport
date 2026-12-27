@@ -59,7 +59,7 @@ fn scripted_events() -> Result<EventStream> {
                 forward_2029 = max(min(RateIndex("SOFR", "2028-01-01", "2029-01-01") * act365_to_act360 + 0.005, 0.06), 0.0);
                 coupon_2028 = 80.0 * rate_2028 * accrual_2028;
                 projected_coupon_2029 = 80.0 * forward_2029 * accrual_2029;
-                continuation = coupon_2028 * Df("2028-01-01") + (projected_coupon_2029 + 80.0) * Df("2029-01-01");
+                continuation = coupon_2028 * DF("2028-01-01") + (projected_coupon_2029 + 80.0) * DF("2029-01-01");
                 if continuation > 56.0 {
                     bond pays 56.0;
                     alive = 0;
@@ -89,8 +89,8 @@ fn scripted_value() -> Result<f64> {
     let mut scripted_curve = curve();
     Recording::start();
     scripted_curve.register_pillars();
-    let rate_model = LgmRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &scripted_curve);
-    let mut model = LgmMarketModel::new(
+    let rate_model = LGMRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &scripted_curve);
+    let mut model = LGMMarketModel::new(
         Currency::USD,
         MarketIndex::SOFR,
         reference_date(),
@@ -137,8 +137,8 @@ mod tests {
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Annual)
             .with_coupons(vec![
-                CashflowType::fixed(0.04),
-                CashflowType::floating(MarketIndex::SOFR, 0.005, Some(0.0), Some(0.06)),
+                CashflowType::fixed(0.04, DayCounter::Actual365),
+                CashflowType::floating(MarketIndex::SOFR, 0.005, Some(0.0), Some(0.06))?,
             ])
             .with_notional_percentages(vec![1.0, 0.8])
             .with_call_schedule(vec![CallScheduleEntry::new(Date::new(2027, 1, 1), 70.0)])

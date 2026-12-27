@@ -303,23 +303,23 @@ fn add_cashflows(
     flows: &CashflowsTable,
 ) -> Result<()> {
     for flow in flows.rows() {
-        let currency = flow.currency;
+        let currency = flow.currency();
         let sums = rows
-            .entry((flow.payment_date, currency.to_string()))
+            .entry((flow.payment_date(), currency.to_string()))
             .or_insert_with(|| CashflowSums {
                 currency,
                 interest: CompensatedSum::default(),
                 capital: CompensatedSum::default(),
                 other: CompensatedSum::default(),
             });
-        let sum = match flow.kind {
+        let sum = match flow.kind() {
             CashflowKind::FixedRateCoupon
             | CashflowKind::FloatingRateCoupon
             | CashflowKind::OptionEmbeddedCoupon => &mut sums.interest,
             CashflowKind::Redemption | CashflowKind::Disbursement => &mut sums.capital,
             CashflowKind::ConstantAmount => &mut sums.other,
         };
-        sum.add(flow.amount)?;
+        sum.add(flow.amount())?;
     }
     Ok(())
 }

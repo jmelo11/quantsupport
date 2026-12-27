@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::{
     ad::Recorded,
     core::{
@@ -13,25 +11,12 @@ use crate::{
         pillars::Pillars,
     },
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
-    quotes::fxstore::FxStore,
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
+    quotes::fxstore::FXStore,
     time::date::Date,
     utils::errors::{QSError, Result},
-    volatility::orientedfxvolsurface::OrientedFxVolSurface,
+    volatility::orientedfxvolsurface::OrientedFXVolSurface,
 };
-
-/// Registers market inputs in a deterministic order for compatible native code reuse.
-fn register_in_order<T>(
-    elements: &HashMap<MarketIndex, T>,
-    register: impl Fn(&T) -> Result<()>,
-) -> Result<()> {
-    let mut ordered: Vec<_> = elements.iter().collect();
-    ordered.sort_by_cached_key(|(index, _)| index.to_string());
-    for (_, element) in ordered {
-        register(element)?;
-    }
-    Ok(())
-}
 
 /// The [`PricerState`] trait defines the interface for accessing
 /// market data responses, derived elements and finxing values during the
@@ -114,12 +99,12 @@ pub trait PricerState {
         self.get_market_data_reponse()
             .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available.".into()))?
             .fx_store()
-            .ok_or_else(|| QSError::NotFoundErr("FxStore not available.".into()))?
+            .ok_or_else(|| QSError::NotFoundErr("FX spot rates unavailable.".into()))?
             .get_fx_rate(base, quote)
     }
 
     /// Retrieves the exchange-rate store from the market data, if available.
-    fn get_fx_store(&self) -> Option<&FxStore> {
+    fn get_fx_store(&self) -> Option<&FXStore> {
         self.get_market_data_reponse().and_then(|md| md.fx_store())
     }
 
@@ -177,13 +162,13 @@ pub trait PricerState {
     }
 
     /// Retrieves an FX volatility surface for the given pair, returning an
-    /// [`OrientedFxVolSurface`] that transparently handles parity inversion.
+    /// [`OrientedFXVolSurface`] that transparently handles parity inversion.
     ///
     /// ## Errors
     ///
     /// Returns an error if the market data response is not available or if no
     /// volatility surface is found for either orientation of the pair.
-    fn get_fx_volatility_surface(&self, pair: &FxPair) -> Result<OrientedFxVolSurface<'_>> {
+    fn get_fx_volatility_surface(&self, pair: &FXPair) -> Result<OrientedFXVolSurface<'_>> {
         self.get_market_data_reponse()
             .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available.".into()))?
             .constructed_elements()
@@ -246,23 +231,7 @@ pub trait PricerState {
     /// is still borrowed, including through another handle to the same market.
     fn register_pillars(&mut self) -> Result<()> {
         if let Some(md_response) = self.get_market_data_reponse_mut() {
-            let elements = md_response.constructed_elements();
-            register_in_order(
-                elements.discount_curves(),
-                DiscountCurveElement::try_register_pillars,
-            )?;
-            register_in_order(
-                elements.dividend_curves(),
-                DividendCurveElement::try_register_pillars,
-            )?;
-            register_in_order(
-                elements.credit_curves(),
-                CreditCurveElement::try_register_pillars,
-            )?;
-            register_in_order(
-                elements.volatility_surfaces(),
-                VolatilitySurfaceElement::try_register_pillars,
-            )?;
+            md_response.constructed_elements().register_pillars()?;
             // Register FX spot inputs after the ordered market pillars.
             if let Some(fx_store) = md_response.fx_store_mut() {
                 fx_store.register_pillars();

@@ -18,7 +18,7 @@ pub enum QSError {
     },
     /// An operating-system I/O operation failed.
     #[error("I/O error: {0}")]
-    IoErr(#[from] std::io::Error),
+    IOErr(#[from] std::io::Error),
     /// Error indicating that a requested resource was not found.
     #[error("Not found error: {0}")]
     NotFoundErr(String),
@@ -112,7 +112,7 @@ impl QSError {
         }
         kinds! {
             Self::InvalidTypeErr { .. } => ("invalid_type", "InvalidTypeErr"),
-            Self::IoErr(_) => ("io", "IoErr"),
+            Self::IOErr(_) => ("io", "IoErr"),
             Self::NotFoundErr(_) => ("not_found", "NotFoundErr"),
             Self::DateParsingErr(_) => ("date_parsing", "DateParsingErr"),
             Self::PeriodParsingErr(_) => ("period_parsing", "PeriodParsingErr"),
@@ -225,7 +225,7 @@ mod tests {
                 "DeserializationErr",
             ),
             (
-                QSError::IoErr(std::io::Error::new(
+                QSError::IOErr(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     "quotes.json",
                 )),

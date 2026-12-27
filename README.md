@@ -182,7 +182,7 @@ Market data lives in three stores:
 
 - `QuoteStore` holds instrument quotes.
 - `FixingStore` holds historical index fixings.
-- `FxStore` holds spot FX rates.
+- `FXStore` holds spot FX rates.
 
 Dates, calendars, schedules, day counts, compounding, currencies, and indices
 define how to read those values and how to generate product cashflows.

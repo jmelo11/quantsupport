@@ -88,28 +88,85 @@ impl std::fmt::Display for CashflowKind {
 /// table. Iterating rows does not allocate or clone coupon metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct CashflowRow<'a> {
+    coupon_details: Option<&'a CouponDetails>,
+    payment_date: Date,
+    kind: &'a CashflowKind,
+    amount: f64,
+    fixing: Option<f64>,
+    fixing_date: Option<Date>,
+    accrual_period: f64,
+    currency: Currency,
+    floorlet_strike: Option<f64>,
+    caplet_strike: Option<f64>,
+    leg_index: usize,
+}
+
+impl<'a> CashflowRow<'a> {
     /// Contractual coupon terms, when available.
-    pub coupon_details: Option<&'a CouponDetails>,
+    #[must_use]
+    pub const fn coupon_details(&self) -> Option<&'a CouponDetails> {
+        self.coupon_details
+    }
+
     /// Actual payment date.
-    pub payment_date: Date,
+    #[must_use]
+    pub const fn payment_date(&self) -> Date {
+        self.payment_date
+    }
+
     /// Economic cashflow kind.
-    pub kind: &'a CashflowKind,
+    #[must_use]
+    pub const fn kind(&self) -> &'a CashflowKind {
+        self.kind
+    }
+
     /// Signed, undiscounted payment in the cashflow's currency.
-    pub amount: f64,
+    #[must_use]
+    pub const fn amount(&self) -> f64 {
+        self.amount
+    }
+
     /// Resolved floating coupon rate, in decimal units, when applicable.
-    pub fixing: Option<f64>,
+    #[must_use]
+    pub const fn fixing(&self) -> Option<f64> {
+        self.fixing
+    }
+
     /// Contractual term-rate observation date, when applicable.
-    pub fixing_date: Option<Date>,
+    #[must_use]
+    pub const fn fixing_date(&self) -> Option<Date> {
+        self.fixing_date
+    }
+
     /// Coupon year fraction, or zero for non-accruing cashflows.
-    pub accrual_period: f64,
+    #[must_use]
+    pub const fn accrual_period(&self) -> f64 {
+        self.accrual_period
+    }
+
     /// Original payment currency.
-    pub currency: Currency,
+    #[must_use]
+    pub const fn currency(&self) -> Currency {
+        self.currency
+    }
+
     /// Embedded floorlet strike, when present.
-    pub floorlet_strike: Option<f64>,
+    #[must_use]
+    pub const fn floorlet_strike(&self) -> Option<f64> {
+        self.floorlet_strike
+    }
+
     /// Embedded caplet strike, when present.
-    pub caplet_strike: Option<f64>,
+    #[must_use]
+    pub const fn caplet_strike(&self) -> Option<f64> {
+        self.caplet_strike
+    }
+
     /// Zero-based leg index within the reporting instrument.
-    pub leg_index: usize,
+    #[must_use]
+    pub const fn leg_index(&self) -> usize {
+        self.leg_index
+    }
 }
 
 /// Column-oriented, undiscounted cashflow report.

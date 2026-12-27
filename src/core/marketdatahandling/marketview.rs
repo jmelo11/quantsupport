@@ -1,4 +1,4 @@
-//! Borrowed market inputs with independent constructed objects for a scenario.
+//! Revaluation under market shocks using the base market's quotes and fixings.
 
 use std::{
     cell::RefCell,
@@ -38,8 +38,9 @@ use crate::{
     },
 };
 
-// Every input replacement or explicit base-cache reset gets a fresh identity.
-// Holding the token keeps it unique without retaining the market itself.
+/// Identifies the base market and sequence of shocks used to calibrate a scenario.
+/// A change to the base quotes or a fresh calibration invalidates the previous
+/// scenario curves, even when the shocks themselves stay the same.
 #[derive(Default)]
 enum CacheOwner {
     #[default]
@@ -51,6 +52,8 @@ enum CacheOwner {
     },
 }
 
+/// Curves, volatility markets and simulations available for a valuation.
+/// The dependency maps identify which markets need recalibration after a shock.
 #[derive(Default)]
 struct CachedMarket {
     owner: CacheOwner,
@@ -61,15 +64,19 @@ struct CachedMarket {
     affected_cubes: HashMap<MarketIndex, bool>,
 }
 
-/// Cache owned by one market view. Clones refer to the same constructed objects.
+/// Stores calibrated curves, volatility markets and simulations for reuse
+/// across valuations with the same market inputs.
 ///
-/// Reusable scenario caches are checked against the base market and ordered shocks
-/// on each request. Clones may be shared by interleaved views.
+/// Clones share the stored markets. Before reusing a scenario calibration,
+/// the cache checks that both the base market and the order of the shocks match.
 #[derive(Clone, Default)]
 pub struct MarketCache(Rc<RefCell<CachedMarket>>);
 
 impl MarketCache {
-    pub(crate) fn for_context() -> Self {
+    /// Creates an empty cache reserved for the unshocked market of a pricing context.
+    /// Use [`Self::default`] for a cache shared by scenario views.
+    #[must_use]
+    pub fn for_context() -> Self {
         Self(Rc::new(RefCell::new(CachedMarket {
             owner: CacheOwner::Base(Rc::new(())),
             ..CachedMarket::default()
@@ -109,14 +116,13 @@ impl MarketCache {
         };
     }
 
-    /// Number of discount curves currently materialized in this owner-local cache.
-    /// This read does not request or construct any market dependencies.
+    /// Counts the discount curves available for pricing without further calibration.
     #[must_use]
     pub fn discount_curve_count(&self) -> usize {
         self.0.borrow().elements.discount_curves().len()
     }
 
-    /// Releases all constructed objects and calibration snapshots in this cache.
+    /// Discards calibrated curves, volatility surfaces and simulated paths before the next valuation.
     pub fn clear(&self) {
         let owner = self.replacement_owner();
         *self.0.borrow_mut() = CachedMarket {
@@ -125,7 +131,7 @@ impl MarketCache {
         };
     }
 
-    /// Replaces the cache with constructed objects and curve calibration snapshots.
+    /// Stores the market and its curve calibrations for valuations on the same inputs.
     ///
     /// Supplied curves and volatility markets are marked as unaffected by shocks.
     /// The caller must ensure they match the view's base inputs and scenario.
@@ -164,11 +170,11 @@ impl MarketCache {
     }
 }
 
-/// A market-data provider borrowing a base context and owning a scenario cache.
+/// Supplies the market data needed to reprice trades under a specified scenario.
 ///
-/// Quotes and historical fixings remain in the base context. Construction follows
-/// the pricer's market-data request and the dependencies of its requested objects.
-/// Unchanged curves reuse calibration results through independent AD wrappers.
+/// For example, a swap rate shock can require recalibrating the projection
+/// curve while leaving the discount curve unchanged. The view reuses unaffected
+/// calibrations and keeps scenario sensitivities separate from base-market risk.
 pub struct MarketView<'a> {
     base: &'a PricingContext,
     scenario: Scenario,
@@ -188,7 +194,7 @@ impl<'a> MarketView<'a> {
         self.base
     }
 
-    /// Creates a view with an empty construction cache.
+    /// Selects a market scenario and calibrates the required curves on the first pricing request.
     ///
     /// This constructor does not validate the scenario. Prefer
     /// [`Scenario::apply`] when shocks must be checked against the base inputs.
@@ -201,7 +207,7 @@ impl<'a> MarketView<'a> {
         }
     }
 
-    /// Reuses constructed objects while the base inputs and ordered shocks match.
+    /// Reuses the calibrated curves and volatility surfaces for the same base market and ordered shocks.
     ///
     /// Switching inputs or shocks rebuilds on the next request. A context-owned
     /// cache is only used for its own unshocked market. Other views stay independent.
@@ -217,10 +223,14 @@ impl<'a> MarketView<'a> {
         self
     }
 
-    /// Creates a lazy, unshocked view using the context's shared request cache.
+    /// Prices on the unshocked market, reusing curves calibrated by the context.
     #[must_use]
     pub fn base(context: &'a PricingContext) -> Self {
-        Self::new(context, Scenario::default()).with_cache(context.request_cache().clone())
+        Self {
+            base: context,
+            scenario: Scenario::default(),
+            cache: context.request_cache().clone(),
+        }
     }
 
     /// Checks whether the active scenario affects any of the supplied quote identifiers.
@@ -532,7 +542,7 @@ impl<'a> MarketView<'a> {
             ModelConfiguration::HullWhite {
                 parameter_source, ..
             }
-            | ModelConfiguration::Lgm {
+            | ModelConfiguration::LGM {
                 parameter_source, ..
             } => match parameter_source {
                 ParameterSource::Calibrated(configuration) => Some(configuration),

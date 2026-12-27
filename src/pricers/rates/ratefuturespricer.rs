@@ -82,20 +82,19 @@ impl HandleValue<RateFuturesTrade, RateFuturesState> for RateFuturesPricer {
         Recording::checkpoint();
         state.register_pillars()?;
 
-        let inst = trade.instrument();
-        let contract_rate = inst.rate_definition();
-        let quote: Recorded = {
+        let contract = trade.instrument();
+        let start = contract.start_date();
+        let end = contract.end_date();
+        let factor = {
             let curve = state
-                .get_discount_curve_element(&inst.market_index())?
+                .get_discount_curve_element(&contract.market_index())?
                 .curve();
-            let forward = contract_rate.forward_from_discounts(
-                inst.start_date(),
-                inst.end_date(),
-                curve.discount_factor(inst.start_date())?,
-                curve.discount_factor(inst.end_date())?,
-            )?;
-            Recorded::new(100.0) - forward * 100.0
+            curve.discount_factor(start)? / curve.discount_factor(end)?
         };
+        let definition = contract.rate_definition();
+        let years = definition.day_counter().year_fraction(start, end);
+        let forward = definition.rate_from_factor(factor, years)?;
+        let quote = Recorded::new(100.0) - forward * 100.0;
         state.value = Some(quote);
 
         Recording::stop();

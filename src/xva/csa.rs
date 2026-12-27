@@ -1,6 +1,6 @@
 //! Collateral and funding terms for each netting agreement.
 //!
-//! The [Credit Support Annex (CSA) terms](crate::xva::csa::CsaTerms) specify
+//! The [Credit Support Annex (CSA) terms](crate::xva::csa::CSATerms) specify
 //! the collateral currency, remuneration index and margin rules. The same
 //! JSON configuration holds the credit and funding assumptions for CVA and FVA.
 
@@ -15,10 +15,29 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// Per-client CSA and credit configuration.
+/// Collateral, credit and funding terms for one bilateral netting agreement.
 ///
-/// Defines the collateral treatment (discounting) and the credit/funding
-/// parameters of a single netting agreement:
+/// The Credit Support Annex (CSA) sets the collateral currency and remuneration
+/// index used for discounting. When variation margin is enabled, the engine
+/// applies the agreed thresholds and minimum transfer amount to each simulated
+/// path before calculating credit and funding valuation adjustments (CVA and FVA).
+///
+/// In this USD agreement, each party may leave USD 100,000 unsecured. A change
+/// of USD 10,000 or more in the required collateral balance triggers a transfer.
+/// The flat annual credit and funding spreads are 100 and 50 basis points.
+///
+/// ```
+/// use quantsupport::prelude::*;
+///
+/// let terms = CSATerms::new(MarketIndex::SOFR, Currency::USD, 0.01, 0.4)
+///     .with_funding_spread(0.005)
+///     .with_variation_margin(true)
+///     .with_margin_amounts(100_000.0, 100_000.0, 10_000.0);
+/// terms.validate()?;
+/// # Ok::<(), QSError>(())
+/// ```
+///
+/// The same terms can be loaded from JSON.
 ///
 /// ```json
 /// {
@@ -27,82 +46,208 @@ use crate::{
 ///     "credit_spread": 0.01,
 ///     "recovery": 0.4,
 ///     "funding_spread": 0.005,
-///     "credit_index": {"Credit": "CORPORATE-A"}
+///     "variation_margin": true,
+///     "counterparty_threshold": 100000,
+///     "own_threshold": 100000,
+///     "minimum_transfer_amount": 10000
 /// }
 /// ```
 ///
-/// Instead of the flat `funding_spread`, FVA can be driven by a term
-/// structure of spreads (`funding_spread_curve`) or by a bootstrapped
-/// funding curve (`funding_index`):
-///
-/// ```json
-/// {
-///     "funding_spread_curve": {
-///         "reference_date": "2026-09-07",
-///         "dates": ["2026-09-07", "2030-09-07"],
-///         "rates": [0.004, 0.006],
-///         "rate_definition": { "day_counter": "Actual365", "compounding": "Continuous", "frequency": "Annual" },
-///         "interpolator": "Linear",
-///         "enable_extrapolation": true
-///     }
-/// }
-/// ```
+/// Set `credit_index` to use a calibrated survival curve. For funding, use
+/// `funding_index` for the forward spread of a funding curve over the system
+/// curve. An optional `funding_spread_curve` supplies the full dated spread
+/// by itself or adds a premium to that forward spread when both are supplied.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CsaTerms {
-    /// Remuneration index of the posted collateral. Trades in other
-    /// currencies are discounted with a collateral-adjusted curve.
-    pub collateral_index: MarketIndex,
-    /// Currency of the posted collateral.
-    pub collateral_currency: Currency,
-    /// Enables variation-margin calls at every simulation date. Defaults to
-    /// false, preserving uncollateralized XVA for existing configurations.
+pub struct CSATerms {
+    collateral_index: MarketIndex,
+    collateral_currency: Currency,
     #[serde(default)]
-    pub variation_margin: bool,
-    /// Unsecured positive exposure allowed before the counterparty posts
-    /// collateral, measured in collateral currency.
+    variation_margin: bool,
     #[serde(default)]
-    pub counterparty_threshold: f64,
-    /// Unsecured negative exposure allowed before we post collateral,
-    /// measured in collateral currency.
+    counterparty_threshold: f64,
     #[serde(default)]
-    pub own_threshold: f64,
-    /// Minimum absolute change in collateral balance triggering a transfer,
-    /// measured in collateral currency. Equality triggers a transfer.
+    own_threshold: f64,
     #[serde(default)]
-    pub minimum_transfer_amount: f64,
-    /// Counterparty credit spread used for CVA when no bootstrapped credit
-    /// curve is assigned (see [`Self::credit_index`]). This is an annual
-    /// decimal spread; flat hazard is `credit_spread / (1 - recovery)`.
-    pub credit_spread: f64,
-    /// Counterparty recovery fraction used for CVA, e.g. `0.4` for 40%.
-    pub recovery: f64,
-    /// Annual decimal flat funding spread used for signed-NPV FVA. Ignored when
-    /// [`Self::funding_spread_curve`] or [`Self::funding_index`] is set.
+    minimum_transfer_amount: f64,
+    credit_spread: f64,
+    recovery: f64,
     #[serde(default)]
-    pub funding_spread: f64,
-    /// Explicit term structure of funding spreads used for FVA. Takes
-    /// precedence over the flat [`Self::funding_spread`]. When
-    /// [`Self::funding_index`] is also set, this curve is applied as an
-    /// additive overlay on top of the curve-implied basis (i.e. it is a
-    /// spread over the funding curve).
+    funding_spread: f64,
     #[serde(default)]
-    pub funding_spread_curve: Option<ZeroRateTermStructure>,
-    /// Bootstrapped funding discount curve. When set, the FVA funding spreads
-    /// are derived as the forward spreads of this curve over the engine's
-    /// system (base) curve at the simulation dates, plus any
-    /// [`Self::funding_spread_curve`] overlay. Takes precedence over the
-    /// flat [`Self::funding_spread`].
+    funding_spread_curve: Option<ZeroRateTermStructure>,
     #[serde(default)]
-    pub funding_index: Option<MarketIndex>,
-    /// Counterparty credit curve used for CVA and survival sensitivities.
-    ///
-    /// Use [`crate::xva::engine::XvaEngine::run_with_cs01`] to request CDS
-    /// par-spread sensitivities as well.
+    funding_index: Option<MarketIndex>,
     #[serde(default)]
-    pub credit_index: Option<MarketIndex>,
+    credit_index: Option<MarketIndex>,
 }
 
-impl CsaTerms {
+impl CSATerms {
+    /// Sets the collateral remuneration index and currency, the annual decimal
+    /// credit spread and the fraction recovered on counterparty default.
+    /// Variation margin is disabled and the funding spread is zero by default.
+    #[must_use]
+    pub const fn new(
+        collateral_index: MarketIndex,
+        collateral_currency: Currency,
+        credit_spread: f64,
+        recovery: f64,
+    ) -> Self {
+        Self {
+            collateral_index,
+            collateral_currency,
+            variation_margin: false,
+            counterparty_threshold: 0.0,
+            own_threshold: 0.0,
+            minimum_transfer_amount: 0.0,
+            credit_spread,
+            recovery,
+            funding_spread: 0.0,
+            funding_spread_curve: None,
+            funding_index: None,
+            credit_index: None,
+        }
+    }
+
+    /// Enables or disables margin calls on every simulation date, keeping the agreed amounts.
+    #[must_use]
+    pub const fn with_variation_margin(mut self, enabled: bool) -> Self {
+        self.variation_margin = enabled;
+        self
+    }
+
+    /// Sets both unsecured thresholds and the minimum transfer in collateral currency.
+    /// All three amounts must be finite and non-negative, even when calls are disabled.
+    #[must_use]
+    pub const fn with_margin_amounts(
+        mut self,
+        counterparty_threshold: f64,
+        own_threshold: f64,
+        minimum_transfer_amount: f64,
+    ) -> Self {
+        self.counterparty_threshold = counterparty_threshold;
+        self.own_threshold = own_threshold;
+        self.minimum_transfer_amount = minimum_transfer_amount;
+        self
+    }
+
+    /// Selects the counterparty survival curve for CVA and credit sensitivities.
+    #[must_use]
+    pub fn with_credit_index(mut self, index: MarketIndex) -> Self {
+        self.credit_index = Some(index);
+        self
+    }
+
+    /// Sets the annual decimal funding spread used when no funding curves are specified.
+    #[must_use]
+    pub const fn with_funding_spread(mut self, spread: f64) -> Self {
+        self.funding_spread = spread;
+        self
+    }
+
+    /// Selects the funding curve whose forward rates are compared with the system curve.
+    #[must_use]
+    pub fn with_funding_index(mut self, index: MarketIndex) -> Self {
+        self.funding_index = Some(index);
+        self
+    }
+
+    /// Sets annual decimal spreads by date. With a funding index, these spreads
+    /// are added to the funding curve's forward spreads over the system curve.
+    #[must_use]
+    pub fn with_funding_spread_curve(mut self, curve: ZeroRateTermStructure) -> Self {
+        self.funding_spread_curve = Some(curve);
+        self
+    }
+
+    /// Interest rate index that remunerates posted collateral.
+    #[must_use]
+    pub const fn collateral_index(&self) -> &MarketIndex {
+        &self.collateral_index
+    }
+
+    /// Currency in which collateral balances and margin calls are measured.
+    #[must_use]
+    pub const fn collateral_currency(&self) -> Currency {
+        self.collateral_currency
+    }
+
+    /// Whether the parties exchange variation margin on simulation dates.
+    #[must_use]
+    pub const fn variation_margin(&self) -> bool {
+        self.variation_margin
+    }
+
+    /// Positive exposure allowed before the counterparty posts collateral.
+    #[must_use]
+    pub const fn counterparty_threshold(&self) -> f64 {
+        self.counterparty_threshold
+    }
+
+    /// Absolute negative exposure allowed before we post collateral.
+    #[must_use]
+    pub const fn own_threshold(&self) -> f64 {
+        self.own_threshold
+    }
+
+    /// A transfer occurs when the absolute balance change reaches this amount.
+    #[must_use]
+    pub const fn minimum_transfer_amount(&self) -> f64 {
+        self.minimum_transfer_amount
+    }
+
+    /// Annual decimal credit spread used without a survival curve. The flat
+    /// default intensity is `credit_spread / (1 - recovery)`.
+    #[must_use]
+    pub const fn credit_spread(&self) -> f64 {
+        self.credit_spread
+    }
+
+    /// Fraction of exposure recovered upon counterparty default.
+    #[must_use]
+    pub const fn recovery(&self) -> f64 {
+        self.recovery
+    }
+
+    /// Counterparty survival curve used for CVA, when configured.
+    #[must_use]
+    pub const fn credit_index(&self) -> Option<&MarketIndex> {
+        self.credit_index.as_ref()
+    }
+
+    /// Annual decimal spread used for FVA when no funding curves are configured.
+    #[must_use]
+    pub const fn funding_spread(&self) -> f64 {
+        self.funding_spread
+    }
+
+    /// Funding curve used to calculate forward spreads over the system curve.
+    #[must_use]
+    pub const fn funding_index(&self) -> Option<&MarketIndex> {
+        self.funding_index.as_ref()
+    }
+
+    /// Dated funding spreads, measured over the funding index if one is selected.
+    #[must_use]
+    pub const fn funding_spread_curve(&self) -> Option<&ZeroRateTermStructure> {
+        self.funding_spread_curve.as_ref()
+    }
+
+    /// Opens a zero-balance account for one simulated path when margin calls are enabled.
+    ///
+    /// # Errors
+    /// Returns an error if an enabled agreement has invalid margin amounts.
+    pub fn margin_account<T: Scalar>(&self) -> Result<Option<VariationMarginAccount<T>>> {
+        if !self.variation_margin {
+            return Ok(None);
+        }
+        let account = VariationMarginAccount::new(
+            self.counterparty_threshold,
+            self.own_threshold,
+            self.minimum_transfer_amount,
+        )?;
+        Ok(Some(account))
+    }
+
     /// Validates that variation-margin amounts are finite and non-negative,
     /// including when variation margin is disabled.
     ///
@@ -123,7 +268,11 @@ impl CsaTerms {
     }
 }
 
-/// Tracks accrued collateral and applies threshold and minimum-transfer rules.
+/// Signed variation margin for one path and netting set, in collateral currency.
+///
+/// A positive balance is collateral received from the counterparty. A negative
+/// balance is collateral posted to the counterparty. Each call accrues the
+/// previous balance before applying the bilateral transfer rules.
 pub struct VariationMarginAccount<T: Scalar> {
     balance: T,
     counterparty_threshold: f64,
@@ -154,7 +303,11 @@ impl<T: Scalar> VariationMarginAccount<T> {
         })
     }
 
-    /// Accrues the retained balance, settles any margin call and returns unsecured exposure.
+    /// Accrues the previous balance by the gross interest factor and settles the call.
+    ///
+    /// Both the input exposure and the returned unsecured exposure are in
+    /// collateral currency. A positive exposure is a receivable. A transfer
+    /// equal to the minimum transfer amount settles in full.
     pub fn exposure_after_call(&mut self, exposure: T, accrual_factor: T) -> T {
         self.balance = self.balance.mul_val(accrual_factor);
         let positive = T::scalar(self.counterparty_threshold);
@@ -196,7 +349,55 @@ fn validate_margin_parameters(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::error::Error;
+
+    use super::{CSATerms, VariationMarginAccount};
+    use crate::{
+        ad::{scalar::Scalar, Recorded, Recording, RecordingScope},
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        math::interpolation::interpolator::Interpolator,
+        rates::{
+            interestrate::RateDefinition,
+            yieldtermstructure::zeroratetermstructure::ZeroRateTermStructure,
+        },
+        time::date::Date,
+        utils::errors::{QSError, Result},
+    };
+
+    #[test]
+    fn agreement_preserves_margin_and_curve_choices_in_json(
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let reference = Date::new(2026, 9, 7);
+        let spreads = ZeroRateTermStructure::new(
+            reference,
+            vec![reference, Date::new(2030, 9, 7)],
+            vec![0.004, 0.006],
+            RateDefinition::default(),
+            Interpolator::Linear,
+            true,
+        )?;
+        let credit = MarketIndex::Credit("CORPORATE-A".into());
+        let terms = CSATerms::new(MarketIndex::SOFR, Currency::USD, 0.01, 0.4)
+            .with_credit_index(credit)
+            .with_funding_index(MarketIndex::TermSOFR3m)
+            .with_funding_spread_curve(spreads)
+            .with_margin_amounts(10.0, 20.0, 5.0);
+        assert!(terms.margin_account::<f64>()?.is_none());
+        let json = serde_json::to_value(terms.with_variation_margin(true))?;
+        assert_eq!(json["credit_index"]["Credit"], "CORPORATE-A");
+        assert_eq!(json["funding_index"], "TermSOFR3m");
+        assert_eq!(json["funding_spread_curve"]["rates"][1], 0.006);
+        let agreement: CSATerms = serde_json::from_value(json)?;
+        assert_eq!(agreement.discount_policy().base_currency(), Currency::USD);
+        let mut margin = agreement
+            .margin_account::<f64>()?
+            .ok_or("missing margin account")?;
+        assert_eq!(margin.exposure_after_call(14.0, 1.0), 14.0);
+        assert_eq!(margin.exposure_after_call(15.0, 1.0), 10.0);
+        assert_eq!(margin.exposure_after_call(-25.0, 1.0), -20.0);
+        Ok(())
+    }
 
     #[test]
     fn variation_margin_thresholds_and_transfer_changes() -> Result<()> {
@@ -230,21 +431,19 @@ mod tests {
 
     #[test]
     fn legacy_serde_disables_variation_margin() -> Result<()> {
-        let terms: CsaTerms = serde_json::from_str(
+        let terms: CSATerms = serde_json::from_str(
             r#"{"collateral_index":"SOFR","collateral_currency":"USD","credit_spread":0.01,"recovery":0.4}"#,
         )
         .map_err(|error| QSError::InvalidValueErr(error.to_string()))?;
-        assert!(!terms.variation_margin);
-        assert_eq!(terms.counterparty_threshold, 0.0);
-        assert_eq!(terms.own_threshold, 0.0);
-        assert_eq!(terms.minimum_transfer_amount, 0.0);
+        assert!(!terms.variation_margin());
+        assert_eq!(terms.counterparty_threshold(), 0.0);
+        assert_eq!(terms.own_threshold(), 0.0);
+        assert_eq!(terms.minimum_transfer_amount(), 0.0);
         terms.validate()
     }
 
     #[test]
     fn retained_margin_sensitivities_include_accrual_and_both_exposures() -> Result<()> {
-        use crate::ad::{Recorded, Recording, RecordingScope};
-
         let exposure_after_accrual = |discount: f64| -> Result<f64> {
             let mut account = VariationMarginAccount::<f64>::new(10.0, 20.0, 5.0)?;
             account.exposure_after_call(100.0, 1.0);

@@ -322,8 +322,8 @@ mod tests {
             CompiledFunction::trace(&[1.0, 1.0], |x| vec![x[0] * x[0] - 4.0, x[1] * x[1] - 9.0])
                 .map_err(|error| QSError::SolverErr(error.to_string()))?;
         let solution = VectorNewton::new(1e-12, 30).solve(&function, &[1.0, 1.0])?;
-        assert!((solution.x[0] - 2.0).abs() < 1e-10);
-        assert!((solution.x[1] - 3.0).abs() < 1e-10);
+        assert!((solution.x()[0] - 2.0).abs() < 1e-10);
+        assert!((solution.x()[1] - 3.0).abs() < 1e-10);
         Ok(())
     }
 

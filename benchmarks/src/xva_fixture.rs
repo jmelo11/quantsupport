@@ -4,12 +4,12 @@ use std::io::BufReader;
 use std::path::Path;
 
 #[derive(serde::Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
-struct JsonCreditCurveSpecs {
+struct JSONCreditCurveSpecs {
     credit_curve_specs: Vec<CreditCurveConfiguration>,
 }
 
@@ -55,7 +55,7 @@ pub fn load_curve_specs(path: &Path) -> Result<Vec<CurveConfiguration>> {
     let file =
         File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
     let reader = BufReader::new(file);
-    let json: JsonCurveSpecs =
+    let json: JSONCurveSpecs =
         serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
     json.curve_specs
         .into_iter()
@@ -76,7 +76,7 @@ pub fn load_credit_curve_specs(path: &Path) -> Result<Vec<CreditCurveConfigurati
     let file =
         File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
     let reader = BufReader::new(file);
-    let json: JsonCreditCurveSpecs =
+    let json: JSONCreditCurveSpecs =
         serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
     Ok(json.credit_curve_specs)
 }
@@ -142,7 +142,7 @@ mod tests {
             panic!("expected one counterparty credit curve");
         };
         let market = load_quotes(&data.join("quotes.json"))?;
-        let csa: CsaTerms = serde_json::from_reader(File::open(data.join("csa_terms.json"))?)?;
+        let csa: CSATerms = serde_json::from_reader(File::open(data.join("csa_terms.json"))?)?;
         assert_eq!(
             credit.market_index(),
             &MarketIndex::Credit("CORPORATE-A".into())
@@ -151,9 +151,9 @@ mod tests {
         assert_eq!(credit.discount_index(), &MarketIndex::SOFR);
         assert_eq!(credit.recovery(), 0.4);
         assert!(!credit.enable_extrapolation());
-        assert_eq!(csa.credit_index.as_ref(), Some(credit.market_index()));
-        assert_eq!(csa.recovery, credit.recovery());
-        assert_eq!(csa.collateral_currency, credit.currency());
+        assert_eq!(csa.credit_index(), Some(credit.market_index()));
+        assert_eq!(csa.recovery(), credit.recovery());
+        assert_eq!(csa.collateral_currency(), credit.currency());
 
         assert_eq!(credit.quotes().len(), 4);
         for (identifier, years) in credit.quotes().iter().zip([1, 3, 5, 10]) {
@@ -161,7 +161,7 @@ mod tests {
             let quote = market
                 .quote(identifier)
                 .unwrap_or_else(|| panic!("missing CDS pillar {identifier}"));
-            assert_eq!(*quote.details().instrument(), QuoteInstrument::Cds);
+            assert_eq!(*quote.details().instrument(), QuoteInstrument::CDS);
             assert_eq!(quote.details().market_index(), Some(credit.market_index()));
             assert_eq!(quote.details().currency(), Some(credit.currency()));
             let spread = quote.levels().value(Level::Mid)?;
@@ -176,21 +176,21 @@ mod tests {
     #[test]
     fn benchmark_margin_and_funding_terms_are_valid_on_the_market_date() -> FixtureResult {
         let data = data_dir();
-        let mut csa: CsaTerms = serde_json::from_reader(File::open(data.join("csa_terms.json"))?)?;
+        let csa: CSATerms = serde_json::from_reader(File::open(data.join("csa_terms.json"))?)?;
         csa.validate()?;
-        assert!(csa.variation_margin);
-        assert_eq!(csa.counterparty_threshold, 100_000.0);
-        assert_eq!(csa.own_threshold, 100_000.0);
-        assert_eq!(csa.minimum_transfer_amount, 10_000.0);
+        assert!(csa.variation_margin());
+        assert_eq!(csa.counterparty_threshold(), 100_000.0);
+        assert_eq!(csa.own_threshold(), 100_000.0);
+        assert_eq!(csa.minimum_transfer_amount(), 10_000.0);
         // The benchmark also prices the same portfolio without variation margin.
-        csa.variation_margin = false;
+        let csa = csa.with_variation_margin(false);
         csa.validate()?;
 
         let reference = load_quotes(&data.join("quotes.json"))?.reference_date();
-        assert_eq!(csa.funding_index, Some(MarketIndex::TermSOFR3m));
+        assert_eq!(csa.funding_index(), Some(&MarketIndex::TermSOFR3m));
         let funding = csa
-            .funding_spread_curve
-            .expect("benchmark funding spread curve");
+            .funding_spread_curve()
+            .ok_or("missing benchmark funding spread curve")?;
         assert_eq!(funding.rates(), &[0.004, 0.005, 0.006]);
         assert_eq!(funding.reference_date(), reference);
         assert!((funding.zero_rate(reference)? - 0.004).abs() < 1e-12);

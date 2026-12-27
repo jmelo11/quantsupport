@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn quarterly_cap_and_floor_match_sums_of_hull_white_bond_options() -> crate::TestResult {
         let engine = ClosedFormHullWhiteCapPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
-        let market = flat_market(SIMPLE_RATE);
+        let market = flat_market(SIMPLE_RATE, DayCounter::Actual360);
         let curve = FlatForwardTermStructure::new(today(), SIMPLE_RATE, RateDefinition::default());
         let model = HullWhite::new(MEAN_REVERSION, &curve);
         let index_day_counter = DayCounter::Actual360;
@@ -141,6 +141,8 @@ mod tests {
     fn quarterly_cap_curve_risk_matches_central_difference() -> Result<()> {
         let engine = ClosedFormHullWhiteCapPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
         let trade = quarterly_strip(CapFloorType::Cap, Strike::Absolute(0.05));
-        check_curve_risk(&engine, &trade, flat_market)
+        check_curve_risk(&engine, &trade, |rate| {
+            flat_market(rate, DayCounter::Actual360)
+        })
     }
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 
 use crate::currencies::currency::Currency;
-use crate::indices::fxpair::FxPair;
+use crate::indices::fxpair::FXPair;
 use crate::indices::rateindex::RateIndexDetails;
 use crate::indices::{
     quotetype::QuoteType,
@@ -14,8 +14,8 @@ use crate::indices::{
         corra::CORRAIndex,
         destr::DESTRIndex,
         estr::ESTRIndex,
-        euribor::Euribor1wIndex,
-        euribor::{Euribor12mIndex, Euribor1mIndex, Euribor3mIndex, Euribor6mIndex},
+        euribor::EURIBOR1wIndex,
+        euribor::{EURIBOR12mIndex, EURIBOR1mIndex, EURIBOR3mIndex, EURIBOR6mIndex},
         fedfunds::FedFundsIndex,
         ibr::IBRIndex,
         icp::ICPIndex,
@@ -34,7 +34,7 @@ use crate::indices::{
         },
         sonia::SONIAIndex,
         swestr::SWESTRIndex,
-        tibor::{Tibor3mIndex, Tibor6mIndex},
+        tibor::{TIBOR3mIndex, TIBOR6mIndex},
         tonar::TONARIndex,
         zaronia::ZARONIAIndex,
     },
@@ -173,9 +173,10 @@ pub enum MarketIndex {
     Equity(String),
     /// FX spot pair. Encodes a directed foreign-exchange pair.
     ///
-    /// For example `FxPair(FxPair::new(EUR, USD))` represents the EUR/USD spot.
+    /// For example `FXPair(FXPair::new(EUR, USD))` represents the EUR/USD spot.
     /// Its string form is `FX:EURUSD`.
-    FxPair(FxPair),
+    #[serde(rename = "FxPair", alias = "FXPair")]
+    FXPair(FXPair),
     /// Collateral discount curve for cashflows in `ccy` posted under `collateral_ccy`.
     ///
     /// For example `Collateral(CLP, USD)` represents the CLP discount curve
@@ -260,7 +261,7 @@ impl Display for MarketIndex {
             Self::IBR => write!(f, "IBR"),
             Self::VIX => write!(f, "VIX"),
             Self::Equity(name) => write!(f, "EQ:{name}"),
-            Self::FxPair(pair) => write!(f, "FX:{pair}"),
+            Self::FXPair(pair) => write!(f, "FX:{pair}"),
             Self::Collateral(ccy, coll) => write!(f, "COLL:{ccy}/{coll}"),
             Self::Credit(entity) => write!(f, "CREDIT:{entity}"),
             Self::Other(s) => write!(f, "OTHER:{s}"),
@@ -364,7 +365,7 @@ impl MarketIndex {
                 if payload.len() != 6 || !payload.bytes().all(|c| c.is_ascii_uppercase()) {
                     return Err(invalid());
                 }
-                payload.parse().map(Self::FxPair).map_err(|_| invalid())
+                payload.parse().map(Self::FXPair).map_err(|_| invalid())
             }
             "COLL" => {
                 let (currency, collateral) = payload.split_once('/').ok_or_else(invalid)?;
@@ -431,7 +432,7 @@ impl MarketIndex {
             Self::SHIBOR3m => Ok(Box::new(SHIBOR3mIndex)),
             Self::SHIBOR6m => Ok(Box::new(SHIBOR6mIndex)),
             Self::SHIBOR12m => Ok(Box::new(SHIBOR12mIndex)),
-            Self::EURIBOR1w => Ok(Box::new(Euribor1wIndex)),
+            Self::EURIBOR1w => Ok(Box::new(EURIBOR1wIndex)),
 
             Self::SOFR => Ok(Box::new(SOFRIndex)),
             Self::SOFRCompounded => Ok(Box::new(SOFRCompoundedIndex)),
@@ -440,14 +441,14 @@ impl MarketIndex {
             Self::TermSOFR6m => Ok(Box::new(TermSOFR6mIndex)),
             Self::TermSOFR12m => Ok(Box::new(TermSOFR12mIndex)),
             Self::ESTR => Ok(Box::new(ESTRIndex)),
-            Self::EURIBOR1m => Ok(Box::new(Euribor1mIndex)),
-            Self::EURIBOR3m => Ok(Box::new(Euribor3mIndex)),
-            Self::EURIBOR6m => Ok(Box::new(Euribor6mIndex)),
-            Self::EURIBOR12m => Ok(Box::new(Euribor12mIndex)),
+            Self::EURIBOR1m => Ok(Box::new(EURIBOR1mIndex)),
+            Self::EURIBOR3m => Ok(Box::new(EURIBOR3mIndex)),
+            Self::EURIBOR6m => Ok(Box::new(EURIBOR6mIndex)),
+            Self::EURIBOR12m => Ok(Box::new(EURIBOR12mIndex)),
             Self::SONIA => Ok(Box::new(SONIAIndex)),
             Self::TONAR => Ok(Box::new(TONARIndex)),
-            Self::TIBOR3m => Ok(Box::new(Tibor3mIndex)),
-            Self::TIBOR6m => Ok(Box::new(Tibor6mIndex)),
+            Self::TIBOR3m => Ok(Box::new(TIBOR3mIndex)),
+            Self::TIBOR6m => Ok(Box::new(TIBOR6mIndex)),
             Self::SARON => Ok(Box::new(SARONIndex)),
             Self::CORRA => Ok(Box::new(CORRAIndex)),
             Self::AONIA => Ok(Box::new(AONIAIndex)),
@@ -493,7 +494,7 @@ impl MarketIndex {
             Self::SHIBOR3m => Ok(Box::new(SHIBOR3mIndex)),
             Self::SHIBOR6m => Ok(Box::new(SHIBOR6mIndex)),
             Self::SHIBOR12m => Ok(Box::new(SHIBOR12mIndex)),
-            Self::EURIBOR1w => Ok(Box::new(Euribor1wIndex)),
+            Self::EURIBOR1w => Ok(Box::new(EURIBOR1wIndex)),
 
             Self::SOFR => Ok(Box::new(SOFRIndex)),
             Self::SOFRCompounded => Ok(Box::new(SOFRCompoundedIndex)),
@@ -502,14 +503,14 @@ impl MarketIndex {
             Self::TermSOFR6m => Ok(Box::new(TermSOFR6mIndex)),
             Self::TermSOFR12m => Ok(Box::new(TermSOFR12mIndex)),
             Self::ESTR => Ok(Box::new(ESTRIndex)),
-            Self::EURIBOR1m => Ok(Box::new(Euribor1mIndex)),
-            Self::EURIBOR3m => Ok(Box::new(Euribor3mIndex)),
-            Self::EURIBOR6m => Ok(Box::new(Euribor6mIndex)),
-            Self::EURIBOR12m => Ok(Box::new(Euribor12mIndex)),
+            Self::EURIBOR1m => Ok(Box::new(EURIBOR1mIndex)),
+            Self::EURIBOR3m => Ok(Box::new(EURIBOR3mIndex)),
+            Self::EURIBOR6m => Ok(Box::new(EURIBOR6mIndex)),
+            Self::EURIBOR12m => Ok(Box::new(EURIBOR12mIndex)),
             Self::SONIA => Ok(Box::new(SONIAIndex)),
             Self::TONAR => Ok(Box::new(TONARIndex)),
-            Self::TIBOR3m => Ok(Box::new(Tibor3mIndex)),
-            Self::TIBOR6m => Ok(Box::new(Tibor6mIndex)),
+            Self::TIBOR3m => Ok(Box::new(TIBOR3mIndex)),
+            Self::TIBOR6m => Ok(Box::new(TIBOR6mIndex)),
             Self::SARON => Ok(Box::new(SARONIndex)),
             Self::CORRA => Ok(Box::new(CORRAIndex)),
             Self::AONIA => Ok(Box::new(AONIAIndex)),
@@ -633,7 +634,7 @@ mod tests {
             ("FX:EURUSD", Currency::EUR, Currency::USD),
             ("FX:USDEUR", Currency::USD, Currency::EUR),
         ] {
-            let index = MarketIndex::FxPair(FxPair::new(base, quote)?);
+            let index = MarketIndex::FXPair(FXPair::new(base, quote)?);
             assert_eq!(label.parse::<MarketIndex>()?, index);
             assert_eq!(index.to_string(), label);
             assert_eq!(index.to_string().parse::<MarketIndex>()?, index);

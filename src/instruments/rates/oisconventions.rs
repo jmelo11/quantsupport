@@ -23,7 +23,7 @@ pub enum OvernightAveraging {
 
 /// Date used as an OIS calibration node.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub enum OisPillar {
+pub enum OISPillar {
     /// Last payment or final projected overnight value date, whichever is later.
     #[default]
     LastRelevantDate,
@@ -50,12 +50,6 @@ pub struct OvernightCouponConventions {
 }
 
 impl OvernightCouponConventions {
-    /// Creates standard daily-compounded overnight conventions.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns the averaging method.
     #[must_use]
     pub const fn averaging(&self) -> OvernightAveraging {
@@ -129,7 +123,7 @@ impl OvernightCouponConventions {
 /// These presets are not a substitute for a vendor's curve specification.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct OisConventions {
+pub struct OISConventions {
     /// Business days from valuation to spot.
     settlement_days: i32,
     /// Business days from accrual end to payment.
@@ -169,10 +163,10 @@ pub struct OisConventions {
     /// Daily observation and averaging rules.
     overnight: OvernightCouponConventions,
     /// Calibration node choice.
-    pillar: OisPillar,
+    pillar: OISPillar,
 }
 
-impl Default for OisConventions {
+impl Default for OISConventions {
     fn default() -> Self {
         Self {
             settlement_days: 2,
@@ -194,12 +188,12 @@ impl Default for OisConventions {
             first_coupon_date: None,
             next_to_last_coupon_date: None,
             overnight: OvernightCouponConventions::default(),
-            pillar: OisPillar::LastRelevantDate,
+            pillar: OISPillar::LastRelevantDate,
         }
     }
 }
 
-impl OisConventions {
+impl OISConventions {
     /// Applies the trailing positional fields of an OIS quote identifier.
     ///
     /// # Errors
@@ -286,9 +280,9 @@ impl OisConventions {
                     value.to_ascii_lowercase().parse().map_err(|_| invalid())?,
                 )),
                 22 => self.with_pillar(match value.to_ascii_lowercase().as_str() {
-                    "lastrelevantdate" => OisPillar::LastRelevantDate,
-                    "maturitydate" => OisPillar::MaturityDate,
-                    _ => OisPillar::CustomDate(Date::from_str(
+                    "lastrelevantdate" => OISPillar::LastRelevantDate,
+                    "maturitydate" => OISPillar::MaturityDate,
+                    _ => OISPillar::CustomDate(Date::from_str(
                         value
                             .to_ascii_lowercase()
                             .strip_prefix("customdate(")
@@ -302,12 +296,6 @@ impl OisConventions {
             };
         }
         Ok(self)
-    }
-
-    /// Creates OIS conventions with two settlement days and zero payment lag.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Returns the settlement lag in business days.
@@ -559,13 +547,13 @@ impl OisConventions {
 
     /// Returns the calibration pillar choice.
     #[must_use]
-    pub const fn pillar(&self) -> OisPillar {
+    pub const fn pillar(&self) -> OISPillar {
         self.pillar
     }
 
     /// Sets the calibration pillar choice.
     #[must_use]
-    pub const fn with_pillar(mut self, pillar: OisPillar) -> Self {
+    pub const fn with_pillar(mut self, pillar: OISPillar) -> Self {
         self.pillar = pillar;
         self
     }
@@ -596,7 +584,7 @@ mod tests {
 
     #[test]
     fn ois_convention_accessors_preserve_overrides_and_serde() -> crate::TestResult {
-        let overnight = OvernightCouponConventions::new()
+        let overnight = OvernightCouponConventions::default()
             .with_averaging(OvernightAveraging::Simple)
             .with_lookback_days(2)
             .with_lockout_days(1)
@@ -612,7 +600,7 @@ mod tests {
         let first = Date::new(2027, 1, 4);
         let penultimate = Date::new(2028, 1, 4);
         let forward = Period::new(1, TimeUnit::Months);
-        let conventions = OisConventions::new()
+        let conventions = OISConventions::default()
             .with_settlement_days(0)
             .with_payment_lag(2)
             .with_settlement_calendar(calendar.clone())
@@ -631,7 +619,7 @@ mod tests {
             .with_first_coupon_date(first)
             .with_next_to_last_coupon_date(penultimate)
             .with_overnight(overnight.clone())
-            .with_pillar(OisPillar::CustomDate(penultimate));
+            .with_pillar(OISPillar::CustomDate(penultimate));
         assert_eq!(conventions.settlement_days(), 0);
         assert_eq!(conventions.payment_lag(), 2);
         assert!(conventions.settlement_calendar().is_some());
@@ -659,32 +647,32 @@ mod tests {
         assert_eq!(conventions.first_coupon_date(), Some(first));
         assert_eq!(conventions.next_to_last_coupon_date(), Some(penultimate));
         assert_eq!(conventions.overnight(), &overnight);
-        assert!(matches!(conventions.pillar(), OisPillar::CustomDate(date) if date == penultimate));
+        assert!(matches!(conventions.pillar(), OISPillar::CustomDate(date) if date == penultimate));
 
         let serialized = serde_json::to_value(&conventions)?;
-        let restored: OisConventions = serde_json::from_value(serialized.clone())?;
+        let restored: OISConventions = serde_json::from_value(serialized.clone())?;
         assert_eq!(serde_json::to_value(restored)?, serialized);
         Ok(())
     }
 
     #[test]
     fn ois_convention_constructors_preserve_defaults() {
-        let overnight = OvernightCouponConventions::new();
+        let overnight = OvernightCouponConventions::default();
         assert_eq!(overnight, OvernightCouponConventions::default());
-        let conventions = OisConventions::new();
+        let conventions = OISConventions::default();
         assert_eq!(conventions.settlement_days(), 2);
         assert_eq!(conventions.payment_lag(), 0);
         assert!(conventions.settlement_calendar().is_none());
         assert!(conventions.fixed_day_counter().is_none());
         assert!(conventions.end_of_month().is_none());
         assert_eq!(conventions.overnight(), &overnight);
-        assert!(matches!(conventions.pillar(), OisPillar::LastRelevantDate));
+        assert!(matches!(conventions.pillar(), OISPillar::LastRelevantDate));
         assert_eq!(
-            OisConventions::for_index(&MarketIndex::SOFR).payment_lag(),
+            OISConventions::for_index(&MarketIndex::SOFR).payment_lag(),
             2
         );
         assert_eq!(
-            OisConventions::for_index(&MarketIndex::SONIA).settlement_days(),
+            OISConventions::for_index(&MarketIndex::SONIA).settlement_days(),
             0
         );
     }

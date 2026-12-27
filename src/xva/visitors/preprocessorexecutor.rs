@@ -10,16 +10,16 @@
 //! records the starting index of each claim's responses. The evaluator uses
 //! these indices to find the required market data on each path.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Display};
 
 use crate::{
     core::marketdatahandling::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
-        fxrequest::FxRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
+        fxrequest::FXRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
     },
     time::date::Date,
     utils::errors::Result,
-    xva::{claimevaluationstrategy::ClaimEvaluationStrategy, nettingset::NettingSet},
+    xva::nettingset::NettingSet,
 };
 
 use super::{
@@ -36,20 +36,90 @@ use super::{
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub struct SimulationRequest {
     /// Exclusive cutoff: inactive on and after this date.
-    pub expiration_date: Option<Date>,
+    expiration_date: Option<Date>,
     /// Discount factor request.
-    pub discount_request: Option<DiscountRequest>,
+    discount_request: Option<DiscountRequest>,
     /// Forward rate request.
-    pub forward_rate_request: Option<ForwardRateRequest>,
+    forward_rate_request: Option<ForwardRateRequest>,
     /// FX rate request.
-    pub fx_request: Option<FxRequest>,
+    fx_request: Option<FXRequest>,
     /// Spot observation request.
-    pub spot_request: Option<SpotRequest>,
+    spot_request: Option<SpotRequest>,
     /// Path-dependent observation request.
-    pub path_dependent_request: Option<PathDependentRequest>,
+    path_dependent_request: Option<PathDependentRequest>,
 }
 
 impl SimulationRequest {
+    /// Sets the first inactive simulation date. With `None` the request stays active.
+    pub const fn set_expiration_date(&mut self, expiration_date: Option<Date>) {
+        self.expiration_date = expiration_date;
+    }
+
+    /// Requests the discount factor for a payment date.
+    #[must_use]
+    pub fn with_discount_request(mut self, request: DiscountRequest) -> Self {
+        self.discount_request = Some(request);
+        self
+    }
+
+    /// Returns the discount request, if specified.
+    #[must_use]
+    pub const fn discount_request(&self) -> Option<&DiscountRequest> {
+        self.discount_request.as_ref()
+    }
+
+    /// Requests the forward rate for a fixing and accrual period.
+    #[must_use]
+    pub fn with_forward_rate_request(mut self, request: ForwardRateRequest) -> Self {
+        self.forward_rate_request = Some(request);
+        self
+    }
+
+    /// Returns the forward-rate request, if specified.
+    #[must_use]
+    pub const fn forward_rate_request(&self) -> Option<&ForwardRateRequest> {
+        self.forward_rate_request.as_ref()
+    }
+
+    /// Requests the currency conversion for a payment.
+    #[must_use]
+    pub const fn with_fx_request(mut self, request: FXRequest) -> Self {
+        self.fx_request = Some(request);
+        self
+    }
+
+    /// Returns the FX request, if specified.
+    #[must_use]
+    pub const fn fx_request(&self) -> Option<&FXRequest> {
+        self.fx_request.as_ref()
+    }
+
+    /// Requests the spot value on an observation date.
+    #[must_use]
+    pub fn with_spot_request(mut self, request: SpotRequest) -> Self {
+        self.spot_request = Some(request);
+        self
+    }
+
+    /// Returns the spot request, if specified.
+    #[must_use]
+    pub const fn spot_request(&self) -> Option<&SpotRequest> {
+        self.spot_request.as_ref()
+    }
+
+    /// Requests the observation over a sequence of dates.
+    #[must_use]
+    pub fn with_path_dependent_request(mut self, request: PathDependentRequest) -> Self {
+        self.path_dependent_request = Some(request);
+        self
+    }
+
+    /// Returns the path-dependent request, if specified.
+    #[must_use]
+    pub const fn path_dependent_request(&self) -> Option<&PathDependentRequest> {
+        self.path_dependent_request.as_ref()
+    }
+
     /// Returns whether the request is needed at `evaluation_date`.
     #[must_use]
     pub fn is_active_on(&self, evaluation_date: Date) -> bool {
@@ -70,16 +140,11 @@ impl SimulationRequest {
 ///    [`DiscountPolicy`](crate::core::collateral::DiscountPolicy).
 /// 4. Shares identical complete request blocks and assigns their flat-vector
 ///    indices, locating the corresponding [`SimulationResponse`](super::marketmodel::SimulationResponse).
+#[derive(Default)]
 pub struct PreprocessorExecutor {
     requests: Vec<SimulationRequest>,
     preprocessors: Vec<Box<dyn ClaimPreprocessor>>,
     compress: bool,
-}
-
-impl Default for PreprocessorExecutor {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl PreprocessorExecutor {
@@ -133,15 +198,23 @@ impl PreprocessorExecutor {
         &mut self,
         netting_sets: impl IntoIterator<Item = &'a mut NettingSet>,
     ) -> Result<()> {
-        self.visit_named(netting_sets.into_iter().enumerate())
+        self.requests.clear();
+        self.requests = self.prepare_requests(netting_sets.into_iter().enumerate())?;
+        Ok(())
     }
 
-    /// Uses the engine's netting set identifiers in preparation errors.
-    pub(crate) fn visit_named<'a, Id: std::fmt::Display>(
-        &mut self,
+    /// Prepares named netting sets in place and returns their shared requests.
+    ///
+    /// Each claim receives an index into the returned vector. The executor
+    /// keeps the requests from its last [`visit`](Self::visit) unchanged.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported exercise claims or discount-policy
+    /// failures. Discount errors include the supplied netting set identifier.
+    pub fn prepare_requests<'a, Id: Display>(
+        &self,
         netting_sets: impl IntoIterator<Item = (Id, &'a mut NettingSet)>,
-    ) -> Result<()> {
-        self.requests.clear();
+    ) -> Result<Vec<SimulationRequest>> {
         let mut prepared_requests = Vec::new();
         let mut blocks: HashMap<Vec<SimulationRequest>, usize> = HashMap::new();
 
@@ -162,12 +235,7 @@ impl PreprocessorExecutor {
             // Phase 3 + 4: discount resolution & index assignment.
             let (policy, claims) = netting_set.discount_policy_and_claims_mut();
             for claim in claims {
-                if matches!(
-                    claim.evaluation_strategy(),
-                    ClaimEvaluationStrategy::ExerciseContingent { .. }
-                ) {
-                    return Err(claim.unsupported_exercise());
-                }
+                claim.validate_for_simulation()?;
                 let discount_index = policy.accept(claim).map_err(|cause| {
                     cause.context(format!(
                         "discount policy for netting set '{set_id}', trade '{}' paying on {}",
@@ -189,11 +257,11 @@ impl PreprocessorExecutor {
                 claim.set_idx(index);
             }
         }
-        self.requests = prepared_requests;
-        Ok(())
+        Ok(prepared_requests)
     }
 
-    /// Returns distinct response blocks in first-encounter order.
+    /// Returns the distinct response blocks from the last [`visit`](Self::visit)
+    /// in first-encounter order, or an empty slice if the visit failed.
     #[must_use]
     pub fn requests(&self) -> &[SimulationRequest] {
         &self.requests
@@ -202,12 +270,18 @@ impl PreprocessorExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{iter::once, slice::from_ref};
+
+    use super::{PreprocessorExecutor, SimulationRequest};
     use crate::{
-        core::{collateral::SingleCurveCSADiscountPolicy, trade::Side},
+        core::{
+            collateral::{FixedIncomeDiscountPolicy, SingleCurveCSADiscountPolicy},
+            marketdatahandling::discountrequest::DiscountRequest,
+            trade::Side,
+        },
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,
-        models::lgm::{lgmcomponents::LgmRateModel, lgmmarketmodel::LgmMarketModel},
+        models::lgm::{lgmcomponents::LGMRateModel, lgmmarketmodel::LGMMarketModel},
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
@@ -216,16 +290,19 @@ mod tests {
             nodes::event::{CodedEvent, EventStream},
             product::ScriptedProduct,
         },
-        time::daycounter::DayCounter,
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
         xva::{
+            claimevaluationstrategy::ClaimEvaluationStrategy,
             contigentclaim::ContingentClaim,
+            nettingset::NettingSet,
             visitors::{
                 exposureevaluator::{ExposureEvaluator, ExposureResult},
                 marketmodel::MarketModel,
             },
         },
+        TestResult,
     };
-    use std::{iter::once, slice::from_ref};
 
     /// Builds distinct trades with repeated and different rate observations and expiries.
     fn claims() -> Vec<ContingentClaim> {
@@ -293,7 +370,7 @@ mod tests {
     ) -> Result<ExposureResult> {
         let reference = Date::new(2025, 1, 1);
         let curve = FlatForwardTermStructure::new(reference, 0.04, RateDefinition::default());
-        let mut model = LgmMarketModel::new(
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference,
@@ -301,7 +378,7 @@ mod tests {
         )
         .with_n_paths(8)
         .with_seed(42);
-        model.add_curve_model(MarketIndex::SOFR, LgmRateModel::new(0.05, 0.005, &curve));
+        model.add_curve_model(MarketIndex::SOFR, LGMRateModel::new(0.05, 0.005, &curve));
         let dates = vec![reference, Date::new(2025, 7, 1), Date::new(2026, 1, 1)];
         model.set_evaluation_dates(dates.clone());
         model.set_requests(requests);
@@ -313,22 +390,37 @@ mod tests {
     }
 
     #[test]
-    fn failed_discount_policy_reports_trade_and_set_instead_of_skipping_discount() {
-        use crate::core::collateral::FixedIncomeDiscountPolicy;
+    fn failed_discount_policy_reports_trade_and_set_instead_of_skipping_discount() -> TestResult {
+        let mut valid = NettingSet::new(
+            claims(),
+            Box::new(SingleCurveCSADiscountPolicy::new(
+                MarketIndex::SOFR,
+                Currency::USD,
+            )),
+        );
         let mut set = NettingSet::new(claims(), Box::new(FixedIncomeDiscountPolicy::new(false)));
         let mut processor = PreprocessorExecutor::new();
-        let Err(error) = processor.visit_named([("client", &mut set)]) else {
-            panic!("an incompatible discount policy should fail");
-        };
-        assert!(matches!(
-            error.root_cause(),
-            crate::utils::errors::QSError::InvalidValueErr(_)
-        ));
+        processor.visit(once(&mut valid))?;
+
+        let error = processor
+            .prepare_requests([("client", &mut set)])
+            .err()
+            .ok_or("an incompatible discount policy should fail")?;
+        assert!(matches!(error.root_cause(), QSError::InvalidValueErr(_)));
         let message = error.to_string();
         assert!(message.contains("fixed.a"));
         assert!(message.contains("client"));
         assert!(message.contains("Unsupported asset class"));
+        assert!(!processor.requests().is_empty());
+
+        // A failed visit must discard both previous and partially built requests.
+        let error = processor
+            .visit([&mut valid, &mut set])
+            .err()
+            .ok_or("the second set has an incompatible discount policy")?;
+        assert!(error.to_string().contains("netting set '1'"));
         assert!(processor.requests().is_empty());
+        Ok(())
     }
 
     /// Checks every cube entry against independent, unshared request construction.
@@ -366,12 +458,12 @@ mod tests {
         assert_eq!(requests.len(), 6);
         let expected = evaluate(requests, &unshared)?;
         let actual = evaluate(processor.requests().to_vec(), shared.claims())?;
-        assert_eq!(actual.cubes.len(), expected.cubes.len());
-        for (expected, actual) in expected.cubes.iter().zip(&actual.cubes) {
-            assert_eq!(actual.trade_id, expected.trade_id);
-            assert_eq!(actual.dates, expected.dates);
-            assert_eq!(actual.npvs, expected.npvs);
-            assert!(actual.npvs.iter().all(|path| path.last() == Some(&0.0)));
+        assert_eq!(actual.cubes().len(), expected.cubes().len());
+        for (expected, actual) in expected.cubes().iter().zip(actual.cubes()) {
+            assert_eq!(actual.trade_id(), expected.trade_id());
+            assert_eq!(actual.dates(), expected.dates());
+            assert_eq!(actual.npvs(), expected.npvs());
+            assert!(actual.npvs().iter().all(|path| path.last() == Some(&0.0)));
         }
         Ok(())
     }

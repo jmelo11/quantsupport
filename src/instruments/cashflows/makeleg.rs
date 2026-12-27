@@ -1468,18 +1468,19 @@ mod tests {
             Some(0.01),
             Some(0.04),
         )?;
-        let shared = CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))
-            .for_period(
-                100.0,
-                start,
-                end,
-                end,
-                Some(RateDefinition::new(
-                    DayCounter::Actual365,
-                    Compounding::Simple,
-                    Frequency::Annual,
-                )),
-            )?;
+        let shared =
+            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))?
+                .for_period(
+                    100.0,
+                    start,
+                    end,
+                    end,
+                    Some(RateDefinition::new(
+                        DayCounter::Actual365,
+                        Compounding::Simple,
+                        Frequency::Annual,
+                    )),
+                )?;
         let (
             CashflowType::OptionEmbeddedCoupon(legacy),
             CashflowType::OptionEmbeddedCoupon(shared),

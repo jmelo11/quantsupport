@@ -2,7 +2,7 @@
 //!
 //! # Rate-model convention
 //!
-//! `LgmRateModel` uses a
+//! `LGMRateModel` uses a
 //! one-factor Linear Gaussian Markov representation
 //! fitted exactly to the supplied time-zero discount curve. With time measured
 //! in years from the curve reference date, the implementation defines
@@ -53,13 +53,13 @@ use crate::{
 /// model's exact time-zero curve fit. Use [`f64`] for ordinary valuation and an
 /// AD scalar such as [`Recorded`](crate::ad::Recorded) when parameter or
 /// curve sensitivities are required.
-pub struct LgmRateModel<'a, T: Scalar> {
+pub struct LGMRateModel<'a, T: Scalar> {
     lambda: T,
     sigma_schedule: Vec<(f64, T)>,
     discount_curve: &'a dyn InterestRatesTermStructure<T>,
 }
 
-impl<'a, T: Scalar> LgmRateModel<'a, T> {
+impl<'a, T: Scalar> LGMRateModel<'a, T> {
     /// Creates an LGM rate model with constant short-rate volatility.
     ///
     /// # Arguments
@@ -104,12 +104,12 @@ impl<'a, T: Scalar> LgmRateModel<'a, T> {
     ) -> Result<Self> {
         if sigma_schedule.is_empty() {
             return Err(QSError::InvalidValueErr(
-                "LgmRateModel: sigma schedule cannot be empty".into(),
+                "LGMRateModel: sigma schedule cannot be empty".into(),
             ));
         }
         if !sigma_schedule.windows(2).all(|w| w[0].0 < w[1].0) {
             return Err(QSError::InvalidValueErr(
-                "LgmRateModel: sigma schedule times must be strictly increasing".into(),
+                "LGMRateModel: sigma schedule times must be strictly increasing".into(),
             ));
         }
         Ok(Self {
@@ -129,7 +129,7 @@ impl<'a, T: Scalar> LgmRateModel<'a, T> {
     }
 }
 
-impl<'a> LgmRateModel<'a, f64> {
+impl<'a> LGMRateModel<'a, f64> {
     /// Creates an LGM rate model whose short-rate volatility is calibrated to
     /// market vols read from a constructed volatility surface or cube, as
     /// specified by the configuration's
@@ -174,7 +174,7 @@ impl<'a> LgmRateModel<'a, f64> {
         let schedule: Vec<(f64, f64)> = hw
             .vol_func()
             .ok_or_else(|| {
-                QSError::UnexpectedErr("LgmRateModel: calibration produced no vol function".into())
+                QSError::UnexpectedErr("LGMRateModel: calibration produced no vol function".into())
             })?
             .iter()
             .copied()
@@ -203,19 +203,19 @@ impl<'a> LgmRateModel<'a, f64> {
         selector: &dyn QuoteSelector,
         level: Level,
     ) -> Result<Self> {
-        let ModelConfiguration::Lgm {
+        let ModelConfiguration::LGM {
             lambda,
             parameter_source,
         } = configuration
         else {
             return Err(QSError::InvalidValueErr(format!(
-                "LgmRateModel::from_configuration expects an Lgm model, got {configuration:?}"
+                "LGMRateModel::from_configuration expects an LGM model, got {configuration:?}"
             )));
         };
         match parameter_source {
             ParameterSource::Fixed(fixed) => {
                 fixed.validate()?;
-                Ok(Self::new(*lambda, fixed.sigma, discount_curve))
+                Ok(Self::new(*lambda, fixed.sigma(), discount_curve))
             }
             ParameterSource::Calibrated(calibration) => {
                 Self::calibrated(*lambda, discount_curve, calibration, store, selector, level)
@@ -224,7 +224,7 @@ impl<'a> LgmRateModel<'a, f64> {
     }
 }
 
-impl<T: Scalar> LgmRateModel<'_, T> {
+impl<T: Scalar> LGMRateModel<'_, T> {
     /// Returns the piecewise-constant short-rate volatility schedule.
     ///
     /// Each tuple is `(start_time_in_years, sigma)`. `sigma` is annualized
@@ -415,17 +415,6 @@ impl<T: Scalar> LgmRateModel<'_, T> {
             .add_val(f0_T))
     }
 
-    /// Computes the instantaneous short rate `r(t | z_t) = f(t, t | z_t)`.
-    ///
-    /// `t` is measured in years from the reference date and `z_t` is the
-    /// Gaussian state at that time.
-    ///
-    /// # Errors
-    /// Returns an error if forward rate computation fails.
-    pub fn short_rate(&self, t: f64, z_t: T) -> Result<T> {
-        self.instantaneous_forward_rate(t, t, z_t)
-    }
-
     /// Computes the foreign-rate state drift under the domestic measure.
     ///
     /// # Arguments
@@ -484,15 +473,6 @@ impl<T: Scalar> LgmRateModel<'_, T> {
             .add_val(self.alpha(t).mul_val(T::scalar(dw_z)))
     }
 
-    /// Advances the domestic Gaussian factor under its zero-drift LGM measure.
-    ///
-    /// `t`, `z_t`, and `dt` follow [`Self::evolve_factor_euler`]; `dw_z` is a
-    /// Brownian increment already multiplied by `sqrt(dt)`.
-    #[must_use]
-    pub fn evolve_domestic_factor_euler(&self, t: f64, z_t: T, dt: f64, dw_z: f64) -> T {
-        self.evolve_factor_euler(t, z_t, dt, T::zero(), dw_z)
-    }
-
     /// Advances a foreign Gaussian factor under the domestic measure.
     ///
     /// `t`, `z_t`, `dt`, and `dw_z` follow [`Self::evolve_factor_euler`]. The
@@ -523,13 +503,13 @@ impl<T: Scalar> LgmRateModel<'_, T> {
     }
 }
 
-impl PathGenerator<f64> for LgmRateModel<'_, f64> {
+impl PathGenerator<f64> for LGMRateModel<'_, f64> {
     /// Generates a short-rate path by evolving the Gaussian factor under its
     /// own measure with Euler steps and mapping it to `r(t|z_t)`.
     fn generate(&self, times: &[f64], draws: &[f64], scenario: &mut [f64]) -> Result<()> {
         if times.len() != draws.len() || times.len() != scenario.len() {
             return Err(QSError::InvalidValueErr(
-                "LgmRateModel::generate: times, draws and scenario must have equal length".into(),
+                "LGMRateModel::generate: times, draws and scenario must have equal length".into(),
             ));
         }
         let mut z = 0.0;
@@ -538,11 +518,11 @@ impl PathGenerator<f64> for LgmRateModel<'_, f64> {
             let dt = t - prev_t;
             if dt <= 0.0 {
                 return Err(QSError::InvalidValueErr(
-                    "LgmRateModel::generate: times must be positive and strictly increasing".into(),
+                    "LGMRateModel::generate: times must be positive and strictly increasing".into(),
                 ));
             }
-            z = self.evolve_domestic_factor_euler(prev_t, z, dt, draw * dt.sqrt());
-            *output = self.short_rate(t, z)?;
+            z = self.evolve_factor_euler(prev_t, z, dt, 0.0, draw * dt.sqrt());
+            *output = self.instantaneous_forward_rate(t, t, z)?;
             prev_t = t;
         }
         Ok(())
@@ -550,7 +530,7 @@ impl PathGenerator<f64> for LgmRateModel<'_, f64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  LgmFxModel
+//  LGMFXModel
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Lognormal FX spot model coupled to domestic and foreign LGM rate factors.
@@ -559,16 +539,26 @@ impl PathGenerator<f64> for LgmRateModel<'_, f64> {
 /// currency. Under the domestic pricing measure, the spot drift includes the
 /// stochastic domestic and foreign short rates plus the domestic-rate/FX
 /// quanto adjustment. `fx_vol` is a flat annualized lognormal volatility.
-pub struct LgmFxModel<'a, T: Scalar> {
-    domestic: &'a LgmRateModel<'a, T>,
-    foreign: &'a LgmRateModel<'a, T>,
+pub struct LGMFXModel<'a, T: Scalar> {
+    domestic: &'a LGMRateModel<'a, T>,
+    foreign: &'a LGMRateModel<'a, T>,
     fx_vol: T,
     spot_0: T,
-    /// The market model synchronizes this drift input with the shock loading.
-    pub(super) rho_zx_dom_fx: T,
+    rho_zx_dom_fx: T,
 }
 
-impl<'a, T: Scalar> LgmFxModel<'a, T> {
+impl<'a, T: Scalar> LGMFXModel<'a, T> {
+    /// Correlation of domestic short-rate and FX spot shocks in the quanto drift.
+    #[must_use]
+    pub const fn domestic_fx_correlation(&self) -> T {
+        self.rho_zx_dom_fx
+    }
+
+    /// Aligns the quanto drift with the domestic rate and FX shock correlation.
+    pub const fn set_domestic_fx_correlation(&mut self, correlation: T) {
+        self.rho_zx_dom_fx = correlation;
+    }
+
     /// Creates a coupled LGM FX model.
     ///
     /// # Arguments
@@ -582,12 +572,12 @@ impl<'a, T: Scalar> LgmFxModel<'a, T> {
     ///   foreign currency. For a USD-domestic EUR model, this is EUR/USD.
     /// - `rho_zx_dom_fx` — correlation between domestic-rate and FX-spot
     ///   Brownian shocks. It controls the drift adjustment and equals the
-    ///   corresponding entry in [`LgmMarketModel`](super::lgmmarketmodel::LgmMarketModel)'s
+    ///   corresponding entry in [`LGMMarketModel`](super::lgmmarketmodel::LGMMarketModel)'s
     ///   path correlation matrix.
     #[must_use]
     pub const fn new(
-        domestic: &'a LgmRateModel<'a, T>,
-        foreign: &'a LgmRateModel<'a, T>,
+        domestic: &'a LGMRateModel<'a, T>,
+        foreign: &'a LGMRateModel<'a, T>,
         fx_vol: T,
         spot_0: T,
         rho_zx_dom_fx: T,
@@ -615,10 +605,10 @@ impl<'a, T: Scalar> LgmFxModel<'a, T> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  LgmFxModel — generic T: Scalar instantiation
+//  LGMFXModel — generic T: Scalar instantiation
 // ═══════════════════════════════════════════════════════════════════════════
 
-impl<T: Scalar> LgmFxModel<'_, T> {
+impl<T: Scalar> LGMFXModel<'_, T> {
     /// Computes the proportional FX-spot drift under the domestic measure.
     ///
     /// `t` is the current time in years, while `z_dom` and `z_for` are the
@@ -628,8 +618,8 @@ impl<T: Scalar> LgmFxModel<'_, T> {
     /// # Errors
     /// Returns an error if short rate computation fails.
     pub fn fx_drift(&self, t: f64, z_dom: T, z_for: T) -> Result<T> {
-        let r_0 = self.domestic.short_rate(t, z_dom)?;
-        let r_i = self.foreign.short_rate(t, z_for)?;
+        let r_0 = self.domestic.instantaneous_forward_rate(t, t, z_dom)?;
+        let r_i = self.foreign.instantaneous_forward_rate(t, t, z_for)?;
         let alpha_0 = self.domestic.alpha(t);
         let h_0 = self.domestic.H(t);
         // rho * α_0 * H_0 * σ_fx + r_0 - r_i
@@ -687,28 +677,28 @@ impl<T: Scalar> LgmFxModel<'_, T> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  LgmEquityModel
+//  LGMEquityModel
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// LGM equity model: lognormal spot with stochastic (LGM) domestic short rate
 /// and a constant continuous dividend yield.
 ///
-/// Structurally identical to [`LgmFxModel`] with the foreign short rate
+/// Structurally identical to [`LGMFXModel`] with the foreign short rate
 /// replaced by the dividend yield `q`: under the domestic measure the spot
 /// drift is `rho·α₀·H₀·σ + r_dom(t) − q`.
 ///
 /// `vol` is decimal lognormal volatility per square-root year;
 /// `dividend_yield` is a continuously compounded annual decimal rate.
 /// Positive input spots remain positive under finite log-Euler steps.
-pub struct LgmEquityModel<'a, T: Scalar> {
-    domestic: &'a LgmRateModel<'a, T>,
+pub struct LGMEquityModel<'a, T: Scalar> {
+    domestic: &'a LGMRateModel<'a, T>,
     vol: T,
     spot_0: T,
     dividend_yield: T,
     rho_zs_dom: T, // corr(dz_dom, dW_S)
 }
 
-impl<'a, T: Scalar> LgmEquityModel<'a, T> {
+impl<'a, T: Scalar> LGMEquityModel<'a, T> {
     /// Creates an equity spot model coupled to the domestic LGM rate factor.
     ///
     /// # Arguments
@@ -724,7 +714,7 @@ impl<'a, T: Scalar> LgmEquityModel<'a, T> {
     ///   corresponding path correlation-matrix entry.
     #[must_use]
     pub const fn new(
-        domestic: &'a LgmRateModel<'a, T>,
+        domestic: &'a LGMRateModel<'a, T>,
         vol: T,
         spot_0: T,
         dividend_yield: T,
@@ -760,7 +750,7 @@ impl<'a, T: Scalar> LgmEquityModel<'a, T> {
     /// # Errors
     /// Returns an error if short rate computation fails.
     pub fn drift(&self, t: f64, z_dom: T) -> Result<T> {
-        let r_0 = self.domestic.short_rate(t, z_dom)?;
+        let r_0 = self.domestic.instantaneous_forward_rate(t, t, z_dom)?;
         let alpha_0 = self.domestic.alpha(t);
         let h_0 = self.domestic.H(t);
         // rho * α_0 * H_0 * σ + r_0 - q
@@ -797,7 +787,7 @@ impl<'a, T: Scalar> LgmEquityModel<'a, T> {
     }
 }
 
-impl<T: Scalar> LgmFxModel<'_, T> {
+impl<T: Scalar> LGMFXModel<'_, T> {
     /// Gaussian-state loadings in log FX drift.
     #[must_use]
     pub fn rate_state_loadings(&self, t: f64) -> (T, T) {
@@ -805,7 +795,7 @@ impl<T: Scalar> LgmFxModel<'_, T> {
     }
 }
 
-impl<T: Scalar> LgmEquityModel<'_, T> {
+impl<T: Scalar> LGMEquityModel<'_, T> {
     /// Domestic Gaussian-state loading in equity log drift.
     #[must_use]
     pub fn rate_state_loading(&self, t: f64) -> T {
@@ -904,8 +894,8 @@ mod tests {
     #[test]
     fn constant_and_single_piece_schedules_agree() -> Result<()> {
         let curve = flat_curve(Date::new(2025, 1, 2))?;
-        let constant = LgmRateModel::new(0.05_f64, 0.01, &curve);
-        let piecewise = LgmRateModel::new_piecewise(0.05_f64, vec![(0.0, 0.01)], &curve)?;
+        let constant = LGMRateModel::new(0.05_f64, 0.01, &curve);
+        let piecewise = LGMRateModel::new_piecewise(0.05_f64, vec![(0.0, 0.01)], &curve)?;
         for t in [0.1, 1.0, 5.0, 10.0] {
             assert!((constant.alpha(t) - piecewise.alpha(t)).abs() < 1e-15);
             assert!((constant.zeta(t) - piecewise.zeta(t)).abs() < 1e-15);
@@ -918,7 +908,7 @@ mod tests {
         let curve = flat_curve(Date::new(2025, 1, 2))?;
         let lambda = 0.05_f64;
         let (s1, s2, t1, t2) = (0.010_f64, 0.014_f64, 1.0_f64, 3.0_f64);
-        let model = LgmRateModel::new_piecewise(lambda, vec![(0.0, s1), (t1, s2)], &curve)?;
+        let model = LGMRateModel::new_piecewise(lambda, vec![(0.0, s1), (t1, s2)], &curve)?;
 
         let two_lambda = 2.0 * lambda;
         let seg = |sigma: f64, a: f64, b: f64| {
@@ -928,7 +918,7 @@ mod tests {
         assert!((model.zeta(t2) - expected).abs() < 1e-14);
 
         // Before the second piece kicks in, zeta matches the constant model.
-        let constant = LgmRateModel::new(lambda, s1, &curve);
+        let constant = LGMRateModel::new(lambda, s1, &curve);
         assert!((model.zeta(0.7) - constant.zeta(0.7)).abs() < 1e-15);
 
         // alpha uses the piecewise sigma.
@@ -945,7 +935,7 @@ mod tests {
             market_index: MarketIndex::SOFR,
         });
 
-        let lgm = LgmRateModel::calibrated(
+        let lgm = LGMRateModel::calibrated(
             lambda,
             &curve,
             &configuration,
@@ -975,15 +965,15 @@ mod tests {
     fn from_configuration_supports_fixed_and_calibrated_parameters() -> Result<()> {
         let (quote_store, curve, store) = setup()?;
 
-        let constant = ModelConfiguration::Lgm {
+        let constant = ModelConfiguration::LGM {
             lambda: 0.05,
             parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
         };
         let model =
-            LgmRateModel::from_configuration(&constant, &curve, &store, &quote_store, Level::Mid)?;
+            LGMRateModel::from_configuration(&constant, &curve, &store, &quote_store, Level::Mid)?;
         assert!((model.alpha(0.0) - 0.01).abs() < 1e-15);
 
-        let calibrated = ModelConfiguration::Lgm {
+        let calibrated = ModelConfiguration::LGM {
             lambda: 0.1,
             parameter_source: ParameterSource::Calibrated(ModelCalibrationConfiguration::new(
                 CalibrationSource::Surface {
@@ -991,7 +981,7 @@ mod tests {
                 },
             )),
         };
-        let model = LgmRateModel::from_configuration(
+        let model = LGMRateModel::from_configuration(
             &calibrated,
             &curve,
             &store,
@@ -1013,7 +1003,7 @@ mod tests {
             Interpolator::LogLinear,
             false,
         )?;
-        let model = LgmRateModel::new(0.05, 0.01, &curve);
+        let model = LGMRateModel::new(0.05, 0.01, &curve);
         let maturity = 1.5;
         let step = 1e-5;
         for (observation, state) in [(0.0, 0.0), (0.25, 0.02)] {
@@ -1026,14 +1016,16 @@ mod tests {
         let interval = curve.forward_rate_from_time(0.0, maturity)?;
         assert!((interval - 0.07089394).abs() < 1e-8);
         let initial = (0.95_f64 / 0.86).ln();
-        let deterministic = LgmRateModel::new(0.05, 0.0, &curve);
+        let deterministic = LGMRateModel::new(0.05, 0.0, &curve);
         let mut path = [0.0; 4];
         deterministic.generate(&[0.5, 1.0, 1.5, 2.0], &[0.0; 4], &mut path)?;
         assert!((path[0] + 0.95_f64.ln()).abs() < 1e-12);
         for rate in &path[1..] {
             assert!((rate - initial).abs() < 1e-12);
         }
-        assert!(deterministic.short_rate(2.1, 0.0).is_err());
+        assert!(deterministic
+            .instantaneous_forward_rate(2.1, 2.1, 0.0)
+            .is_err());
         Ok(())
     }
 
@@ -1051,8 +1043,8 @@ mod tests {
                 method,
                 false,
             )?;
-            let model = LgmRateModel::new(0.05, 0.0, &curve);
-            assert!((model.short_rate(2.0, 0.0)? - 0.05 / 0.9).abs() < 1e-9);
+            let model = LGMRateModel::new(0.05, 0.0, &curve);
+            assert!((model.instantaneous_forward_rate(2.0, 2.0, 0.0)? - 0.05 / 0.9).abs() < 1e-9);
         }
 
         let _capture = RecordingScope::new();
@@ -1066,8 +1058,8 @@ mod tests {
             Interpolator::LogLinear,
             false,
         )?;
-        let model = LgmRateModel::new(Recorded::from(0.05), Recorded::zero(), &curve);
-        let forward = model.short_rate(1.0, Recorded::zero())?;
+        let model = LGMRateModel::new(Recorded::from(0.05), Recorded::zero(), &curve);
+        let forward = model.instantaneous_forward_rate(1.0, 1.0, Recorded::zero())?;
         Recording::stop();
         forward.differentiate()?;
         assert!((first.derivative()?.value() - 1.0 / 0.95).abs() < 1e-10);
@@ -1078,7 +1070,7 @@ mod tests {
     #[test]
     fn path_generator_produces_finite_short_rates() -> Result<()> {
         let curve = flat_curve(Date::new(2025, 1, 2))?;
-        let model = LgmRateModel::new(0.05_f64, 0.01, &curve);
+        let model = LGMRateModel::new(0.05_f64, 0.01, &curve);
         let times = [0.5, 1.0, 1.5, 2.0];
         let draws = [0.3, -0.5, 1.2, -0.1];
         let mut scenario = [0.0_f64; 4];

@@ -39,7 +39,7 @@ impl FixingStore {
     /// ## Errors
     /// Returns [`QSError`] if the fixing is unavailable for the requested date.
     pub fn fixing(&self, market_index: &MarketIndex, date: Date) -> Result<f64> {
-        if let MarketIndex::FxPair(pair) = market_index {
+        if let MarketIndex::FXPair(pair) = market_index {
             if self
                 .values
                 .get(market_index)
@@ -50,8 +50,8 @@ impl FixingStore {
                     .values
                     .iter()
                     .filter_map(|(index, values)| match index {
-                        MarketIndex::FxPair(observed) => values.get(&date).map(|value| {
-                            crate::quotes::fxstore::FxRateRecord::new(
+                        MarketIndex::FXPair(observed) => values.get(&date).map(|value| {
+                            crate::quotes::fxstore::FXRateRecord::new(
                                 observed.base(),
                                 observed.quote(),
                                 *value,
@@ -59,7 +59,7 @@ impl FixingStore {
                         }),
                         _ => None,
                     });
-                return crate::quotes::fxstore::FxStore::from_records(records)
+                return crate::quotes::fxstore::FXStore::from_records(records)
                     .get_fx_rate(pair.base(), pair.quote())
                     .map(|value| value.value());
             }
@@ -69,7 +69,7 @@ impl FixingStore {
                 "Fixings of index {market_index} for date {date} not found in fixings data."
             ))
         })?;
-        if matches!(market_index, MarketIndex::FxPair(_)) && (!fixing.is_finite() || *fixing <= 0.0)
+        if matches!(market_index, MarketIndex::FXPair(_)) && (!fixing.is_finite() || *fixing <= 0.0)
         {
             return Err(QSError::InvalidValueErr(format!(
                 "FX fixing for {market_index} on {date} must be finite and positive"

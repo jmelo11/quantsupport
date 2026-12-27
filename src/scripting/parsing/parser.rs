@@ -15,17 +15,16 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::utils::errors::{QSError, Result};
-
 use std::cell::RefCell;
 
 use crate::{
     currencies::currency::Currency,
     scripting::{
-        nodes::node::*,
+        nodes::node::{IfData, Node, NodeData, PaysData},
         parsing::lexer::{Token, Tokenize},
     },
     time::{date::Date, daycounter::DayCounter},
+    utils::errors::{QSError, Result},
 };
 
 /// Parses a token stream into a payoff script syntax tree.
@@ -54,6 +53,7 @@ impl Parser {
                 "false".to_string(),
                 "Spot".to_string(),
                 "RateIndex".to_string(),
+                "DF".to_string(),
                 "Df".to_string(),
                 "pays".to_string(),
                 "exp".to_string(),
@@ -83,9 +83,7 @@ impl Parser {
             let expr = self.parse_expression()?;
             expressions.push(expr);
         }
-        Ok(Node::Base(NodeData {
-            children: expressions,
-        }))
+        Ok(Node::Base(NodeData::new(expressions)))
     }
 }
 
@@ -215,12 +213,8 @@ impl Parser {
                             if self.current_token() == Token::Semicolon {
                                 self.advance();
                             }
-                            let rhs = Node::Add(NodeData {
-                                children: vec![lhs.clone(), pays_expr],
-                            });
-                            Ok(Node::Assign(NodeData {
-                                children: vec![lhs, rhs],
-                            }))
+                            let rhs = Node::new_add_with_values(lhs.clone(), pays_expr);
+                            Ok(Node::new_asign_with_values(lhs, rhs))
                         }
                         _ => {
                             let expr = self.parse_expr()?;
@@ -280,14 +274,7 @@ impl Parser {
             );
         }
 
-        Ok(Node::Pays(PaysData {
-            children: pays,
-            date: pay_date,
-            currency,
-            id: None,
-            df_id: None,
-            spot_id: None,
-        }))
+        Ok(Node::Pays(PaysData::new(pays, pay_date, currency)))
     }
 
     /// Parse an if expression
@@ -308,35 +295,23 @@ impl Parser {
             if_body.push(expr);
         }
         self.advance();
-        let mut else_index = None;
-        if self.current_token() == Token::Else {
+        let else_body = if self.current_token() == Token::Else {
             self.advance();
             self.expect_token(Token::OpenCurlyParen)?;
             self.advance();
-
-            // `children[0]` is the condition, so the else branch starts one
-            // position after the number of statements in the true branch.
-            // All evaluators treat `first_else` as an absolute child index.
-            else_index = Some(if_body.len() + 1);
-
+            let mut statements = Vec::new();
             while self.current_token() != Token::CloseCurlyParen {
                 if self.current_token() == Token::EOF {
                     return Err(self.invalid_syntax_err("Unexpected end of input in else body"));
                 }
-                let expr = self.parse_expression()?;
-                if_body.push(expr);
+                statements.push(self.parse_expression()?);
             }
             self.advance();
-        }
-
-        let mut nodes = condition;
-        nodes.append(&mut if_body);
-
-        Ok(Node::If(IfData {
-            children: nodes,
-            first_else: else_index,
-            affected_vars: Vec::new(),
-        }))
+            Some(statements)
+        } else {
+            None
+        };
+        Ok(Node::If(IfData::new(condition, if_body, else_body)))
     }
 
     /// Parse a for-each loop: `for <var> in <expr> { <body> }`.
@@ -447,8 +422,7 @@ impl Parser {
     }
 
     /// Parse a condition
-    fn parse_conditions(&self) -> Result<Vec<Node>> {
-        let mut conditions = Vec::new();
+    fn parse_conditions(&self) -> Result<Node> {
         let mut condition = self.parse_condition_element()?;
 
         while matches!(self.current_token(), Token::And | Token::Or) {
@@ -462,8 +436,7 @@ impl Parser {
                 _ => return Err(self.invalid_syntax_err("Invalid operator")),
             };
         }
-        conditions.push(condition);
-        Ok(conditions)
+        Ok(condition)
     }
 
     /// Parses an arithmetic expression with an optional comparison.
@@ -638,7 +611,7 @@ impl Parser {
                 "Spot" => {
                     return self.parse_spot();
                 }
-                "Df" => {
+                "DF" | "Df" => {
                     return self.parse_df();
                 }
                 "RateIndex" => {
@@ -798,9 +771,8 @@ impl Parser {
         Ok(Node::new_spot(first, second, date))
     }
 
-    /// Parses a dated discount-factor request from the script expression.
+    /// Parses the maturity date and optional curve after recognizing `DF` or `Df`.
     fn parse_df(&self) -> Result<Node> {
-        self.expect_token(Token::Identifier("Df".to_string()))?;
         self.advance();
         self.expect_token(Token::OpenParen)?;
         self.advance();
@@ -1005,12 +977,10 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_add_with_values(
-                Node::new_constant(-5.0),
-                Node::new_constant(3.0),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_add_with_values(
+            Node::new_constant(-5.0),
+            Node::new_constant(3.0),
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1039,18 +1009,16 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("avg".to_string()),
-                Node::new_divide_with_values(
-                    Node::new_add_with_values(
-                        Node::new_variable("s1".to_string()),
-                        Node::new_variable("s2".to_string()),
-                    ),
-                    Node::new_constant(2.0),
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("avg".to_string()),
+            Node::new_divide_with_values(
+                Node::new_add_with_values(
+                    Node::new_variable("s1".to_string()),
+                    Node::new_variable("s2".to_string()),
                 ),
-            )],
-        });
+                Node::new_constant(2.0),
+            ),
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1062,16 +1030,14 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("a".to_string()),
-                Node::new_list_with_values(vec![
-                    Node::new_constant(1.0),
-                    Node::new_constant(2.0),
-                    Node::new_constant(3.0),
-                ]),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("a".to_string()),
+            Node::new_list_with_values(vec![
+                Node::new_constant(1.0),
+                Node::new_constant(2.0),
+                Node::new_constant(3.0),
+            ]),
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1083,25 +1049,23 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(
+                Node::new_variable("x".to_string()),
+                Node::new_constant(1.0),
+            ),
+            Node::new_asign_with_values(
+                Node::new_variable("y".to_string()),
+                Node::new_constant(2.0),
+            ),
+            Node::new_asign_with_values(
+                Node::new_variable("a".to_string()),
+                Node::new_list_with_values(vec![
                     Node::new_variable("x".to_string()),
-                    Node::new_constant(1.0),
-                ),
-                Node::new_asign_with_values(
                     Node::new_variable("y".to_string()),
-                    Node::new_constant(2.0),
-                ),
-                Node::new_asign_with_values(
-                    Node::new_variable("a".to_string()),
-                    Node::new_list_with_values(vec![
-                        Node::new_variable("x".to_string()),
-                        Node::new_variable("y".to_string()),
-                    ]),
-                ),
-            ],
-        });
+                ]),
+            ),
+        ]));
 
         assert_eq!(ast, expected);
     }
@@ -1113,16 +1077,14 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("a".to_string()),
-                Node::new_list_with_values(vec![Node::new_spot(
-                    Currency::try_from("USD".to_string()).unwrap(),
-                    Currency::try_from("EUR".to_string()).unwrap(),
-                    None,
-                )]),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("a".to_string()),
+            Node::new_list_with_values(vec![Node::new_spot(
+                Currency::try_from("USD".to_string()).unwrap(),
+                Currency::try_from("EUR".to_string()).unwrap(),
+                None,
+            )]),
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1146,12 +1108,10 @@ mod tests {
                 None,
             ),
         ]);
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("spots".to_string()),
-                Node::new_mean_with_values(list),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("spots".to_string()),
+            Node::new_mean_with_values(list),
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1165,15 +1125,13 @@ mod tests {
 
         let list =
             Node::new_list_with_values(vec![Node::new_constant(1.0), Node::new_constant(2.0)]);
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(Node::new_variable("vals".to_string()), list.clone()),
-                Node::new_asign_with_values(
-                    Node::new_variable("avg".to_string()),
-                    Node::new_mean_with_values(Node::new_variable("vals".to_string())),
-                ),
-            ],
-        });
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(Node::new_variable("vals".to_string()), list.clone()),
+            Node::new_asign_with_values(
+                Node::new_variable("avg".to_string()),
+                Node::new_mean_with_values(Node::new_variable("vals".to_string())),
+            ),
+        ]));
 
         assert_eq!(ast, expected);
     }
@@ -1184,25 +1142,23 @@ mod tests {
         let parser = Parser::new(tokens);
         let ast = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(
+                Node::new_variable("a".to_string()),
+                Node::new_constant(1.0),
+            ),
+            Node::new_asign_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(2.0),
+            ),
+            Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_add_with_values(
                     Node::new_variable("a".to_string()),
-                    Node::new_constant(1.0),
-                ),
-                Node::new_asign_with_values(
                     Node::new_variable("b".to_string()),
-                    Node::new_constant(2.0),
                 ),
-                Node::new_asign_with_values(
-                    Node::new_variable("c".to_string()),
-                    Node::new_add_with_values(
-                        Node::new_variable("a".to_string()),
-                        Node::new_variable("b".to_string()),
-                    ),
-                ),
-            ],
-        });
+            ),
+        ]));
 
         assert_eq!(ast, expected);
     }
@@ -1218,6 +1174,7 @@ mod tests {
             "false",
             "Spot",
             "RateIndex",
+            "DF",
             "Df",
             "pays",
             "exp",
@@ -1256,12 +1213,10 @@ mod tests {
 
     #[test]
     fn blank_lines_preserve_a_single_assignment() {
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("a".into()),
-                Node::new_constant(1.0),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("a".into()),
+            Node::new_constant(1.0),
+        )]));
         for script in ["a = 1;", "\n\na = 1;\n\n"] {
             assert_eq!(script.parse::<Node>().unwrap(), expected, "{script:?}");
             assert_eq!(Node::try_from(script).unwrap(), expected, "{script:?}");
@@ -1274,12 +1229,10 @@ mod tests {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("a".to_string()),
-                Node::new_inferior_with_values(Node::new_constant(1.0), Node::new_constant(2.0)),
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("a".to_string()),
+            Node::new_inferior_with_values(Node::new_constant(1.0), Node::new_constant(2.0)),
+        )]));
 
         assert_eq!(result, expected);
     }
@@ -1301,12 +1254,10 @@ mod tests_for {
         range_node.add_child(Node::new_constant(1.0));
         range_node.add_child(Node::new_constant(3.0));
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable("vals".to_string()),
-                range_node,
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable("vals".to_string()),
+            range_node,
+        )]));
 
         assert_eq!(ast, expected);
     }
@@ -1330,15 +1281,13 @@ mod tests_for {
             ),
         )];
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(
-                    Node::new_variable("total".to_string()),
-                    Node::new_constant(0.0),
-                ),
-                Node::new_for_each("i".to_string(), Box::new(range_node), body),
-            ],
-        });
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(
+                Node::new_variable("total".to_string()),
+                Node::new_constant(0.0),
+            ),
+            Node::new_for_each("i".to_string(), Box::new(range_node), body),
+        ]));
 
         assert_eq!(ast, expected);
     }
@@ -1364,15 +1313,13 @@ mod tests_for {
             ),
         )];
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(
-                    Node::new_variable("sum".to_string()),
-                    Node::new_constant(0.0),
-                ),
-                Node::new_for_each("x".to_string(), Box::new(list_node), body),
-            ],
-        });
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(
+                Node::new_variable("sum".to_string()),
+                Node::new_constant(0.0),
+            ),
+            Node::new_for_each("x".to_string(), Box::new(list_node), body),
+        ]));
 
         assert_eq!(ast, expected);
     }
@@ -1405,19 +1352,14 @@ mod tests_if {
             ),
         ] {
             let script = format!("if a {operator} 1 {{ b = 2; }}");
-            let expected = Node::Base(NodeData {
-                children: vec![Node::If(IfData {
-                    children: vec![
-                        condition,
-                        Node::new_asign_with_values(
-                            Node::new_variable("b".into()),
-                            Node::new_constant(2.0),
-                        ),
-                    ],
-                    first_else: None,
-                    affected_vars: Vec::new(),
-                })],
-            });
+            let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+                condition,
+                vec![Node::new_asign_with_values(
+                    Node::new_variable("b".into()),
+                    Node::new_constant(2.0),
+                )],
+                None,
+            ))]));
             assert_eq!(
                 Node::try_from(script.as_str()).unwrap(),
                 expected,
@@ -1443,26 +1385,20 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_equal_with_values(
-                        Node::new_variable("a".to_string()),
-                        Node::new_constant(1.0),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("b".to_string()),
-                        Node::new_constant(2.0),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("b".to_string()),
-                        Node::new_constant(3.0),
-                    ),
-                ],
-                first_else: Some(2),
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_variable("a".to_string()),
+                Node::new_constant(1.0),
+            ),
+            vec![Node::new_asign_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(2.0),
+            )],
+            Some(vec![Node::new_asign_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(3.0),
+            )]),
+        ))]));
 
         assert_eq!(result, expected);
     }
@@ -1487,42 +1423,32 @@ mod tests_if {
 
         let result = Parser::new(tokens).parse().unwrap();
 
-        let inner_if = Node::If(IfData {
-            children: vec![
-                Node::new_equal_with_values(
-                    Node::new_variable("b".to_string()),
-                    Node::new_constant(2.0),
-                ),
-                Node::new_asign_with_values(
-                    Node::new_variable("c".to_string()),
-                    Node::new_constant(3.0),
-                ),
-                Node::new_asign_with_values(
-                    Node::new_variable("c".to_string()),
-                    Node::new_constant(4.0),
-                ),
-            ],
-            first_else: Some(2),
-            affected_vars: Vec::new(),
-        });
+        let inner_if = Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(2.0),
+            ),
+            vec![Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_constant(3.0),
+            )],
+            Some(vec![Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_constant(4.0),
+            )]),
+        ));
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_equal_with_values(
-                        Node::new_variable("a".to_string()),
-                        Node::new_constant(1.0),
-                    ),
-                    inner_if,
-                    Node::new_asign_with_values(
-                        Node::new_variable("c".to_string()),
-                        Node::new_constant(5.0),
-                    ),
-                ],
-                first_else: Some(2),
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_variable("a".to_string()),
+                Node::new_constant(1.0),
+            ),
+            vec![inner_if],
+            Some(vec![Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_constant(5.0),
+            )]),
+        ))]));
 
         assert_eq!(result, expected);
     }
@@ -1550,12 +1476,12 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let inner_if = Node::If(IfData {
-            children: vec![
-                Node::new_equal_with_values(
-                    Node::new_variable("b".to_string()),
-                    Node::new_constant(2.0),
-                ),
+        let inner_if = Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(2.0),
+            ),
+            vec![
                 Node::new_asign_with_values(
                     Node::new_variable("c".to_string()),
                     Node::new_constant(3.0),
@@ -1564,6 +1490,8 @@ mod tests_if {
                     Node::new_variable("d".to_string()),
                     Node::new_constant(4.0),
                 ),
+            ],
+            Some(vec![
                 Node::new_asign_with_values(
                     Node::new_variable("c".to_string()),
                     Node::new_constant(5.0),
@@ -1572,32 +1500,26 @@ mod tests_if {
                     Node::new_variable("d".to_string()),
                     Node::new_constant(6.0),
                 ),
-            ],
-            first_else: Some(3),
-            affected_vars: Vec::new(),
-        });
+            ]),
+        ));
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_equal_with_values(
-                        Node::new_variable("a".to_string()),
-                        Node::new_constant(1.0),
-                    ),
-                    inner_if,
-                    Node::new_asign_with_values(
-                        Node::new_variable("c".to_string()),
-                        Node::new_constant(7.0),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("d".to_string()),
-                        Node::new_constant(8.0),
-                    ),
-                ],
-                first_else: Some(2),
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_variable("a".to_string()),
+                Node::new_constant(1.0),
+            ),
+            vec![inner_if],
+            Some(vec![
+                Node::new_asign_with_values(
+                    Node::new_variable("c".to_string()),
+                    Node::new_constant(7.0),
+                ),
+                Node::new_asign_with_values(
+                    Node::new_variable("d".to_string()),
+                    Node::new_constant(8.0),
+                ),
+            ]),
+        ))]));
 
         assert_eq!(result, expected);
     }
@@ -1617,28 +1539,23 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_and_with_values(
-                        Node::new_equal_with_values(
-                            Node::new_variable("a".to_string()),
-                            Node::new_constant(1.0),
-                        ),
-                        Node::new_equal_with_values(
-                            Node::new_variable("b".to_string()),
-                            Node::new_constant(2.0),
-                        ),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("c".to_string()),
-                        Node::new_constant(3.0),
-                    ),
-                ],
-                first_else: None,
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_and_with_values(
+                Node::new_equal_with_values(
+                    Node::new_variable("a".to_string()),
+                    Node::new_constant(1.0),
+                ),
+                Node::new_equal_with_values(
+                    Node::new_variable("b".to_string()),
+                    Node::new_constant(2.0),
+                ),
+            ),
+            vec![Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_constant(3.0),
+            )],
+            None,
+        ))]));
 
         assert_eq!(result, expected);
 
@@ -1654,28 +1571,23 @@ mod tests_if {
         let parser = Parser::new(tokens.unwrap());
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_or_with_values(
-                        Node::new_equal_with_values(
-                            Node::new_variable("a".to_string()),
-                            Node::new_constant(1.0),
-                        ),
-                        Node::new_equal_with_values(
-                            Node::new_variable("b".to_string()),
-                            Node::new_constant(2.0),
-                        ),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("c".to_string()),
-                        Node::new_constant(3.0),
-                    ),
-                ],
-                first_else: None,
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_or_with_values(
+                Node::new_equal_with_values(
+                    Node::new_variable("a".to_string()),
+                    Node::new_constant(1.0),
+                ),
+                Node::new_equal_with_values(
+                    Node::new_variable("b".to_string()),
+                    Node::new_constant(2.0),
+                ),
+            ),
+            vec![Node::new_asign_with_values(
+                Node::new_variable("c".to_string()),
+                Node::new_constant(3.0),
+            )],
+            None,
+        ))]));
 
         assert_eq!(result, expected);
     }
@@ -1693,25 +1605,20 @@ mod tests_if {
         .unwrap();
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
-        let expected = Node::Base(NodeData {
-            children: vec![Node::If(IfData {
-                children: vec![
-                    Node::new_equal_with_values(
-                        Node::new_subtract_with_values(
-                            Node::new_variable("a".to_string()),
-                            Node::new_constant(1.0),
-                        ),
-                        Node::new_constant(1.0),
-                    ),
-                    Node::new_asign_with_values(
-                        Node::new_variable("b".to_string()),
-                        Node::new_constant(2.0),
-                    ),
-                ],
-                first_else: None,
-                affected_vars: Vec::new(),
-            })],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::If(IfData::new(
+            Node::new_equal_with_values(
+                Node::new_subtract_with_values(
+                    Node::new_variable("a".to_string()),
+                    Node::new_constant(1.0),
+                ),
+                Node::new_constant(1.0),
+            ),
+            vec![Node::new_asign_with_values(
+                Node::new_variable("b".to_string()),
+                Node::new_constant(2.0),
+            )],
+            None,
+        ))]));
         assert_eq!(result, expected);
     }
 
@@ -1732,32 +1639,29 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(
+                Node::new_variable("x".to_string()),
+                Node::new_constant(2.0),
+            ),
+            Node::If(IfData::new(
+                Node::new_equal_with_values(
                     Node::new_variable("x".to_string()),
-                    Node::new_constant(2.0),
+                    Node::new_constant(1.0),
                 ),
-                Node::If(IfData {
-                    children: vec![
-                        Node::new_equal_with_values(
-                            Node::new_variable("x".to_string()),
-                            Node::new_constant(1.0),
-                        ),
-                        Node::new_asign_with_values(
-                            Node::new_variable("z".to_string()),
-                            Node::new_constant(3.0),
-                        ),
-                        Node::new_asign_with_values(
-                            Node::new_variable("w".to_string()),
-                            Node::new_constant(4.0),
-                        ),
-                    ],
-                    first_else: None,
-                    affected_vars: Vec::new(),
-                }),
-            ],
-        });
+                vec![
+                    Node::new_asign_with_values(
+                        Node::new_variable("z".to_string()),
+                        Node::new_constant(3.0),
+                    ),
+                    Node::new_asign_with_values(
+                        Node::new_variable("w".to_string()),
+                        Node::new_constant(4.0),
+                    ),
+                ],
+                None,
+            )),
+        ]));
 
         assert_eq!(result, expected);
     }
@@ -1779,26 +1683,18 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
-                Node::new_asign_with_values(Node::new_variable("y".to_string()), Node::False),
-                Node::If(IfData {
-                    children: vec![
-                        Node::new_equal_with_values(
-                            Node::new_variable("x".to_string()),
-                            Node::True,
-                        ),
-                        Node::new_asign_with_values(
-                            Node::new_variable("z".to_string()),
-                            Node::new_constant(3.0),
-                        ),
-                    ],
-                    first_else: None,
-                    affected_vars: Vec::new(),
-                }),
-            ],
-        });
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
+            Node::new_asign_with_values(Node::new_variable("y".to_string()), Node::False),
+            Node::If(IfData::new(
+                Node::new_equal_with_values(Node::new_variable("x".to_string()), Node::True),
+                vec![Node::new_asign_with_values(
+                    Node::new_variable("z".to_string()),
+                    Node::new_constant(3.0),
+                )],
+                None,
+            )),
+        ]));
 
         assert_eq!(result, expected);
     }
@@ -1817,22 +1713,17 @@ mod tests_if {
         let parser = Parser::new(tokens);
         let result = parser.parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
-                Node::If(IfData {
-                    children: vec![
-                        Node::new_variable("x".to_string()),
-                        Node::new_asign_with_values(
-                            Node::new_variable("b".to_string()),
-                            Node::new_constant(2.0),
-                        ),
-                    ],
-                    first_else: None,
-                    affected_vars: Vec::new(),
-                }),
-            ],
-        });
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
+            Node::If(IfData::new(
+                Node::new_variable("x".to_string()),
+                vec![Node::new_asign_with_values(
+                    Node::new_variable("b".to_string()),
+                    Node::new_constant(2.0),
+                )],
+                None,
+            )),
+        ]));
 
         assert_eq!(result, expected);
     }
@@ -1850,26 +1741,24 @@ mod tests_if {
         let tokens = Lexer::new(script).tokenize().unwrap();
         let nodes = Parser::new(tokens).parse().unwrap();
 
-        let expected = Node::Base(NodeData {
-            children: vec![
-                Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
-                Node::new_asign_with_values(Node::new_variable("y".to_string()), Node::False),
-                Node::new_asign_with_values(
-                    Node::new_variable("z".to_string()),
-                    Node::new_and_with_values(
-                        Node::new_variable("x".to_string()),
-                        Node::new_variable("y".to_string()),
-                    ),
+        let expected = Node::Base(NodeData::new(vec![
+            Node::new_asign_with_values(Node::new_variable("x".to_string()), Node::True),
+            Node::new_asign_with_values(Node::new_variable("y".to_string()), Node::False),
+            Node::new_asign_with_values(
+                Node::new_variable("z".to_string()),
+                Node::new_and_with_values(
+                    Node::new_variable("x".to_string()),
+                    Node::new_variable("y".to_string()),
                 ),
-                Node::new_asign_with_values(
-                    Node::new_variable("w".to_string()),
-                    Node::new_or_with_values(
-                        Node::new_variable("x".to_string()),
-                        Node::new_variable("y".to_string()),
-                    ),
+            ),
+            Node::new_asign_with_values(
+                Node::new_variable("w".to_string()),
+                Node::new_or_with_values(
+                    Node::new_variable("x".to_string()),
+                    Node::new_variable("y".to_string()),
                 ),
-            ],
-        });
+            ),
+        ]));
 
         assert_eq!(nodes, expected);
     }
@@ -1880,12 +1769,10 @@ mod expression_tests {
     use super::*;
 
     fn assert_assignment(script: &str, target: &str, expression: Node) {
-        let expected = Node::Base(NodeData {
-            children: vec![Node::new_asign_with_values(
-                Node::new_variable(target.to_owned()),
-                expression,
-            )],
-        });
+        let expected = Node::Base(NodeData::new(vec![Node::new_asign_with_values(
+            Node::new_variable(target.to_owned()),
+            expression,
+        )]));
         let parsed = script
             .parse::<Node>()
             .unwrap_or_else(|error| panic!("{script}: {error}"));
@@ -1936,11 +1823,19 @@ mod expression_tests {
     #[test]
     fn discount_factor_accepts_an_optional_curve_name() {
         for (script, curve) in [
+            (r#"x = DF("2025-06-01");"#, None),
+            (r#"x = DF("2025-06-01", "curve");"#, Some("curve".into())),
             (r#"x = Df("2025-06-01");"#, None),
             (r#"x = Df("2025-06-01", "curve");"#, Some("curve".into())),
         ] {
             assert_assignment(script, "x", Node::new_df(Date::new(2025, 6, 1), curve));
         }
+    }
+
+    #[test]
+    fn discount_factor_keeps_lowercase_identifiers_case_sensitive() {
+        assert_assignment("df = 1;", "df", Node::new_constant(1.0));
+        assert!(r#"x = df("2025-06-01");"#.parse::<Node>().is_err());
     }
 
     #[test]
@@ -1971,9 +1866,7 @@ mod expression_tests {
     }
 
     fn maximum(left: Node, right: Node) -> Node {
-        Node::Max(NodeData {
-            children: vec![left, right],
-        })
+        Node::Max(NodeData::new(vec![left, right]))
     }
 
     #[test]
@@ -2003,9 +1896,10 @@ mod expression_tests {
 
     #[test]
     fn function_call_without_assignment_is_a_statement() {
-        let expected = Node::Base(NodeData {
-            children: vec![maximum(Node::new_constant(1.0), Node::new_constant(2.0))],
-        });
+        let expected = Node::Base(NodeData::new(vec![maximum(
+            Node::new_constant(1.0),
+            Node::new_constant(2.0),
+        )]));
         assert_eq!("max(1, 2);".parse::<Node>().unwrap(), expected);
     }
 
@@ -2016,10 +1910,11 @@ mod expression_tests {
             Node::new_spot(Currency::CLP, Currency::USD, None),
             Node::new_constant(900.0),
         );
-        let payment = Node::Pays(PaysData {
-            children: vec![maximum(intrinsic, Node::new_constant(0.0))],
-            ..PaysData::default()
-        });
+        let payment = Node::Pays(PaysData::new(
+            vec![maximum(intrinsic, Node::new_constant(0.0))],
+            None,
+            None,
+        ));
         assert_assignment(script, "call", payment);
     }
 
@@ -2035,14 +1930,11 @@ mod expression_tests {
                 Some(Currency::EUR),
             ),
         ] {
-            let payment = Node::Pays(PaysData {
-                children: vec![Node::new_constant(100.0)],
+            let payment = Node::Pays(PaysData::new(
+                vec![Node::new_constant(100.0)],
                 date,
                 currency,
-                id: None,
-                df_id: None,
-                spot_id: None,
-            });
+            ));
             let total = Node::new_add_with_values(Node::new_variable("prd".into()), payment);
             assert_assignment(script, "prd", total);
         }

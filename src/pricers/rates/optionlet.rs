@@ -1,8 +1,7 @@
 //! Shared lifecycle for one rate optionlet and a strip of optionlets.
 
-use super::{
-    closedformblackcapletpricer::black_value, closedformhullwhitecapletpricer::hull_white_value,
-};
+use std::collections::HashSet;
+
 use crate::{
     ad::{Recorded, Recording, RecordingScope},
     core::{
@@ -12,7 +11,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricerstate::PricerState,
@@ -29,7 +28,6 @@ use crate::{
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::Strike,
 };
-use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(super) enum Model {
@@ -86,7 +84,8 @@ impl<'a> From<&'a CapletFloorletTrade> for Position<'a> {
 }
 
 impl Position<'_> {
-    pub(super) fn market_data_request(
+    /// Requests the projection curve, model inputs and collateral discount curves.
+    pub fn market_data_request(
         &self,
         model: Model,
         policy: Option<&dyn DiscountPolicy>,
@@ -110,7 +109,7 @@ impl Position<'_> {
         MarketDataRequest::new(
             Some(elements),
             Some(Vec::new()),
-            Some(vec![FxRequest::single(self.instrument.currency())]),
+            Some(vec![FXRequest::single(self.instrument.currency())]),
         )
     }
 
@@ -126,7 +125,8 @@ impl Position<'_> {
             .collect()
     }
 
-    pub(super) fn evaluate(
+    /// Values all unsettled optionlets and collects the requested exposures.
+    pub fn evaluate(
         self,
         model: Model,
         policy: Option<&dyn DiscountPolicy>,
@@ -199,11 +199,12 @@ impl Position<'_> {
     }
 }
 
+/// Curves and fixings for the benchmark and for discounting the coupon payment.
 pub(super) struct OptionletMarket {
     data: MarketData,
-    pub(super) today: Date,
-    pub(super) projection_index: MarketIndex,
-    pub(super) discount_index: MarketIndex,
+    today: Date,
+    projection_index: MarketIndex,
+    discount_index: MarketIndex,
 }
 
 impl PricerState for OptionletMarket {
@@ -217,6 +218,21 @@ impl PricerState for OptionletMarket {
 }
 
 impl OptionletMarket {
+    /// Returns the valuation date from which time to fixing is measured.
+    pub const fn today(&self) -> Date {
+        self.today
+    }
+
+    /// Returns the index whose curve projects future coupon fixings.
+    pub const fn projection_index(&self) -> &MarketIndex {
+        &self.projection_index
+    }
+
+    /// Whether the benchmark curve also discounts the payment.
+    pub fn uses_projection_for_discounting(&self) -> bool {
+        self.projection_index == self.discount_index
+    }
+
     fn observed_or_projected_rate(
         &self,
         coupon: &CapletFloorlet,
@@ -234,18 +250,18 @@ impl OptionletMarket {
         let projection_curve = self
             .get_discount_curve_element(&self.projection_index)?
             .curve();
-        index_rate.forward_from_discounts(
-            start,
-            end,
-            projection_curve.discount_factor(start)?,
-            projection_curve.discount_factor(end)?,
-        )
+        let factor =
+            projection_curve.discount_factor(start)? / projection_curve.discount_factor(end)?;
+        let years = index_rate.day_counter().year_fraction(start, end);
+        index_rate.rate_from_factor(factor, years)
     }
 
-    pub(super) fn payment_discount(&self, coupon: &CapletFloorlet) -> Result<Recorded> {
-        self.get_discount_curve_element(&self.discount_index)?
-            .curve()
-            .discount_factor(coupon.payment_date())
+    /// Discounts a payment using the curve selected by the collateral policy.
+    pub fn discount_payment(&self, payment_date: Date, amount: Recorded) -> Result<Recorded> {
+        let curve = self
+            .get_discount_curve_element(&self.discount_index)?
+            .curve();
+        Ok(curve.discount_factor(payment_date)? * amount)
     }
 
     fn unit_value(&self, coupon: &CapletFloorlet, model: Model) -> Result<Recorded> {
@@ -262,7 +278,7 @@ impl OptionletMarket {
         // resolved strike for the derivative of this valuation.
         let strike = match coupon.strike() {
             Strike::Absolute(strike) => strike,
-            Strike::Atm => rate.value(),
+            Strike::ATM => rate.value(),
             Strike::Relative(proportion) => rate.value() * (1.0 + proportion),
         };
         let index_day_counter = index_rate.day_counter();
@@ -280,8 +296,8 @@ impl OptionletMarket {
             return inputs.intrinsic_value(self);
         }
         match model {
-            Model::Black => black_value(&inputs, self),
-            Model::HullWhite { alpha, sigma } => hull_white_value(&inputs, self, alpha, sigma),
+            Model::Black => inputs.black_value(self),
+            Model::HullWhite { alpha, sigma } => inputs.hull_white_value(self, alpha, sigma),
         }
     }
 
@@ -294,7 +310,7 @@ impl OptionletMarket {
             Ok(())
         };
         let projection =
-            (self.projection_index != self.discount_index).then_some(&self.projection_index);
+            (!self.uses_projection_for_discounting()).then_some(&self.projection_index);
         for index in std::iter::once(&self.discount_index).chain(projection) {
             let curve = self.get_discount_curve_element(index)?.curve();
             for (label, pillar) in curve.pillars().unwrap_or_default() {
@@ -320,23 +336,52 @@ impl OptionletMarket {
     }
 }
 
+/// Benchmark fixing or forward, resolved strike and payment conventions for one coupon.
 pub(super) struct OptionletInputs<'a> {
-    pub(super) coupon: &'a CapletFloorlet,
-    pub(super) rate: Recorded,
-    pub(super) strike: f64,
-    pub(super) index_day_counter: DayCounter,
-    pub(super) coupon_accrual_fraction: f64,
+    coupon: &'a CapletFloorlet,
+    rate: Recorded,
+    strike: f64,
+    index_day_counter: DayCounter,
+    coupon_accrual_fraction: f64,
 }
 
 impl OptionletInputs<'_> {
-    pub(super) fn intrinsic_value(&self, market: &OptionletMarket) -> Result<Recorded> {
+    /// Returns the caplet or floorlet contract and its payment dates.
+    pub const fn coupon(&self) -> &CapletFloorlet {
+        self.coupon
+    }
+
+    /// Returns the observed or projected benchmark rate in decimal units.
+    pub const fn rate(&self) -> Recorded {
+        self.rate
+    }
+
+    /// Returns the absolute decimal strike fixed for this valuation.
+    pub const fn strike(&self) -> f64 {
+        self.strike
+    }
+
+    /// Returns the benchmark basis used to measure option expiry and accrual.
+    pub const fn index_day_counter(&self) -> DayCounter {
+        self.index_day_counter
+    }
+
+    /// Returns the contractual payment year fraction, including any override.
+    pub const fn coupon_accrual_fraction(&self) -> f64 {
+        self.coupon_accrual_fraction
+    }
+
+    /// Returns the discounted intrinsic payoff per unit of notional.
+    pub fn intrinsic_value(&self, market: &OptionletMarket) -> Result<Recorded> {
         let payoff = match self.coupon.payoff_type() {
             CapletFloorletType::Caplet => self.rate - self.strike,
             CapletFloorletType::Floorlet => Recorded::from(self.strike) - self.rate,
         };
-        Ok(market.payment_discount(self.coupon)?
-            * payoff.max(Recorded::zero())
-            * self.coupon_accrual_fraction)
+        let intrinsic = payoff.max(Recorded::zero());
+        Ok(
+            market.discount_payment(self.coupon.payment_date(), intrinsic)?
+                * self.coupon_accrual_fraction,
+        )
     }
 }
 
@@ -362,8 +407,34 @@ pub(super) mod test_support {
     }
 
     pub struct FlatMarket {
-        pub evaluation_date: Date,
-        pub market_data: MarketData,
+        evaluation_date: Date,
+        market_data: MarketData,
+    }
+
+    impl FlatMarket {
+        /// Selects the currency for reporting the USD payment.
+        pub fn with_reporting_currency(mut self, currency: Currency, fx: FXStore) -> Self {
+            self.market_data = self
+                .market_data
+                .with_base_currency(currency)
+                .with_fx_store(fx);
+            self
+        }
+
+        /// Moves the valuation date across fixing and settlement boundaries.
+        pub const fn set_evaluation_date(&mut self, date: Date) {
+            self.evaluation_date = date;
+        }
+
+        /// Returns the curves, historical fixings and FX rates for this market.
+        pub const fn market_data(&self) -> &MarketData {
+            &self.market_data
+        }
+
+        /// Gives tests access to replace an observation or a volatility surface.
+        pub const fn market_data_mut(&mut self) -> &mut MarketData {
+            &mut self.market_data
+        }
     }
 
     impl MarketDataProvider for FlatMarket {
@@ -376,12 +447,8 @@ pub(super) mod test_support {
         }
     }
 
-    /// One USD curve, quoted as a simple annual rate on ACT/360.
-    pub fn flat_market(rate: f64) -> FlatMarket {
-        flat_market_with_day_counter(rate, DayCounter::Actual360)
-    }
-
-    pub fn flat_market_with_day_counter(rate: f64, curve_day_counter: DayCounter) -> FlatMarket {
+    /// A USD discount curve with simple interest on the supplied annual basis.
+    pub fn flat_market(rate: f64, curve_day_counter: DayCounter) -> FlatMarket {
         let index = MarketIndex::TermSOFR3m;
         let curve_rate =
             RateDefinition::new(curve_day_counter, Compounding::Simple, Frequency::Annual);
@@ -400,7 +467,7 @@ pub(super) mod test_support {
 
     /// All four Black quotes are equal, so a parallel shift has unit weight.
     pub fn black_market(rate: f64, volatility: f64) -> FlatMarket {
-        let mut provider = flat_market(rate);
+        let mut provider = flat_market(rate, DayCounter::Actual360);
         let index = MarketIndex::TermSOFR3m;
         let smile = BTreeMap::from([
             (F64Key::new(0.01), Recorded::from(volatility)),

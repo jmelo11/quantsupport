@@ -17,7 +17,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     models::modelconfiguration::SimulationConfiguration,
     quotes::{
-        fixingstore::FixingStore, fxstore::FxStore, quote::Level, quoteselector::QuoteSelector,
+        fixingstore::FixingStore, fxstore::FXStore, quote::Level, quoteselector::QuoteSelector,
         quotestore::QuoteStore,
     },
     rates::bootstrapping::{
@@ -61,7 +61,7 @@ pub struct PricingContext {
     /// The fixing store provides access to historical fixing values for indices and other reference data.
     fixing_store: FixingStore,
     /// Exchange rate store for FX spot rates used in cross-currency discounting.
-    fx_store: FxStore,
+    fx_store: FXStore,
     /// Curve specifications for curve construction.    
     curve_configurations: Vec<CurveConfiguration>,
     /// Direct quote-based dividend curve specifications.
@@ -131,7 +131,7 @@ impl PricingContext {
             quote_store: QuoteStore::default(),
             quote_level: Level::Mid,
             fixing_store: FixingStore::default(),
-            fx_store: FxStore::default(),
+            fx_store: FXStore::default(),
             curve_configurations: Vec::new(),
             dividend_curve_configurations: Vec::new(),
             credit_curve_configurations: Vec::new(),
@@ -218,7 +218,7 @@ impl PricingContext {
 
     /// Returns the exchange rate store.
     #[must_use]
-    pub const fn fx_store(&self) -> &FxStore {
+    pub const fn fx_store(&self) -> &FXStore {
         &self.fx_store
     }
 
@@ -272,7 +272,7 @@ impl PricingContext {
 
     /// Sets the FX store.
     #[must_use]
-    pub fn with_fx_store(mut self, fx_store: FxStore) -> Self {
+    pub fn with_fx_store(mut self, fx_store: FXStore) -> Self {
         self.invalidate_market();
         self.fx_store = fx_store;
         self
@@ -779,12 +779,12 @@ impl PricingContext {
                 .iter()
                 .any(|request| request.is_pair() || request.base() != self.base_currency)
             {
-                FxStore::from_records(self.fx_store.records())
+                FXStore::from_records(self.fx_store.records())
             } else {
-                FxStore::new()
+                FXStore::new()
             }
         } else {
-            FxStore::new()
+            FXStore::new()
         };
 
         // 4. Assemble final MarketData.
@@ -988,7 +988,7 @@ mod tests {
                 }],
                 "n_paths": 4, "seed": 42, "frequency": "Quarterly"
             }))?;
-            XvaEngine::new(&ctx, config)?;
+            XVAEngine::new(&ctx, config)?;
         }
         Ok(())
     }

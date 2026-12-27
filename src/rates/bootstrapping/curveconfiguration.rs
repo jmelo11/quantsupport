@@ -398,7 +398,7 @@ impl CurveConfiguration {
                     set.insert(xccy.domestic_forward_index());
                     set.insert(xccy.foreign_forward_index());
                 }
-                CalibrationInstrumentType::FxForward(fwd, _) => {
+                CalibrationInstrumentType::FXForward(fwd, _) => {
                     if let Ok(idx) = policy.discount_index_for_currency(fwd.base_currency()) {
                         set.insert(idx);
                     }
@@ -527,7 +527,7 @@ mod tests {
         ] {
             let mut suffix = [""; 23];
             suffix[..4].copy_from_slice(&["Annual", "Annual", "0", "2"]);
-            suffix[8] = "UnitedStates(Sofr)";
+            suffix[8] = "UnitedStates(SOFR)";
             suffix[22] = pillar;
             let identifier = format!("OIS_USD_SOFR_1Y_{}", suffix.join("_"));
             let config: CurveConfiguration = serde_json::from_value(serde_json::json!({

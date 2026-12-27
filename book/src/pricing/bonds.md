@@ -167,13 +167,13 @@ let bond = MakeSteppedCouponBond::<Recorded>::default()
     .with_currency(Currency::USD)
     .with_payment_frequency(Frequency::Semiannual)
     .with_coupons(vec![
-        CashflowType::fixed(0.045),
+        CashflowType::fixed(0.045, DayCounter::Actual365),
         CashflowType::floating(
             MarketIndex::SOFR,
             0.006,
             Some(0.0),
             Some(0.06),
-        ),
+        )?,
     ])
     .with_notional_percentages(vec![1.0, 0.90, 0.75])
     .with_call_schedule(vec![
@@ -201,8 +201,10 @@ an index stored on the instrument is not used unless the policy says so.
 `FixedIncomeDiscountPolicy::new(prefer_instrument_index)` controls whether the
 instrument's index is preferred.
 
-`CashflowType::fixed` and `CashflowType::floating` create coupon templates. The
-builder fits each template to the generated dates and outstanding notional.
+`CashflowType::fixed` and `CashflowType::floating` create coupon templates.
+Floating coupons require an interest rate index with a day-count convention,
+including when the contract specifies a floor or cap. The builder fits each
+template to the generated dates and outstanding notional.
 Rates, spreads, payoff operations, and fixed-rate conventions are kept, unless
 you override the day counter.
 

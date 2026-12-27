@@ -107,67 +107,70 @@ fn bond_option_value(
     Recorded::from(strike_factor) * price
 }
 
-pub(super) fn hull_white_value(
-    inputs: &OptionletInputs<'_>,
-    market: &OptionletMarket,
-    alpha: f64,
-    sigma: f64,
-) -> Result<Recorded> {
-    let coupon = inputs.coupon;
-    let index_day_counter = inputs.index_day_counter;
-    let start_date = coupon.start_accrual_date();
-    if coupon.fixing_date() > start_date || coupon.payment_date() < coupon.fixing_date() {
-        return Err(QSError::InvalidValueErr(
-            "Hull-White fixing must be on or before accrual start and payment".into(),
-        ));
-    }
-    let time = |date| index_day_counter.year_fraction(market.today, date);
-    let time_to_fixing = time(coupon.fixing_date());
-    if time_to_fixing <= 0.0 || sigma == 0.0 {
-        return inputs.intrinsic_value(market);
-    }
-    let end_date = coupon.end_accrual_date();
-    let (volatility, adjustment) = payment_measure_parameters(
-        alpha,
-        sigma,
-        time_to_fixing,
-        time(start_date),
-        time(end_date),
-        time(coupon.payment_date()),
-    );
-    let index_accrual_fraction =
-        index_day_counter.year_fraction(start_date, coupon.end_accrual_date());
-    let strike_factor = index_accrual_fraction.mul_add(inputs.strike, 1.0);
-    if index_accrual_fraction <= 0.0
-        || strike_factor <= 0.0
-        || !adjustment.is_finite()
-        || adjustment <= 0.0
-        || !volatility.is_finite()
-        || volatility < 0.0
-    {
-        return Err(QSError::InvalidValueErr(
-            "Invalid Hull-White accrual, bond strike or bond volatility".into(),
-        ));
-    }
-    if volatility == 0.0 {
-        return inputs.intrinsic_value(market);
-    }
-    let projection = market
-        .get_discount_curve_element(&market.projection_index)?
-        .curve();
-    let discount_at_start = projection.discount_factor(start_date)?;
-    let discount_at_end = projection.discount_factor(end_date)?;
-    let value = bond_option_value(
-        coupon.payoff_type(),
-        strike_factor,
-        volatility,
-        discount_at_start * adjustment,
-        discount_at_end,
-    ) * (inputs.coupon_accrual_fraction / index_accrual_fraction);
-    if market.projection_index == market.discount_index && coupon.payment_date() == end_date {
-        Ok(value)
-    } else {
-        Ok(value * market.payment_discount(coupon)? / discount_at_end)
+impl OptionletInputs<'_> {
+    /// Returns the discounted Hull–White payoff per unit of notional.
+    pub fn hull_white_value(
+        &self,
+        market: &OptionletMarket,
+        alpha: f64,
+        sigma: f64,
+    ) -> Result<Recorded> {
+        let coupon = self.coupon();
+        let index_day_counter = self.index_day_counter();
+        let start_date = coupon.start_accrual_date();
+        if coupon.fixing_date() > start_date || coupon.payment_date() < coupon.fixing_date() {
+            return Err(QSError::InvalidValueErr(
+                "Hull-White fixing must be on or before accrual start and payment".into(),
+            ));
+        }
+        let time = |date| index_day_counter.year_fraction(market.today(), date);
+        let time_to_fixing = time(coupon.fixing_date());
+        if time_to_fixing <= 0.0 || sigma == 0.0 {
+            return self.intrinsic_value(market);
+        }
+        let end_date = coupon.end_accrual_date();
+        let (volatility, adjustment) = payment_measure_parameters(
+            alpha,
+            sigma,
+            time_to_fixing,
+            time(start_date),
+            time(end_date),
+            time(coupon.payment_date()),
+        );
+        let index_accrual_fraction =
+            index_day_counter.year_fraction(start_date, coupon.end_accrual_date());
+        let strike_factor = index_accrual_fraction.mul_add(self.strike(), 1.0);
+        if index_accrual_fraction <= 0.0
+            || strike_factor <= 0.0
+            || !adjustment.is_finite()
+            || adjustment <= 0.0
+            || !volatility.is_finite()
+            || volatility < 0.0
+        {
+            return Err(QSError::InvalidValueErr(
+                "Invalid Hull-White accrual, bond strike or bond volatility".into(),
+            ));
+        }
+        if volatility == 0.0 {
+            return self.intrinsic_value(market);
+        }
+        let projection = market
+            .get_discount_curve_element(market.projection_index())?
+            .curve();
+        let discount_at_start = projection.discount_factor(start_date)?;
+        let discount_at_end = projection.discount_factor(end_date)?;
+        let value = bond_option_value(
+            coupon.payoff_type(),
+            strike_factor,
+            volatility,
+            discount_at_start * adjustment,
+            discount_at_end,
+        ) * (self.coupon_accrual_fraction() / index_accrual_fraction);
+        if market.uses_projection_for_discounting() && coupon.payment_date() == end_date {
+            Ok(value)
+        } else {
+            Ok(market.discount_payment(coupon.payment_date(), value)? / discount_at_end)
+        }
     }
 }
 
@@ -228,7 +231,7 @@ mod tests {
         let result = engine.evaluate(
             &trade(kind, strike),
             &[Request::Value],
-            &flat_market(SIMPLE_RATE),
+            &flat_market(SIMPLE_RATE, DayCounter::Actual360),
         )?;
         result
             .price()
@@ -289,7 +292,11 @@ mod tests {
         let trade = CapletFloorletTrade::new(option, today(), 1_000_000.0, Side::LongReceive);
         let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
         let error = engine
-            .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))
+            .evaluate(
+                &trade,
+                &[Request::Value],
+                &flat_market(SIMPLE_RATE, DayCounter::Actual360),
+            )
             .err()
             .ok_or("expected an error")?;
         assert!(
@@ -313,12 +320,16 @@ mod tests {
             end,
             end,
             CapletFloorletType::Caplet,
-            Strike::Atm,
+            Strike::ATM,
         );
         let trade = CapletFloorletTrade::new(option, today(), NOTIONAL_USD, Side::LongReceive);
         let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
         let actual = engine
-            .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
+            .evaluate(
+                &trade,
+                &[Request::Value],
+                &flat_market(SIMPLE_RATE, DayCounter::Actual360),
+            )?
             .price()
             .ok_or("missing price")?;
 
@@ -354,7 +365,11 @@ mod tests {
             let trade = CapletFloorletTrade::new(option, today(), NOTIONAL_USD, Side::LongReceive);
             let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, sigma);
             Ok(engine
-                .evaluate(&trade, &[Request::Value], &flat_market(SIMPLE_RATE))?
+                .evaluate(
+                    &trade,
+                    &[Request::Value],
+                    &flat_market(SIMPLE_RATE, DayCounter::Actual360),
+                )?
                 .price()
                 .ok_or("missing price")?)
         };
@@ -382,11 +397,9 @@ mod tests {
     #[test]
     fn hw_caplet_sensitivities_bump_and_reprice() -> Result<()> {
         let engine = ClosedFormHullWhiteCapletPricer::new(MEAN_REVERSION, SHORT_RATE_VOL);
-        check_curve_risk(
-            &engine,
-            &trade(CapletFloorletType::Caplet, 0.05),
-            flat_market,
-        )
+        check_curve_risk(&engine, &trade(CapletFloorletType::Caplet, 0.05), |rate| {
+            flat_market(rate, DayCounter::Actual360)
+        })
     }
 
     #[test]

@@ -83,18 +83,7 @@ where
     /// Rolls the reference date while preserving the tenors and zero rates.
     ///
     /// # Errors
-    /// Returns an error for differentiate rolls or invalid shifted pillar dates.
-    pub fn advance_to_period(
-        &self,
-        period: Period,
-    ) -> Result<Rc<dyn InterestRatesTermStructure<T>>> {
-        self.advance_to_date(self.reference_date() + period)
-    }
-
-    /// Rolls the reference date while preserving the tenors and zero rates.
-    ///
-    /// # Errors
-    /// Returns an error for differentiate rolls or invalid shifted pillar dates.
+    /// Returns an error for a reference date before the curve origin or invalid shifted pillar dates.
     pub fn advance_to_date(&self, date: Date) -> Result<Rc<dyn InterestRatesTermStructure<T>>> {
         if date < self.reference_date() {
             return Err(QSError::InvalidValueErr(
@@ -308,9 +297,7 @@ mod tests {
         );
         let rolled = curve.advance_to_date(start)?;
         assert_eq!(rolled.reference_date(), start);
-        assert!(curve
-            .advance_to_period(Period::new(-1, TimeUnit::Days))
-            .is_err());
+        assert!(curve.advance_to_date(reference - 1).is_err());
         assert!(TenorBasedZeroRateTermStructure::<f64>::new(
             reference,
             vec![],

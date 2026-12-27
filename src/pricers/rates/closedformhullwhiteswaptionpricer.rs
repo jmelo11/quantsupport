@@ -6,7 +6,7 @@ use crate::{
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -626,7 +626,7 @@ impl Pricer for ClosedFormHullWhiteSwaptionPricer {
         }
         request = request.with_constructed_elements_request(elements);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -770,7 +770,7 @@ mod tests {
             }
         };
         let calibration = ModelCalibrationConfiguration::new(source)
-            .with_calibration_basket(CalibrationBasket::all().with_strike(Strike::Atm));
+            .with_calibration_basket(CalibrationBasket::all().with_strike(Strike::ATM));
         let configuration = PricerConfiguration::new(
             InstrumentType::EuropeanSwaption,
             PricerImplementation::HullWhiteClosedForm,

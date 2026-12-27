@@ -100,9 +100,11 @@ pub enum InstrumentType {
     /// Fixed-versus-floating cross-currency swap.
     FixFloatCrossCurrencySwap,
     /// Foreign-exchange forward.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// European foreign-exchange option.
-    FxEuropeanOption,
+    #[serde(rename = "FxEuropeanOption", alias = "FXEuropeanOption")]
+    FXEuropeanOption,
     /// European equity option.
     EquityEuropeanOption,
     /// Credit default swap.
@@ -331,7 +333,8 @@ pub enum PricerImplementation {
     /// Closed-form Hull-White option valuation.
     HullWhiteClosedForm,
     /// Dedicated FX-forward valuation.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// Dedicated credit-default-swap valuation.
     CreditDefaultSwap,
     /// Dedicated short-rate-futures valuation.
@@ -417,10 +420,10 @@ impl PricerConfiguration {
             | InstrumentType::FixFloatCrossCurrencySwap => {
                 matches!(self.pricer, PricerImplementation::DiscountedCashflow)
             }
-            InstrumentType::FxForward => {
-                matches!(self.pricer, PricerImplementation::FxForward)
+            InstrumentType::FXForward => {
+                matches!(self.pricer, PricerImplementation::FXForward)
             }
-            InstrumentType::FxEuropeanOption
+            InstrumentType::FXEuropeanOption
             | InstrumentType::EquityEuropeanOption
             | InstrumentType::CapFloor
             | InstrumentType::CapletFloorlet => matches!(
@@ -462,7 +465,7 @@ impl PricerConfiguration {
             | PricerImplementation::BlackClosedForm
             | PricerImplementation::BlackMonteCarlo
             | PricerImplementation::HullWhiteClosedForm
-            | PricerImplementation::FxForward
+            | PricerImplementation::FXForward
             | PricerImplementation::CreditDefaultSwap
             | PricerImplementation::RateFutures => {}
         }

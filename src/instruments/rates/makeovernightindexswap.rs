@@ -4,7 +4,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     instruments::{
         cashflows::{cashflowtype::CashflowType, leg::Leg},
-        rates::{oisconventions::OisConventions, overnightindexswap::OvernightIndexSwap},
+        rates::{oisconventions::OISConventions, overnightindexswap::OvernightIndexSwap},
     },
     rates::{
         compounding::Compounding,
@@ -40,7 +40,7 @@ pub struct MakeOvernightIndexSwap<T: Scalar> {
     side: Side,
     effective_date: Option<Date>,
     termination_date: Option<Date>,
-    conventions: OisConventions,
+    conventions: OISConventions,
     marker: std::marker::PhantomData<T>,
 }
 
@@ -55,7 +55,7 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
     /// Settlement lag and forward-start conventions are applied during resolution.
     #[must_use]
     pub fn from_tenor(index: MarketIndex, tenor: Period, fixed_rate: f64) -> Self {
-        let conventions = OisConventions::for_index(&index);
+        let conventions = OISConventions::for_index(&index);
         Self {
             index,
             reference_date: None,
@@ -109,7 +109,7 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
 
     /// Replaces the convention preset.
     #[must_use]
-    pub fn with_conventions(mut self, conventions: OisConventions) -> Self {
+    pub fn with_conventions(mut self, conventions: OISConventions) -> Self {
         self.conventions = conventions;
         self.first_coupon_tenor = None;
         self.next_to_last_coupon_tenor = None;
@@ -330,9 +330,9 @@ impl<T: Scalar> MakeInstrument for MakeOvernightIndexSwap<T> {
             }
             let schedule = schedule.build()?;
             let template = if fixed {
-                CashflowType::<T>::fixed(self.fixed_rate)
+                CashflowType::<T>::fixed(self.fixed_rate, fixed_definition.day_counter())
             } else {
-                CashflowType::<T>::floating(self.index.clone(), self.spread, None, None)
+                CashflowType::<T>::floating(self.index.clone(), self.spread, None, None)?
             };
             let mut cashflows = Vec::new();
             let mut payment_dates = Vec::new();
@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn ois_payment_lag_does_not_extend_accrual() -> crate::TestResult {
-        let conventions = OisConventions::new()
+        let conventions = OISConventions::default()
             .with_settlement_days(0)
             .with_payment_lag(2);
         let swap = MakeOvernightIndexSwap::<f64>::new(
@@ -548,7 +548,7 @@ mod resolution_tests {
         )?;
         let maker = MakeOvernightIndexSwap::<f64>::from_tenor(MarketIndex::ESTR, p("2Y")?, 0.03)
             .with_conventions(
-                OisConventions::new()
+                OISConventions::default()
                     .with_end_of_month(false)
                     .with_fixed_frequency(Frequency::Semiannual)
                     .with_overnight_frequency(Frequency::Semiannual),

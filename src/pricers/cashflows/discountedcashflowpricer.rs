@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -23,7 +23,6 @@ use crate::{
         cashflow::Cashflow, cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon,
         leg::Leg,
     },
-    rates::interestrate::InterestRate,
     time::date::Date,
     utils::errors::{QSError, Result},
 };
@@ -436,14 +435,7 @@ where
         let accrual = convention
             .day_counter()
             .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
-        Ok(InterestRate::<Recorded>::implied_rate(
-            growth,
-            convention.day_counter(),
-            convention.compounding(),
-            convention.frequency(),
-            accrual,
-        )?
-        .rate())
+        convention.rate_from_factor(growth, accrual)
     }
 }
 
@@ -748,16 +740,16 @@ where
 
         // When a CSA discount policy is set, also request:
         //  1. The collateral currency's OIS discount curve(s) per leg
-        //  2. Exchange rates (via FxRequest) for forward FX computation
+        //  2. Exchange rates (via FXRequest) for forward FX computation
         let mut fx_requests: Vec<_> = legs
             .iter()
-            .map(|leg| FxRequest::single(leg.currency()))
+            .map(|leg| FXRequest::single(leg.currency()))
             .collect();
         if let Some(policy) = &self.discount_policy {
             for leg in legs {
                 if let Ok(csa_index) = policy.accept(leg) {
                     if let MarketIndex::Collateral(_, coll_ccy) = &csa_index {
-                        fx_requests.push(FxRequest::pair(leg.currency(), *coll_ccy));
+                        fx_requests.push(FXRequest::pair(leg.currency(), *coll_ccy));
                     }
                     if seen_indices.insert(csa_index.clone()) {
                         constructed_elements.push(ConstructedElementRequest::DiscountCurve {
@@ -818,7 +810,7 @@ mod tests {
             },
         },
         prelude::CashflowKind,
-        quotes::fxstore::FxStore,
+        quotes::fxstore::FXStore,
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
@@ -863,7 +855,7 @@ mod tests {
         }
         let mut data = MarketData::new(HashMap::new(), elements);
         if let Some((base, quote, rate)) = spot {
-            let mut store = FxStore::new();
+            let mut store = FXStore::new();
             store.add_fx_rate(base, quote, Recorded::from(rate));
             data = data.with_fx_store(store);
         }
@@ -1057,21 +1049,21 @@ mod tests {
         let mut fixed_coupons = 0;
         let mut floating_coupons = 0;
         for row in results.cashflows().ok_or("swap cashflows")?.rows() {
-            assert_eq!(row.currency, Currency::USD);
-            assert!(row.floorlet_strike.is_none() && row.caplet_strike.is_none());
-            match row.kind {
+            assert_eq!(row.currency(), Currency::USD);
+            assert!(row.floorlet_strike().is_none() && row.caplet_strike().is_none());
+            match row.kind() {
                 CashflowKind::FixedRateCoupon => fixed_coupons += 1,
                 CashflowKind::FloatingRateCoupon => {
                     floating_coupons += 1;
-                    assert!(row.fixing.ok_or("projected SOFR")?.is_finite());
+                    assert!(row.fixing().ok_or("projected SOFR")?.is_finite());
                 }
                 CashflowKind::Redemption | CashflowKind::Disbursement => {}
                 unexpected => panic!("unexpected swap cashflow {unexpected:?}"),
             }
-            let is_receipt = (row.leg_index == 0) != (*row.kind == CashflowKind::Disbursement);
-            assert_eq!(row.amount > 0.0, is_receipt);
-            let years = DayCounter::Actual360.year_fraction(market.today, row.payment_date);
-            reported_price += row.amount / 0.031f64.mul_add(years, 1.0);
+            let is_receipt = (row.leg_index() == 0) != (*row.kind() == CashflowKind::Disbursement);
+            assert_eq!(row.amount() > 0.0, is_receipt);
+            let years = DayCounter::Actual360.year_fraction(market.today, row.payment_date());
+            reported_price += row.amount() / 0.031f64.mul_add(years, 1.0);
         }
         assert_eq!((fixed_coupons, floating_coupons), (2, 4));
         assert!((reported_price - results.price().ok_or("swap price")?).abs() < 1e-8);
@@ -1213,7 +1205,7 @@ mod tests {
 mod reporting_tests {
     use crate::{
         core::{
-            evaluator::Evaluator, marketdatahandling::fxrequest::FxRequest, pricer::ErasedPricer,
+            evaluator::Evaluator, marketdatahandling::fxrequest::FXRequest, pricer::ErasedPricer,
         },
         prelude::*,
         utils::errors::{QSError, Result},
@@ -1221,7 +1213,7 @@ mod reporting_tests {
     use std::{any::TypeId, cell::RefCell, collections::HashMap, rc::Rc};
 
     /// Builds an ESTR deposit market with the selected base currency and original FX observations.
-    fn context(base: Currency, fx: FxStore) -> PricingContext {
+    fn context(base: Currency, fx: FXStore) -> PricingContext {
         let date = Date::new(2026, 2, 24);
         let curve = FlatForwardTermStructure::new(
             date,
@@ -1305,7 +1297,7 @@ mod reporting_tests {
         use crate::instruments::cashflows::{
             optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
         };
-        let market = context(Currency::EUR, FxStore::new());
+        let market = context(Currency::EUR, FXStore::new());
         let today = market.evaluation_date();
         let maturity = Date::new(2027, 2, 24);
         let make_trade = |payment, linear| {
@@ -1369,7 +1361,7 @@ mod reporting_tests {
 
     #[test]
     fn repeated_deposit_sensitivity_requests_do_not_accumulate_adjoints() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let trade = trade()?;
         let pricer = pricer();
         let single = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
@@ -1414,7 +1406,7 @@ mod reporting_tests {
 
     #[test]
     fn seasoned_deposit_value_and_risk_exclude_the_settled_advance() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let start = Date::new(2020, 2, 24);
         let maturity = Date::new(2027, 2, 24);
         let remaining = DayCounter::Actual365.year_fraction(context.evaluation_date(), maturity);
@@ -1448,7 +1440,7 @@ mod reporting_tests {
                 assert_eq!(
                     cashflows
                         .rows()
-                        .any(|row| *row.kind == CashflowKind::Disbursement),
+                        .any(|row| *row.kind() == CashflowKind::Disbursement),
                     !future_only
                 );
             }
@@ -1466,7 +1458,7 @@ mod reporting_tests {
 
     #[test]
     fn deposit_value_and_risk_retain_same_day_and_future_advances() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let evaluation = context.evaluation_date();
         let maturity = Date::new(2027, 2, 24);
         for start in [evaluation, Date::new(2026, 3, 24)] {
@@ -1491,7 +1483,7 @@ mod reporting_tests {
 
     #[test]
     fn settled_deposit_has_zero_value_and_risk_but_same_day_receipts_remain() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let start = Date::new(2020, 2, 24);
         for maturity in [Date::new(2026, 2, 23), context.evaluation_date()] {
             let trade = dated_trade(start, maturity, Side::LongReceive)?;
@@ -1515,7 +1507,7 @@ mod reporting_tests {
     #[test]
     fn seasoned_deposit_accrual_and_cashflows_do_not_discount_the_historical_advance(
     ) -> crate::TestResult {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let instrument = MakeFixedRateDeposit::<Recorded>::default()
             .with_identifier("SEASONED".into())
             .with_start_date(Date::new(2025, 12, 1))
@@ -1554,7 +1546,7 @@ mod reporting_tests {
     ) -> crate::TestResult {
         let start = Date::new(2026, 3, 1);
         let mut context =
-            context(Currency::EUR, FxStore::new()).with_quote_store(QuoteStore::new(start));
+            context(Currency::EUR, FXStore::new()).with_quote_store(QuoteStore::new(start));
         let curve = FlatForwardTermStructure::new(
             start,
             Recorded::new(0.03),
@@ -1601,7 +1593,7 @@ mod reporting_tests {
 
     #[test]
     fn context_controls_reporting_without_a_discount_policy() -> crate::TestResult {
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.1));
         let context = context(Currency::EUR, fx);
         let trade = trade()?;
@@ -1653,7 +1645,7 @@ mod reporting_tests {
 
     #[test]
     fn direct_rust_pricer_and_evaluator_convert_pv_curve_risk_and_fx_risk() -> Result<()> {
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.1));
         let context = context(Currency::USD, fx);
         let trade = trade()?;
@@ -1695,7 +1687,7 @@ mod reporting_tests {
         let risk_only = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
         assert!(risk_only.price().is_none());
         assert!((sensitivity(&risk_only, "EUR/USD")? - local).abs() < 1e-8);
-        let domestic = self::context(Currency::EUR, FxStore::new());
+        let domestic = self::context(Currency::EUR, FXStore::new());
         let local_fair = self::pricer()
             .evaluate(&trade, &[Request::FairRate(0)], &domestic)?
             .fair_rate();
@@ -1747,7 +1739,7 @@ mod reporting_tests {
         let trade = trade()?;
         let pricer = pricer();
         let local = 104_000.0f64.mul_add((-0.03_f64).exp(), -100_000.0);
-        let mut inverse = FxStore::new();
+        let mut inverse = FXStore::new();
         inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(0.9));
         let result = pricer.evaluate(
             &trade,
@@ -1763,7 +1755,7 @@ mod reporting_tests {
                 < 1e-8
         );
         assert!((sensitivity(&result, "USD/EUR")? + local / 0.9_f64.powi(2)).abs() < 1e-8);
-        let mut triangulated = FxStore::new();
+        let mut triangulated = FXStore::new();
         triangulated.add_fx_rate(Currency::EUR, Currency::GBP, Recorded::new(0.8));
         triangulated.add_fx_rate(Currency::GBP, Currency::USD, Recorded::new(1.375));
         let result = pricer.evaluate(
@@ -1795,10 +1787,10 @@ mod reporting_tests {
     #[test]
     fn native_same_currency_needs_no_fx_and_missing_conversion_paths_fail() -> Result<()> {
         let trade = trade()?;
-        let domestic = context(Currency::EUR, FxStore::new());
+        let domestic = context(Currency::EUR, FXStore::new());
         let local = pricer().evaluate(&trade, &[Request::Value], &domestic)?;
         assert!(local.price().is_some());
-        let foreign = context(Currency::USD, FxStore::new());
+        let foreign = context(Currency::USD, FXStore::new());
         assert!(pricer()
             .evaluate(&trade, &[Request::Value], &foreign)
             .is_err());
@@ -1807,12 +1799,12 @@ mod reporting_tests {
 
     #[test]
     fn native_fx_requests_keep_original_spot_observation_labels() -> Result<()> {
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::GBP, Recorded::new(0.8));
         fx.add_fx_rate(Currency::GBP, Currency::USD, Recorded::new(1.375));
         let context = context(Currency::USD, fx);
         let data = context.handle_request(
-            &MarketDataRequest::default().with_fx_request(vec![FxRequest::single(Currency::EUR)]),
+            &MarketDataRequest::default().with_fx_request(vec![FXRequest::single(Currency::EUR)]),
         )?;
         assert_eq!(data.base_currency(), Some(Currency::USD));
         let fx = data

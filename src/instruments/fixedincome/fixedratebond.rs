@@ -1,12 +1,8 @@
-use super::bondpricinganchor::BondPricingAnchor;
-use super::bondterms::BondTerms;
-use crate::rates::interestrate::RateDefinition;
-use crate::time::daycounter::DayCounter;
-use crate::{
-    instruments::fixedincome::callschedule::CallScheduleEntry,
-    utils::errors::{QSError, Result},
-};
+//! Fixed-rate bond contracts, trade terms and principal validation.
 
+use super::{
+    bondpricinganchor::BondPricingAnchor, bondterms::BondTerms, callschedule::CallScheduleEntry,
+};
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{
@@ -19,7 +15,10 @@ use crate::{
     indices::marketindex::MarketIndex,
     instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
     math::compensatedsum::CompensatedSum,
-    time::date::Date,
+    rates::interestrate::RateDefinition,
+    time::{date::Date, daycounter::DayCounter},
+    utils::errors::{QSError, Result},
+    xva::{contigentclaim::ContingentClaim, makecontigentclaim::IntoContingentClaims},
 };
 
 /// A [`FixedRateBond`] represents a bond that pays periodic fixed-rate coupons
@@ -143,9 +142,13 @@ where
         }
     }
 
-    /// Check the original principal against all scheduled redemptions,
+    /// Checks the original principal against all scheduled redemptions,
     /// including repayments made before settlement.
-    pub(crate) fn validate_notional(&self) -> Result<()> {
+    ///
+    /// # Errors
+    /// Rejects invalid redemptions, a nonpositive or nonfinite trade notional,
+    /// or a mismatch exceeding `1e-10` of the trade notional.
+    pub fn validate_notional(&self) -> Result<()> {
         let mut redemptions = CompensatedSum::default();
         for cashflow in self.instrument.leg().cashflows() {
             if let CashflowType::Redemption(principal) = cashflow {
@@ -233,26 +236,26 @@ where
     T: Scalar,
 {
     fn legs(&self) -> &[Leg<T>] {
-        self.instrument.legs()
+        std::slice::from_ref(&self.instrument.leg)
     }
 }
 
 impl<T: Scalar> BondTerms<T> for FixedRateBondTrade<T> {
     fn pricing_anchor(&self) -> BondPricingAnchor {
-        self.pricing_anchor()
+        self.pricing_anchor
     }
     fn settlement_date(&self) -> Option<Date> {
-        self.settlement_date()
+        self.settlement_date
     }
     fn spread_day_counter(&self) -> Option<DayCounter> {
-        self.spread_day_counter()
+        self.spread_day_counter
     }
     fn bond_leg(&self) -> &Leg<T> {
-        self.instrument().leg()
+        &self.instrument.leg
     }
 
     fn units(&self) -> f64 {
-        self.instrument().units()
+        self.instrument.units
     }
 
     fn call_schedule(&self) -> &[CallScheduleEntry] {
@@ -268,11 +271,11 @@ impl<T: Scalar> BondTerms<T> for FixedRateBondTrade<T> {
     }
 
     fn bond_identifier(&self) -> String {
-        self.instrument().identifier()
+        self.instrument.identifier.clone()
     }
 
-    fn position_side(&self) -> crate::core::trade::Side {
-        Trade::side(self)
+    fn position_side(&self) -> Side {
+        self.side
     }
 }
 
@@ -330,11 +333,8 @@ impl From<FixedRateBondTrade<Recorded>> for FixedRateBondTrade<f64> {
     }
 }
 
-impl crate::xva::makecontigentclaim::IntoContingentClaims for FixedRateBondTrade<f64> {
-    fn into_contingent_claims(
-        &self,
-        trade_id: &str,
-    ) -> crate::utils::errors::Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
+impl IntoContingentClaims for FixedRateBondTrade<f64> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         self.validate_notional()?;
         self.instrument
             .leg()

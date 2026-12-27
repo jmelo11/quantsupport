@@ -1,18 +1,21 @@
+//! Common discount and forward calculations for yield curves.
+
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     ad::scalar::Scalar,
-    rates::compounding::Compounding,
+    rates::{compounding::Compounding, interestrate::RateDefinition},
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
     utils::errors::{QSError, Result},
 };
 
-/// Base trait for rate term structures.
+use super::numerical_local_forward;
+
+/// Discounts future cashflows to a common valuation date and infers forward
+/// rates from the discount factors at the start and end of an accrual period.
 ///
-/// This trait defines the common interface for all interest rate term structures, including methods
-/// to get the reference date, calculate discount factors, and
-/// compute forward rates. Specific types of term structures (e.g., flat forward,
-/// zero curve) will implement this trait with their own logic for these calculations.
+/// Date-based calculations use the curve's day-count convention. For time-based
+/// calculations, supply year fractions measured from its reference date.
 pub trait InterestRatesTermStructure<T>
 where
     T: Scalar,
@@ -32,14 +35,24 @@ where
     /// the year fraction specified by the index or contract.
     ///
     /// # Errors
-    /// Returns an error if the forward rate cannot be computed for the date range.
+    /// The default calculation requires a curve day count, valid discount
+    /// factors at both dates and a valid compounding convention.
     fn forward_rate(
         &self,
         start_date: Date,
         end_date: Date,
         comp: Compounding,
         freq: Frequency,
-    ) -> Result<T>;
+    ) -> Result<T> {
+        let factor = self
+            .discount_factor(start_date)?
+            .div_val(self.discount_factor(end_date)?);
+        let day_counter = self
+            .day_counter()
+            .ok_or_else(|| QSError::ValueNotSetErr("Day count for forward rate".into()))?;
+        let years = day_counter.year_fraction(start_date, end_date);
+        RateDefinition::new(day_counter, comp, freq).rate_from_factor(factor, years)
+    }
 
     /// Returns the nodes of the term structure, if available.
     fn nodes(&self) -> Option<Vec<(Date, T)>>;
@@ -65,6 +78,9 @@ where
     /// # Errors
     /// Returns an error when the maturity or local discounts are invalid.
     fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<T> {
+        if !maturity.is_finite() || maturity < 0.0 {
+            return Err(QSError::InvalidValueErr("Invalid forward maturity".into()));
+        }
         numerical_local_forward(self, maturity)
     }
 
@@ -78,40 +94,6 @@ where
     /// # Errors
     /// Returns an error if the forward rate cannot be computed for the given time interval.
     fn forward_rate_from_time(&self, start: f64, end: f64) -> Result<T>;
-}
-
-/// Use a local log-discount slope for curves without an analytic derivative.
-pub(super) fn numerical_local_forward<T: Scalar>(
-    curve: &(impl InterestRatesTermStructure<T> + ?Sized),
-    maturity: f64,
-) -> Result<T> {
-    if !maturity.is_finite() || maturity < 0.0 {
-        return Err(QSError::InvalidValueErr("Invalid forward maturity".into()));
-    }
-    let log_discount = |time| {
-        let factor = curve.discount_factor_from_time(time)?;
-        if factor <= 0.0 {
-            return Err(QSError::InvalidValueErr(
-                "Nonpositive discount factor".into(),
-            ));
-        }
-        Ok(factor.ln())
-    };
-    let initial = log_discount(maturity)?;
-    // Cancel first-order truncation error with two slopes in the same direction.
-    let slope = |step: f64| -> Result<T> {
-        let near = initial.sub_val(log_discount(maturity + step)?);
-        let far = initial.sub_val(log_discount((2.0_f64).mul_add(step, maturity))?);
-        Ok(near
-            .mul_val(T::scalar(4.0))
-            .sub_val(far)
-            .div_val(T::scalar(2.0 * step)))
-    };
-    let step = f64::EPSILON.cbrt() * maturity.max(1.0);
-    match slope(step) {
-        Err(QSError::InterpolationErr(_)) if maturity >= 2.0 * step => slope(-step),
-        result => result,
-    }
 }
 
 impl<T: Scalar, C: InterestRatesTermStructure<T> + ?Sized> InterestRatesTermStructure<T>

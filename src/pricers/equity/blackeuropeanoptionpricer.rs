@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -345,7 +345,7 @@ impl Pricer for BlackEuropeanOptionPricer {
             .with_constructed_elements_request(elements)
             .with_fixings_request(fixings);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -686,7 +686,7 @@ mod tests {
         let before = Recording::state();
         assert!(price(Strike::Absolute(500.0), Side::LongReceive).is_err());
         assert_eq!(Recording::state(), before);
-        for (strike, offset) in [(Strike::Atm, 0.0), (Strike::Relative(5.0), 5.0)] {
+        for (strike, offset) in [(Strike::ATM, 0.0), (Strike::Relative(5.0), 5.0)] {
             let long = price(strike, Side::LongReceive)?;
             let short = price(Strike::Absolute(forward + offset), Side::PayShort)?;
             assert!(

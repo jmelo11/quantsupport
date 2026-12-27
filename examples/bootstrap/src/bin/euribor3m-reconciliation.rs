@@ -88,16 +88,6 @@ fn euribor_quotes(
     Ok(euribor_ids)
 }
 
-fn curve_spec(index: MarketIndex, identifiers: Vec<String>) -> CurveConfiguration {
-    CurveConfiguration::new(
-        index,
-        DayCounter::Actual360,
-        Interpolator::LogLinear,
-        true,
-        identifiers,
-    )
-}
-
 fn build_euribor_curve(
     reference: Date,
     settlement_days: i32,
@@ -112,10 +102,20 @@ fn build_euribor_curve(
         fixed_frequency,
         fixed_day_counter,
     )?;
-    let mut specs = vec![curve_spec(MarketIndex::EURIBOR3m, euribor_ids)];
+    let mut pillars = vec![(MarketIndex::EURIBOR3m, euribor_ids)];
     if discount_index == MarketIndex::ESTR {
         let estr_ids = estr_quotes(&mut quotes, settlement_days)?;
-        specs.push(curve_spec(MarketIndex::ESTR, estr_ids));
+        pillars.push((MarketIndex::ESTR, estr_ids));
+    }
+    let mut specs = Vec::with_capacity(pillars.len());
+    for (index, identifiers) in pillars {
+        specs.push(CurveConfiguration::new(
+            index,
+            DayCounter::Actual360,
+            Interpolator::LogLinear,
+            true,
+            identifiers,
+        ));
     }
     let policy = BootstrapDiscountPolicy::new(discount_index, Currency::EUR);
     MultiCurveBootstrapper::new(specs, policy)
@@ -126,7 +126,12 @@ fn build_euribor_curve(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use quantsupport::prelude::*;
+
+    use super::build_euribor_curve;
+    use DayCounter::{Actual360, Thirty360};
+    use Frequency::{Annual, Semiannual};
+    use MarketIndex::{ESTR, EURIBOR3m};
 
     fn maturities() -> [Date; 4] {
         [
@@ -156,17 +161,10 @@ mod tests {
     fn common_effective_date_preserves_projection_factors() -> Result<()> {
         let spot = Date::new(2026, 10, 2);
         let previous_day = Date::new(2026, 10, 1);
-        let annual = |reference, lag| {
-            build_euribor_curve(
-                reference,
-                lag,
-                Frequency::Annual,
-                DayCounter::Actual360,
-                MarketIndex::ESTR,
-            )
-        };
-        let same_day = normalized_factors(&annual(spot, 0)?)?;
-        let next_day = normalized_factors(&annual(previous_day, 1)?)?;
+        let same_day = build_euribor_curve(spot, 0, Annual, Actual360, ESTR)?;
+        let next_day = build_euribor_curve(previous_day, 1, Annual, Actual360, ESTR)?;
+        let same_day = normalized_factors(&same_day)?;
+        let next_day = normalized_factors(&next_day)?;
         for ((expected, actual), date) in same_day.into_iter().zip(next_day).zip(maturities()) {
             assert!(
                 (actual - expected).abs() <= 1e-10,
@@ -178,10 +176,6 @@ mod tests {
 
     #[test]
     fn projection_factors_are_positive_across_swap_conventions() -> Result<()> {
-        use DayCounter::{Actual360, Thirty360};
-        use Frequency::{Annual, Semiannual};
-        use MarketIndex::{EURIBOR3m, ESTR};
-
         let spot = Date::new(2026, 10, 2);
         let previous_day = Date::new(2026, 10, 1);
         for (reference, lag, frequency, day_counter, discount_index) in [

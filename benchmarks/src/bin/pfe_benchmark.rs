@@ -1,6 +1,6 @@
 //! Complete swap PFE timings and cube fingerprints for separate branch binaries.
 
-use benchmarks::pfe_fixture::{SwapPfeFixture, SwapPfeRun};
+use benchmarks::pfe_fixture::{SwapPFEFixture, SwapPFERun};
 use serde_json::{json, Value};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -14,16 +14,16 @@ use std::{
 };
 
 /// Fingerprints every labelled cube value and retains complete first-path rows.
-fn snapshot(run: &SwapPfeRun) -> StdResult<Value, Box<dyn Error>> {
+fn snapshot(run: &SwapPFERun) -> StdResult<Value, Box<dyn Error>> {
     let mut fingerprint = DefaultHasher::new();
     let mut entries = 0_u64;
     let mut cubes = Vec::new();
-    for cube in &run.result().cubes {
-        cube.trade_id.hash(&mut fingerprint);
-        cube.dates.hash(&mut fingerprint);
-        cube.npvs.len().hash(&mut fingerprint);
+    for cube in run.result().cubes() {
+        cube.trade_id().hash(&mut fingerprint);
+        cube.dates().hash(&mut fingerprint);
+        cube.npvs().len().hash(&mut fingerprint);
         let mut total = 0.0;
-        for path in &cube.npvs {
+        for path in cube.npvs() {
             path.len().hash(&mut fingerprint);
             for &value in path {
                 if !value.is_finite() {
@@ -35,8 +35,8 @@ fn snapshot(run: &SwapPfeRun) -> StdResult<Value, Box<dyn Error>> {
             }
         }
         cubes.push(json!({
-            "trade": cube.trade_id, "paths": cube.npvs.len(),
-            "dates": cube.dates.len(), "sum": total, "first_path": cube.npvs.first(),
+            "trade": cube.trade_id(), "paths": cube.npvs().len(),
+            "dates": cube.dates().len(), "sum": total, "first_path": cube.npvs().first(),
         }));
     }
     Ok(
@@ -60,7 +60,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         return Err("trade and path counts must be positive".into());
     }
     let setup = Instant::now();
-    let fixture = SwapPfeFixture::new(trades, paths);
+    let fixture = SwapPFEFixture::new(trades, paths);
     let setup_ms = setup.elapsed().as_secs_f64() * 1e3;
     let start = Instant::now();
     let first = fixture.run(expire_requests)?;

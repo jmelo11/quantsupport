@@ -17,7 +17,10 @@ This attribution and license notice must be preserved at the top of this file.
 
 use std::cell::{Cell, RefCell};
 
-use crate::scripting::nodes::{node::Node, traits::NodeVisitor};
+use crate::scripting::nodes::{
+    node::{HasChildren, Node},
+    traits::NodeVisitor,
+};
 use crate::utils::errors::Result;
 
 /// Simplified domain representation used for constant propagation.
@@ -136,7 +139,7 @@ impl NodeVisitor for DomainProcessor {
             | Node::Append(data)
             | Node::Mean(data)
             | Node::Std(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let mut stack = self.dom_stack.borrow_mut();
@@ -173,7 +176,7 @@ impl NodeVisitor for DomainProcessor {
             }
             // Unary
             Node::UnaryPlus(data) | Node::UnaryMinus(data) | Node::Exp(data) | Node::Ln(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let mut stack = self.dom_stack.borrow_mut();
@@ -189,7 +192,7 @@ impl NodeVisitor for DomainProcessor {
             }
             // smooth etc
             Node::Fif(data) | Node::Cvg(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 self.dom_stack.borrow_mut().push(Domain::Any);
@@ -202,7 +205,7 @@ impl NodeVisitor for DomainProcessor {
             | Node::Inferior(data)
             | Node::SuperiorOrEqual(data)
             | Node::InferiorOrEqual(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let right = self.dom_stack.borrow_mut().pop().unwrap_or(Domain::Any);
@@ -258,7 +261,7 @@ impl NodeVisitor for DomainProcessor {
                 Ok(())
             }
             Node::Not(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let prop = match self.cond_stack.borrow_mut().pop() {
@@ -270,7 +273,7 @@ impl NodeVisitor for DomainProcessor {
                 Ok(())
             }
             Node::And(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let right = self
@@ -294,7 +297,7 @@ impl NodeVisitor for DomainProcessor {
                 Ok(())
             }
             Node::Or(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 let right = self
@@ -326,44 +329,44 @@ impl NodeVisitor for DomainProcessor {
                 Ok(())
             }
             Node::If(data) => {
-                let last_true = data.first_else.unwrap_or(data.children.len());
-                self.visit(&mut data.children[0])?; // condition
+                let last_true = data.first_else().unwrap_or(data.statements().len());
+                self.visit(&mut data.children()[0])?; // condition
                 let prop = self
                     .cond_stack
                     .borrow_mut()
                     .pop()
                     .unwrap_or(CondProp::TrueOrFalse);
                 if prop == CondProp::AlwaysTrue {
-                    for c in data.children.iter_mut().take(last_true).skip(1) {
+                    for c in data.children().iter_mut().take(last_true).skip(1) {
                         self.visit(c)?;
                     }
                 } else if prop == CondProp::AlwaysFalse {
-                    if let Some(start) = data.first_else {
-                        for c in data.children.iter_mut().skip(start) {
+                    if let Some(start) = data.first_else() {
+                        for c in data.children().iter_mut().skip(start) {
                             self.visit(c)?;
                         }
                     }
                 } else {
                     let mut before = Vec::new();
-                    for &idx in &data.affected_vars {
+                    for &idx in data.affected_vars() {
                         before.push(self.var_domains.borrow()[idx].clone());
                     }
-                    for c in data.children.iter_mut().take(last_true).skip(1) {
+                    for c in data.children().iter_mut().take(last_true).skip(1) {
                         self.visit(c)?;
                     }
                     let mut after_true = Vec::new();
-                    for &idx in &data.affected_vars {
+                    for &idx in data.affected_vars() {
                         after_true.push(self.var_domains.borrow()[idx].clone());
                     }
-                    for (i, &idx) in data.affected_vars.iter().enumerate() {
+                    for (i, &idx) in data.affected_vars().iter().enumerate() {
                         self.var_domains.borrow_mut()[idx] = before[i].clone();
                     }
-                    if let Some(start) = data.first_else {
-                        for c in data.children.iter_mut().skip(start) {
+                    if let Some(start) = data.first_else() {
+                        for c in data.children().iter_mut().skip(start) {
                             self.visit(c)?;
                         }
                     }
-                    for (i, &idx) in data.affected_vars.iter().enumerate() {
+                    for (i, &idx) in data.affected_vars().iter().enumerate() {
                         let v = self.var_domains.borrow()[idx].clone().union(&after_true[i]);
                         self.var_domains.borrow_mut()[idx] = v;
                     }
@@ -372,16 +375,16 @@ impl NodeVisitor for DomainProcessor {
             }
             Node::Assign(data) => {
                 self.lhs_var.set(true);
-                self.visit(&mut data.children[0])?;
+                self.visit(&mut data.children()[0])?;
                 self.lhs_var.set(false);
-                self.visit(&mut data.children[1])?;
+                self.visit(&mut data.children()[1])?;
                 let domain = self.dom_stack.borrow_mut().pop().unwrap_or(Domain::Any);
                 let idx = self.lhs_var_idx.get();
                 self.var_domains.borrow_mut()[idx] = domain;
                 Ok(())
             }
             Node::Pays(data) => {
-                for child in &mut data.children {
+                for child in data.children() {
                     self.visit(child)?;
                     let _ = self.dom_stack.borrow_mut().pop();
                 }
@@ -390,10 +393,10 @@ impl NodeVisitor for DomainProcessor {
             }
             Node::Variable(data) => {
                 if self.lhs_var.get() {
-                    if let Some(i) = data.id {
+                    if let Some(i) = data.id() {
                         self.lhs_var_idx.set(i);
                     }
-                } else if let Some(i) = data.id {
+                } else if let Some(i) = data.id() {
                     let dom = self.var_domains.borrow()[i].clone();
                     self.dom_stack.borrow_mut().push(dom);
                 } else {
@@ -404,17 +407,17 @@ impl NodeVisitor for DomainProcessor {
             Node::Constant(data) => {
                 self.dom_stack
                     .borrow_mut()
-                    .push(Domain::Constant(data.const_value));
+                    .push(Domain::Constant(data.const_value()));
                 Ok(())
             }
             Node::Base(data) => {
-                for c in &mut data.children {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 Ok(())
             }
             Node::Range(data) | Node::List(data) => {
-                for c in &mut data.children {
+                for c in data.children() {
                     self.visit(c)?;
                     let _ = self.dom_stack.borrow_mut().pop();
                 }
@@ -422,25 +425,25 @@ impl NodeVisitor for DomainProcessor {
                 Ok(())
             }
             Node::Index(data) => {
-                for c in &mut data.children {
+                for c in data.children() {
                     self.visit(c)?;
                     let _ = self.dom_stack.borrow_mut().pop();
                 }
-                self.visit(&mut data.index)?;
+                self.visit(data.index_mut())?;
                 let _ = self.dom_stack.borrow_mut().pop();
                 self.dom_stack.borrow_mut().push(Domain::Any);
                 Ok(())
             }
             Node::ForEach(data) => {
-                self.visit(&mut data.node)?;
+                self.visit(data.iterable_mut())?;
                 let _ = self.dom_stack.borrow_mut().pop();
-                for c in &mut data.children {
+                for c in data.children() {
                     self.visit(c)?;
                 }
                 self.dom_stack.borrow_mut().push(Domain::Any);
                 Ok(())
             }
-            Node::Spot(_) | Node::Df(_) | Node::RateIndex(_) | Node::String(_) => {
+            Node::Spot(_) | Node::DF(_) | Node::RateIndex(_) | Node::String(_) => {
                 self.dom_stack.borrow_mut().push(Domain::Any);
                 Ok(())
             }

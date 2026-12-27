@@ -22,7 +22,7 @@ paths, seed, frequency, and day counter.
 It converts the curves it needs to `f64` and generates Hull–White, LGM, or
 lognormal Brownian paths. Random numbers are standard normal draws from a
 seeded `StdRng`. This builder does not use the Sobol and antithetic draws of
-`LgmMarketModel`.
+`LGMMarketModel`.
 
 `GeneratedMonteCarloSimulation` stores the path values as `Recorded` numbers
 that are not linked to their inputs. It has no simulation pillars, so
@@ -99,7 +99,7 @@ mean reversion.
 
 ## LGM rates and numeraire
 
-`LgmRateModel` describes a rate factor with a loading \\(H\\), a volatility
+`LGMRateModel` describes a rate factor with a loading \\(H\\), a volatility
 loading \\(\alpha\\), and accumulated variance \\(\zeta\\):
 
 \\[
@@ -128,7 +128,7 @@ Under the measure of this numeraire, the domestic factor has no drift. Foreign
 rate factors get extra drift terms from their correlations with the domestic
 rate and FX.
 
-`LgmMarketModel` combines rate factors with supported FX and equity factors.
+`LGMMarketModel` combines rate factors with supported FX and equity factors.
 
 - FX spot is domestic currency per unit of foreign currency.
 - A curve-driver mapping lets another curve reuse a factor. The two curves keep
