@@ -16,10 +16,10 @@ use crate::{
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::credit::{
-        creditdefaultswap::CdsTrade, makecreditdefaultswap::MakeCreditDefaultSwap,
+        creditdefaultswap::CDSTrade, makecreditdefaultswap::MakeCreditDefaultSwap,
     },
     math::interpolation::interpolator::Interpolator,
-    pricers::credit::cdspricer::CdsPricer,
+    pricers::credit::cdspricer::CDSPricer,
     quotes::{
         quote::{
             CalibrationInstrumentType, Level, Quote, QuoteDetails, QuoteInstrument, QuoteLevels,
@@ -32,9 +32,9 @@ use crate::{
             curveconfiguration::CurveConfiguration,
         },
         compounding::Compounding,
-        interestrate::InterestRate,
+        interestrate::RateDefinition,
     },
-    time::{date::Date, daycounter::DayCounter, enums::Frequency, period::Period},
+    time::{date::Date, enums::Frequency, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
         volatilitycubeconfiguration::VolatilityCubeConfiguration,
@@ -132,14 +132,13 @@ impl<'a> ForwardQuotation<'a> {
         } else {
             curve.discount_factor(end)?.value()
         };
-        Ok(InterestRate::<f64>::implied_rate(
-            1.0 / factor,
+        let definition = RateDefinition::new(
             counter,
             details.compounding().unwrap_or(Compounding::Continuous),
             details.frequency().unwrap_or(Frequency::Annual),
-            counter.year_fraction(market.evaluation_date(), end),
-        )?
-        .rate())
+        );
+        let years = counter.year_fraction(market.evaluation_date(), end);
+        definition.rate_from_factor(1.0 / factor, years)
     }
 
     fn credit_quote(&self, details: &QuoteDetails, original_id: &str) -> Result<f64> {
@@ -185,8 +184,8 @@ impl<'a> ForwardQuotation<'a> {
             .with_start_date(horizon)
             .with_maturity_date(maturity)
             .build()?;
-        let trade = CdsTrade::new(cds, horizon, 1.0, Side::LongReceive);
-        CdsPricer::new()
+        let trade = CDSTrade::new(cds, horizon, 1.0, Side::LongReceive);
+        CDSPricer::new()
             .evaluate(&trade, &[Request::FairRate(0)], market)?
             .fair_rate()
             .ok_or_else(|| QSError::EvaluationErr("No implied CDS spread".into()))
@@ -207,7 +206,7 @@ impl<'a> ForwardQuotation<'a> {
             .strike()
             .ok_or_else(|| QSError::ValueNotSetErr("Volatility quote strike".into()))?
             .resolve(0.0);
-        if config.volatility_roll(index) == VolatilityRoll::ConstantTenor {
+        let VolatilityRoll::ForwardVariance(counter) = config.volatility_roll(index) else {
             if let Some(surface) = source
                 .context()
                 .constructed_elements()
@@ -232,7 +231,7 @@ impl<'a> ForwardQuotation<'a> {
                     .map(|value| value.value());
             }
             return quote.levels().value(source.context().quote_level());
-        }
+        };
         let horizon = config.target_date();
         let end = horizon + expiry;
         let volatility = |date| {
@@ -260,7 +259,6 @@ impl<'a> ForwardQuotation<'a> {
                 Err(QSError::NotFoundErr(format!("Volatility market {index}")))
             }
         };
-        let counter = DayCounter::Actual365;
         let elapsed = counter.year_fraction(source.context().evaluation_date(), horizon);
         let total = counter.year_fraction(source.context().evaluation_date(), end);
         let start_variance = if elapsed == 0.0 {
@@ -309,11 +307,11 @@ impl<'a> ForwardQuotation<'a> {
                             .any(|id| id.eq_ignore_ascii_case(original_id))
                     }),
             )?,
-            QuoteInstrument::Cds => self.credit_quote(details, original_id)?,
+            QuoteInstrument::CDS => self.credit_quote(details, original_id)?,
             QuoteInstrument::EquityCall
             | QuoteInstrument::EquityPut
-            | QuoteInstrument::FxCall
-            | QuoteInstrument::FxPut
+            | QuoteInstrument::FXCall
+            | QuoteInstrument::FXPut
             | QuoteInstrument::CapFloor
             | QuoteInstrument::CapletFloorlet
             | QuoteInstrument::EuropeanSwaption => self.volatility_quote(quote)?,
@@ -338,7 +336,7 @@ impl<'a> ForwardQuotation<'a> {
                 | QuoteInstrument::Swap
                 | QuoteInstrument::FixFloatCrossCurrencySwap
                 | QuoteInstrument::FloatFloatCrossCurrencySwap
-                | QuoteInstrument::FxForward
+                | QuoteInstrument::FXForward
                 | QuoteInstrument::Future
         )
     }
@@ -454,12 +452,12 @@ impl<'a> ForwardQuotation<'a> {
             .with_volatility_cube_configurations(cubes)
             .with_simulation_configurations(original.simulation_configurations().clone())
             .with_pricer_configurations(original.pricer_configurations().clone())
-            .with_market_advancement_details(MarketAdvancementDetails {
-                source_date: original.evaluation_date(),
-                source_timestamp: original.snapshot_timestamp(),
-                source_scenario: None,
-                configuration: config.clone(),
-            });
+            .with_market_advancement_details(MarketAdvancementDetails::new(
+                original.evaluation_date(),
+                original.snapshot_timestamp(),
+                None,
+                config.clone(),
+            ));
         context.validate()?;
         Ok(context)
     }

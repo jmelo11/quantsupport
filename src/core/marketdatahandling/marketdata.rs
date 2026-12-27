@@ -5,13 +5,13 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             constructedelementstore::ConstructedElementStore, fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
         },
         pricerconfiguration::{InstrumentType, PricerConfiguration},
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    quotes::{fxstore::FxStore, quote::Level, quotestore::QuoteStore},
+    quotes::{fxstore::FXStore, quote::Level, quotestore::QuoteStore},
     time::date::Date,
     utils::errors::Result,
     volatility::modelcalibration::ModelCalibrationConfiguration,
@@ -24,7 +24,7 @@ use crate::{
 pub struct MarketDataRequest {
     constructed_elements_request: Option<Vec<ConstructedElementRequest>>,
     fixings_request: Option<Vec<FixingRequest>>,
-    fx_request: Option<Vec<FxRequest>>,
+    fx_request: Option<Vec<FXRequest>>,
     pricer_configuration_request: Option<Vec<InstrumentType>>,
     calibration_request: Option<ModelCalibrationConfiguration>,
 }
@@ -35,7 +35,7 @@ impl MarketDataRequest {
     pub const fn new(
         constructed_elements_request: Option<Vec<ConstructedElementRequest>>,
         fixings_request: Option<Vec<FixingRequest>>,
-        fx_request: Option<Vec<FxRequest>>,
+        fx_request: Option<Vec<FXRequest>>,
     ) -> Self {
         Self {
             constructed_elements_request,
@@ -77,13 +77,13 @@ impl MarketDataRequest {
 
     /// Returns the FX rate request, if any.
     #[must_use]
-    pub const fn fx_request(&self) -> Option<&Vec<FxRequest>> {
+    pub const fn fx_request(&self) -> Option<&Vec<FXRequest>> {
         self.fx_request.as_ref()
     }
 
     /// Builder method to set the FX rate request.
     #[must_use]
-    pub fn with_fx_request(mut self, request: Vec<FxRequest>) -> Self {
+    pub fn with_fx_request(mut self, request: Vec<FXRequest>) -> Self {
         self.fx_request = Some(request);
         self
     }
@@ -123,7 +123,7 @@ impl MarketDataRequest {
 pub struct MarketData {
     base_currency: Option<Currency>,
     fixings: HashMap<MarketIndex, BTreeMap<Date, f64>>,
-    fx_store: Option<FxStore>,
+    fx_store: Option<FXStore>,
     constructed_elements: ConstructedElementStore,
     pricer_configurations: HashMap<InstrumentType, PricerConfiguration>,
     calibration_quotes: Option<QuoteStore>,
@@ -203,19 +203,19 @@ impl MarketData {
 
     /// Returns the exchange-rate store, if any.
     #[must_use]
-    pub const fn fx_store(&self) -> Option<&FxStore> {
+    pub const fn fx_store(&self) -> Option<&FXStore> {
         self.fx_store.as_ref()
     }
 
     /// Returns a mutable reference to the exchange-rate store, if any.
     #[must_use]
-    pub const fn fx_store_mut(&mut self) -> Option<&mut FxStore> {
+    pub const fn fx_store_mut(&mut self) -> Option<&mut FXStore> {
         self.fx_store.as_mut()
     }
 
     /// Builder method to set the exchange-rate store.
     #[must_use]
-    pub fn with_fx_store(mut self, store: FxStore) -> Self {
+    pub fn with_fx_store(mut self, store: FXStore) -> Self {
         self.fx_store = Some(store);
         self
     }

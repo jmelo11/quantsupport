@@ -147,42 +147,13 @@ impl ImplCalendar for Colombia {
     }
 
     fn add_holiday(&mut self, date: Date) {
+        self.removed_holidays.remove(&date);
         self.added_holidays.insert(date);
     }
 
     fn remove_holiday(&mut self, date: Date) {
+        self.added_holidays.remove(&date);
         self.removed_holidays.insert(date);
-    }
-
-    fn holiday_list(&self, from: Date, to: Date, include_weekends: bool) -> Vec<Date> {
-        let mut holidays = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_holiday(&d) {
-                holidays.push(d);
-            }
-            d += 1;
-        }
-        if include_weekends {
-            holidays
-        } else {
-            holidays
-                .into_iter()
-                .filter(|d| !self.is_weekend(&d.weekday()))
-                .collect()
-        }
-    }
-
-    fn business_day_list(&self, from: Date, to: Date) -> Vec<Date> {
-        let mut business_days = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_business_day(d.base_date()) {
-                business_days.push(d);
-            }
-            d += 1;
-        }
-        business_days
     }
 }
 

@@ -123,6 +123,19 @@ depend on both projection curves and on the discount curve chosen by the
 policy. Basis swaps are also used to calibrate curves, so a basis curve's
 derivative can carry risk to the parent OIS quotes through the IFT.
 
+### Colombian IBR schedules
+
+For a regular COP swap, `MakeSwap` uses the IBR index conventions unless you
+supply leg frequencies. The fixed leg pays once through 18 months and quarterly
+for longer tenors. The floating leg pays quarterly. Each floating coupon uses
+one observation.
+
+`MakeOvernightIndexSwap` instead uses `OISConventions::for_index`. Its IBR
+preset pays annually on both legs. Explicit frequencies in the OIS quote
+override those defaults. For example, `OIS_COP_IBR_2Y_Quarterly_Quarterly`
+produces eight coupons per leg. The floating coupons still compound daily
+observations, even when their payment dates match a regular swap.
+
 ## Related linear products
 
 - Deposits and floating-rate notes are valued from their legs in the same way.

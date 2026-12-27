@@ -21,20 +21,14 @@ A `Scenario` is an ordered list of `Shock`s.
 - An absolute shock adds its value to the quote.
 - A relative shock multiplies the quote by one plus its value.
 
-A shock target matches a quote identifier if either:
+`Shock::new` selects a family. Every underscore-separated part of the target
+must appear in the identifier, ignoring case, order and repeated tokens.
+A single `3M` can satisfy both tenor and expiry tokens in a target.
 
-- the target equals the identifier exactly, or
-- every underscore-separated part of the target appears in the identifier. The
-  order and number of repeats of the parts do not matter.
-
-Both rules always apply. A full quote identifier can therefore also match other
-identifiers that contain the same parts. Repeated tenor or expiry parts can
-make targets overlap, so one shock per full identifier can move some quotes
-more than once.
-
-- For a parallel stress of a quote family, use one family target and check the
-  shocked value of every affected quote.
-- For a bump of a single quote, check which quotes actually matched.
+`Shock::exact("OIS_USD_SOFR_1Y", 0.0001, ScenarioType::Absolute)` adds one
+basis point only to that complete identifier, ignoring ASCII case. Set
+`"exact": true` on a serialized shock for the same behavior. Omitting the
+field keeps family matching.
 
 This fragment assumes an existing `context`, `trade`, and compatible `pricer`:
 
@@ -72,6 +66,11 @@ change.
 - Unrelated simulations are not generated.
 - Unaffected calibrated objects are reused.
 - A rebuilt simulation uses its configured seed.
+
+When using `MarketView::with_cache`, a shared scenario cache can reuse
+constructed objects while both the market inputs and the ordered shocks
+match. Alternating between scenarios rebuilds the affected market on demand.
+Keep separate caches for scenarios that need to stay warm simultaneously.
 
 ## Local validation and stress interpretation
 

@@ -137,10 +137,10 @@ mod tests {
             ]
         );
         assert_eq!(report.exposure(), &[0.09, 0.1, 1.0, 1.5, 2.0, 90.0, 91.0]);
-        assert!(
+        assert_eq!(
             sort_sensitivities_by_tenor(&SensitivityMap::default(), Date::new(2026, 1, 15))
-                .instrument_keys()
-                .is_empty()
+                .instrument_keys(),
+            [] as [String; 0]
         );
     }
 }

@@ -20,5 +20,6 @@
     "n_paths": 100,
     "seed": 42,
     "horizon": "10Y",
-    "frequency": "Monthly"
+    "frequency": "Monthly",
+    "day_counter": "Actual365"
 }

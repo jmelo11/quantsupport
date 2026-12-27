@@ -4,8 +4,7 @@ use crate::{
     core::{elements::volatilitycubelement::ADVolatilityCubeElement, pillars::Pillars},
     indices::marketindex::MarketIndex,
     math::interpolation::{
-        extrapolation::ExtrapolationPolicy,
-        trilinear::{TrilinearInterpolator, TrilinearPoint},
+        bilinear::BilinearValue, extrapolation::ExtrapolationPolicy, PreparedGrid,
     },
     time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
@@ -14,12 +13,11 @@ use crate::{
         volatilityindexing::{F64Key, SmileType, VolatilityType},
     },
 };
-use std::collections::BTreeMap;
-use std::{cell::RefCell, rc::Rc};
-
-use crate::math::interpolation::bilinear::BilinearValue;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::OnceLock};
 
 type CubeMap<T> = BTreeMap<Period, BTreeMap<Period, BTreeMap<F64Key, T>>>;
+
+type CubeGrid = PreparedGrid<(Period, Period, F64Key), 3>;
 
 /// Concrete implementation of [`VolatilityCube`] backed by trilinear interpolation.
 ///
@@ -37,6 +35,7 @@ pub struct InterpolatedVolatilityCube<T: Scalar> {
     reference_date: Date,
     market_index: MarketIndex,
     points: CubeMap<T>,
+    grid: OnceLock<Option<CubeGrid>>,
     labels: Option<Vec<String>>,
     calibration_instrument_ids: Option<Vec<String>>,
     volatility_type: VolatilityType,
@@ -58,12 +57,36 @@ impl<T: Scalar> InterpolatedVolatilityCube<T> {
             reference_date,
             market_index,
             points,
+            grid: OnceLock::new(),
             labels: None,
             calibration_instrument_ids: None,
             volatility_type,
             smile_type,
             extrapolation_policy: ExtrapolationPolicy::Reject,
         }
+    }
+
+    /// Coordinates and primal values stay fixed when AD inputs are registered.
+    fn prepare_grid(&self) -> Option<CubeGrid> {
+        let mut nodes = Vec::new();
+        for (expiry, tenors) in &self.points {
+            for (tenor, smile) in tenors {
+                for (strike, value) in smile {
+                    if !value.value().is_finite() {
+                        return None;
+                    }
+                    nodes.push((
+                        [
+                            expiry.period_in_year(),
+                            tenor.period_in_year(),
+                            strike.value(),
+                        ],
+                        (*expiry, *tenor, strike.clone()),
+                    ));
+                }
+            }
+        }
+        PreparedGrid::new(nodes)
     }
 
     /// Sets the policy for queries outside expiry, tenor, or smile slices.
@@ -110,29 +133,15 @@ impl<T: Scalar> InterpolatedVolatilityCube<T> {
 
 impl<T: BilinearValue> VolatilityCube<T> for InterpolatedVolatilityCube<T> {
     fn volatility_from_period(&self, expiry: Period, maturity: Period, key: f64) -> Result<T> {
-        let points: Vec<TrilinearPoint<T>> = self
-            .points
-            .iter()
-            .flat_map(|(exp, tenor_map)| {
-                tenor_map.iter().flat_map(move |(tenor, smile)| {
-                    smile.iter().map(move |(axis, value)| TrilinearPoint {
-                        x: exp.period_in_year(),
-                        y: tenor.period_in_year(),
-                        z: axis.value(),
-                        value: *value,
-                    })
-                })
-            })
-            .collect();
-
-        TrilinearInterpolator::interpolate_with_extrapolation(
-            expiry.period_in_year(),
-            maturity.period_in_year(),
-            key,
-            points,
-            self.extrapolation_policy,
-        )
-        .ok_or_else(|| {
+        let grid = self.grid.get_or_init(|| self.prepare_grid());
+        let volatility = grid.as_ref().and_then(|grid| {
+            grid.interpolate(
+                [expiry.period_in_year(), maturity.period_in_year(), key],
+                self.extrapolation_policy,
+                |(expiry, tenor, strike)| self.points.get(expiry)?.get(tenor)?.get(strike).copied(),
+            )
+        });
+        volatility.ok_or_else(|| {
             QSError::InterpolationErr(format!(
                 "Could not trilinearly interpolate volatility for expiry {expiry}, maturity {maturity} and key {key} on {}",
                 self.market_index,
@@ -228,25 +237,28 @@ mod tests {
     fn build_cube_f64() -> InterpolatedVolatilityCube<f64> {
         // 2 expiries × 2 tenors × 2 strikes
         let mut points = BTreeMap::new();
-        for (exp_n, exp_unit) in [(6, TimeUnit::Months), (12, TimeUnit::Months)] {
+        for months in [6, 12] {
+            let expiry = Period::new(months, TimeUnit::Months);
             let mut tenor_map = BTreeMap::new();
-            for (ten_n, ten_unit) in [(1, TimeUnit::Years), (5, TimeUnit::Years)] {
-                let exp_y = Period::new(exp_n, exp_unit).period_in_year();
-                let ten_y = Period::new(ten_n, ten_unit).period_in_year();
-                // v = 0.20 + 0.02*exp_y + 0.01*ten_y + 0.001*strike
+            for years in [1, 5] {
+                let tenor = Period::new(years, TimeUnit::Years);
+                let volatility = |strike| {
+                    [
+                        0.20,
+                        0.02 * expiry.period_in_year(),
+                        0.01 * tenor.period_in_year(),
+                        0.001 * strike,
+                    ]
+                    .into_iter()
+                    .sum::<f64>()
+                };
                 let smile = BTreeMap::from([
-                    (
-                        F64Key::new(0.02),
-                        0.20 + 0.02 * exp_y + 0.01 * ten_y + 0.001 * 0.02,
-                    ),
-                    (
-                        F64Key::new(0.05),
-                        0.20 + 0.02 * exp_y + 0.01 * ten_y + 0.001 * 0.05,
-                    ),
+                    (F64Key::new(0.02), volatility(0.02)),
+                    (F64Key::new(0.05), volatility(0.05)),
                 ]);
-                tenor_map.insert(Period::new(ten_n, ten_unit), smile);
+                tenor_map.insert(tenor, smile);
             }
-            points.insert(Period::new(exp_n, exp_unit), tenor_map);
+            points.insert(expiry, tenor_map);
         }
 
         InterpolatedVolatilityCube::new(
@@ -259,26 +271,25 @@ mod tests {
     }
 
     #[test]
-    fn cube_interpolates_interior_f64() {
+    fn cube_interpolates_interior_f64() -> crate::TestResult {
         let cube = build_cube_f64();
-        let vol = cube
-            .volatility_from_period(
-                Period::new(9, TimeUnit::Months),
-                Period::new(3, TimeUnit::Years),
-                0.035,
-            )
-            .expect("cube interpolation should work");
+        let vol = cube.volatility_from_period(
+            Period::new(9, TimeUnit::Months),
+            Period::new(3, TimeUnit::Years),
+            0.035,
+        )?;
         // v = 0.20 + 0.02*0.75 + 0.01*3.0 + 0.001*0.035 = 0.245035
         assert!((vol - 0.245_035).abs() < 1e-10, "got {vol}");
+        Ok(())
     }
 
     /// Checks cube interpolates interior recorded.
     #[test]
-    fn cube_interpolates_interior_recorded() {
+    fn cube_interpolates_interior_recorded() -> crate::TestResult {
         let f64_cube = build_cube_f64();
         // rebuild with Recorded values
         let mut points = BTreeMap::new();
-        for (exp, tenor_map) in f64_cube.points.iter() {
+        for (exp, tenor_map) in &f64_cube.points {
             let mut dm = BTreeMap::new();
             for (tenor, smile) in tenor_map {
                 let ds: BTreeMap<F64Key, Recorded> = smile
@@ -298,14 +309,13 @@ mod tests {
             SmileType::Strike,
         );
 
-        let vol = cube
-            .volatility_from_period(
-                Period::new(9, TimeUnit::Months),
-                Period::new(3, TimeUnit::Years),
-                0.035,
-            )
-            .expect("cube interpolation Recorded");
+        let vol = cube.volatility_from_period(
+            Period::new(9, TimeUnit::Months),
+            Period::new(3, TimeUnit::Years),
+            0.035,
+        )?;
         assert!((vol.value() - 0.245_035).abs() < 1e-10);
+        Ok(())
     }
 
     #[test]
@@ -320,22 +330,22 @@ mod tests {
     }
 
     #[test]
-    fn cube_reproduces_quoted_nodes_including_upper_boundaries() {
+    fn cube_reproduces_quoted_nodes_including_upper_boundaries() -> crate::TestResult {
         let cube = build_cube_f64();
         for (expiry, tenors) in &cube.points {
             for (tenor, smile) in tenors {
                 for (key, expected) in smile {
-                    let actual = cube
-                        .volatility_from_period(*expiry, *tenor, key.value())
-                        .expect("quoted cube node");
+                    let actual = cube.volatility_from_period(*expiry, *tenor, key.value())?;
                     assert!((actual - expected).abs() < 1e-12);
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn cube_supports_single_tenor_and_strike_with_explicit_flat_extrapolation() {
+    fn cube_supports_single_tenor_and_strike_with_explicit_flat_extrapolation() -> crate::TestResult
+    {
         let cube = InterpolatedVolatilityCube::new(
             Date::new(2025, 1, 1),
             MarketIndex::SOFR,
@@ -360,31 +370,19 @@ mod tests {
         );
         let expiry = Period::new(9, TimeUnit::Months);
         let tenor = Period::new(5, TimeUnit::Years);
-        assert!(
-            (cube
-                .volatility_from_period(expiry, tenor, 0.03)
-                .expect("single tenor/strike cube")
-                - 0.25)
-                .abs()
-                < 1e-12
-        );
+        assert!((cube.volatility_from_period(expiry, tenor, 0.03)? - 0.25).abs() < 1e-12);
         assert!(cube.volatility_from_period(expiry, tenor, 0.04).is_err());
         let cube = cube.with_extrapolation_policy(ExtrapolationPolicy::Flat);
         assert!(
-            (cube
-                .volatility_from_period(expiry, Period::new(10, TimeUnit::Years), 0.04)
-                .expect("flat singleton axes")
-                - 0.25)
+            (cube.volatility_from_period(expiry, Period::new(10, TimeUnit::Years), 0.04)? - 0.25)
                 .abs()
                 < 1e-12
         );
         assert!(
-            (cube
-                .volatility_from_period(Period::new(2, TimeUnit::Years), tenor, 0.03)
-                .expect("flat expiry")
-                - 0.30)
+            (cube.volatility_from_period(Period::new(2, TimeUnit::Years), tenor, 0.03)? - 0.30)
                 .abs()
                 < 1e-12
         );
+        Ok(())
     }
 }

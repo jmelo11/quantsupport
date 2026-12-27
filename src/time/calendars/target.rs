@@ -60,42 +60,13 @@ impl ImplCalendar for TARGET {
     }
 
     fn add_holiday(&mut self, date: Date) {
+        self.removed_holidays.remove(&date);
         self.added_holidays.insert(date);
     }
 
     fn remove_holiday(&mut self, date: Date) {
+        self.added_holidays.remove(&date);
         self.removed_holidays.insert(date);
-    }
-
-    fn holiday_list(&self, from: Date, to: Date, include_weekends: bool) -> Vec<Date> {
-        let mut holidays = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_holiday(&d) {
-                holidays.push(d);
-            }
-            d += 1;
-        }
-        if include_weekends {
-            holidays
-        } else {
-            holidays
-                .into_iter()
-                .filter(|d| !self.is_weekend(&d.weekday()))
-                .collect()
-        }
-    }
-
-    fn business_day_list(&self, from: Date, to: Date) -> Vec<Date> {
-        let mut business_days = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_business_day(&d) {
-                business_days.push(d);
-            }
-            d += 1;
-        }
-        business_days
     }
 }
 
@@ -124,32 +95,29 @@ mod tests {
     }
 
     #[test]
-    fn test_advance_date() {
+    fn test_advance_date() -> crate::TestResult {
         let date = Date::new(2013, 3, 28);
         let cal = TARGET::new();
-        let new_date = cal
-            .advance(
-                date,
-                Period::new(1, TimeUnit::Years),
-                Some(BusinessDayConvention::Unadjusted),
-                true,
-            )
-            .expect("valid date advancement");
+        let new_date = cal.advance(
+            date,
+            Period::new(1, TimeUnit::Years),
+            Some(BusinessDayConvention::Unadjusted),
+            true,
+        )?;
         let tmpd = date + 1;
         assert!(!cal.is_business_day(&tmpd));
         assert_eq!(cal.adjust(tmpd, None).month(), 4);
 
         assert_eq!(new_date, Date::new(2014, 3, 31));
 
-        let new_date = cal
-            .advance(
-                date,
-                Period::new(1, TimeUnit::Years),
-                Some(BusinessDayConvention::Unadjusted),
-                false,
-            )
-            .expect("valid date advancement");
+        let new_date = cal.advance(
+            date,
+            Period::new(1, TimeUnit::Years),
+            Some(BusinessDayConvention::Unadjusted),
+            false,
+        )?;
 
         assert_eq!(new_date, Date::new(2014, 3, 28));
+        Ok(())
     }
 }

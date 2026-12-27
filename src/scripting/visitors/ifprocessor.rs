@@ -18,8 +18,12 @@ This attribution and license notice must be preserved at the top of this file.
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use crate::scripting::nodes::{event::EventStream, node::Node, traits::NodeVisitor};
-use crate::utils::errors::Result;
+use crate::scripting::nodes::{
+    event::EventStream,
+    node::{HasChildren, Node},
+    traits::NodeVisitor,
+};
+use crate::utils::errors::{QSError, Result};
 
 /// Visitor that records, for each `if` node, the indices of variables
 /// modified inside the `if` block (including nested `if`s). It also
@@ -74,14 +78,14 @@ impl NodeVisitor for IfProcessor {
 
                 self.var_stack.borrow_mut().push(HashSet::new());
 
-                for c in data.children.iter_mut().skip(1) {
+                for c in data.children().iter_mut().skip(1) {
                     self.visit(c)?;
                 }
 
-                let vars = self.var_stack.borrow_mut().pop().unwrap();
-                let mut vec: Vec<usize> = vars.iter().cloned().collect();
-                vec.sort_unstable();
-                data.affected_vars = vec;
+                let vars = self.var_stack.borrow_mut().pop().ok_or_else(|| {
+                    QSError::EvaluationErr("Missing assignment set for conditional payoff".into())
+                })?;
+                data.set_affected_vars(vars.iter().copied().collect());
 
                 let lvl = lvl - 1;
                 self.nested_if_lvl.set(lvl);
@@ -97,7 +101,7 @@ impl NodeVisitor for IfProcessor {
             }
             Node::Assign(data) => {
                 if self.nested_if_lvl.get() > 0 {
-                    if let Some(var) = data.children.get_mut(0) {
+                    if let Some(var) = data.children().first_mut() {
                         self.visit(var)?;
                     }
                 }
@@ -105,21 +109,21 @@ impl NodeVisitor for IfProcessor {
             }
             Node::Pays(_) => Ok(()),
             Node::ForEach(data) => {
-                self.visit(&mut data.node)?;
-                for child in &mut data.children {
+                self.visit(data.iterable_mut())?;
+                for child in data.children() {
                     self.visit(child)?;
                 }
                 Ok(())
             }
             Node::Index(data) => {
-                for child in &mut data.children {
+                for child in data.children() {
                     self.visit(child)?;
                 }
-                self.visit(&mut data.index)
+                self.visit(data.index_mut())
             }
             Node::Variable(data) => {
                 if self.nested_if_lvl.get() > 0 {
-                    if let Some(i) = data.id {
+                    if let Some(i) = data.id() {
                         if let Some(top) = self.var_stack.borrow_mut().last_mut() {
                             top.insert(i);
                         }
@@ -128,7 +132,7 @@ impl NodeVisitor for IfProcessor {
                 Ok(())
             }
             Node::Spot(_)
-            | Node::Df(_)
+            | Node::DF(_)
             | Node::RateIndex(_)
             | Node::True
             | Node::False
@@ -166,23 +170,23 @@ mod tests {
 
         // outer if is second expression in base node
         let outer_if = match &expr {
-            Node::Base(data) => &data.children[1],
+            Node::Base(data) => &data.operands()[1],
             _ => panic!("expected base node"),
         };
 
         let inner_if = match outer_if {
-            Node::If(data) => &data.children[2],
+            Node::If(data) => &data.statements()[2],
             _ => panic!("expected if node"),
         };
 
         if let Node::If(data) = outer_if {
-            assert_eq!(data.affected_vars, vec![1, 2, 3]);
+            assert_eq!(data.affected_vars(), vec![1, 2, 3]);
         } else {
             panic!("expected if node");
         }
 
         if let Node::If(data) = inner_if {
-            assert_eq!(data.affected_vars, vec![2]);
+            assert_eq!(data.affected_vars(), vec![2]);
         } else {
             panic!("expected inner if node");
         }
@@ -202,8 +206,8 @@ mod tests {
         processor.visit(&mut expr).unwrap();
 
         if let Node::Base(data) = &expr {
-            if let Node::If(ifnode) = &data.children[0] {
-                assert_eq!(ifnode.affected_vars.len(), 2);
+            if let Node::If(ifnode) = &data.operands()[0] {
+                assert_eq!(ifnode.affected_vars().len(), 2);
             } else {
                 panic!("expected if node");
             }
@@ -229,13 +233,13 @@ mod tests {
         processor.visit_events(&mut events).unwrap();
 
         let ifnode = match events.mut_events()[0].mut_expr() {
-            Node::Base(b) => match &b.children[0] {
+            Node::Base(b) => match &b.operands()[0] {
                 Node::If(data) => data,
                 _ => panic!("expected if node"),
             },
             _ => panic!("expected base node"),
         };
-        assert_eq!(ifnode.affected_vars.len(), 1);
+        assert_eq!(ifnode.affected_vars().len(), 1);
         assert_eq!(processor.max_nested_ifs(), 1);
     }
 }

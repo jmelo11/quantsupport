@@ -38,7 +38,7 @@
 //! let maker = MakeSwap::<Recorded>::default()
 //!     .with_identifier("USD_IRS_5Y".to_string())
 //!     .with_start_tenor(Period::new(0, TimeUnit::Days))
-//!     .with_tenor(Period::new(5, TimeUnit::Years))
+//!     .with_maturity_tenor(Period::new(5, TimeUnit::Years))
 //!     .with_fixed_rate(0.03)
 //!     .with_notional(notional)
 //!     .with_rate_definition(RateDefinition::new(
@@ -133,3 +133,7 @@ pub mod time;
 pub mod utils;
 pub mod volatility;
 pub mod xva;
+
+/// Test outcome for cases that combine library errors with fixture or assertion errors.
+#[cfg(test)]
+pub(crate) type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

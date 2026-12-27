@@ -1,5 +1,5 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -20,7 +20,7 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// State struct for storing intermediate values during the pricing of an equity option, including the option value, spot price, and market data response.
+/// Keeps the option value, observed spot and market inputs for the risk calculation.
 #[derive(Default)]
 struct EquityOptionState {
     value: Option<Recorded>,
@@ -38,23 +38,44 @@ impl PricerState for EquityOptionState {
     }
 }
 
-/// A pricer for European equity options using the Black-Scholes model.
+/// Prices European equity calls and puts with the Black formula.
 ///
-/// It calculates the option price and sensitivities based on the spot price,
-/// volatility surface, discount curve, and dividend curve obtained from the market data.
-/// Spot is observed on the evaluation date, and option time runs from that date
-/// to expiry. A missing dividend curve means zero dividends. The surface key
-/// is `strike.resolve(0.0)`, whereas the payoff strike is resolved using the
-/// computed forward; these differ for ATM/relative strikes.
+/// The equity financing curve and dividends determine the forward from
+/// today's spot. A missing dividend curve implies zero dividends.
+/// A [`DiscountPolicy`] changes the curve used to discount the payoff
+/// while the equity financing curve still determines the forward.
 ///
-/// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
-/// for payment discounting instead of the instrument's `market_index` curve.
-///
+/// The forward sets the at-the-money strike. A relative strike adds a
+/// price offset to the forward. The same strike applies to the volatility
+/// lookup and payoff, and stays fixed when calculating spot delta.
 pub struct BlackEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
 impl BlackEuropeanOptionPricer {
+    fn unit_payoff(
+        kind: EuroOptionType,
+        forward: Recorded,
+        strike: f64,
+        volatility: Recorded,
+        years: f64,
+    ) -> Result<Recorded> {
+        if years <= 0.0 || volatility.value().abs() < f64::EPSILON {
+            let intrinsic: Recorded = match kind {
+                EuroOptionType::Call => forward - strike,
+                EuroOptionType::Put => Recorded::from(strike) - forward,
+            };
+            return Ok(intrinsic.max(Recorded::zero()));
+        }
+        BrownianMotion::<Recorded>::closed_form_price(
+            forward,
+            strike,
+            volatility,
+            years,
+            matches!(kind, EuroOptionType::Call),
+        )
+    }
+
     /// Creates a new [`BlackEuropeanOptionPricer`].
     #[must_use]
     pub fn new() -> Self {
@@ -93,59 +114,64 @@ impl HandleValue<EquityEuropeanOptionTrade, EquityOptionState> for BlackEuropean
             .day_counter()
             .year_fraction(evaluation_date, option.expiry_date());
 
+        let spot = state.get_fixing(&index, evaluation_date)?;
+        if !spot.is_finite() || spot <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Black equity spot must be finite and positive".into(),
+            ));
+        }
         Recording::start();
         Recording::checkpoint();
-
-        // get and put the spot in the capture
-        let spot = state.get_fixing(&index, evaluation_date)?;
         let mut spot_ad = Recorded::new(spot);
         spot_ad.register_input();
         state.spot = Some(spot_ad);
 
         state.register_pillars()?;
 
-        let strike = option.strike();
-        let vol = if tau <= 0.0 {
-            Recorded::zero()
+        let financing_discount = state
+            .get_discount_curve_element(&index)?
+            .curve()
+            .discount_factor(expiry)?;
+        let payment_discount = if discount_index == index {
+            financing_discount
         } else {
             state
-                .get_volatility_surface_element(&index)?
-                .surface()
-                .volatility_from_date(expiry, strike.resolve(0.0))?
+                .get_discount_curve_element(&discount_index)?
+                .curve()
+                .discount_factor(expiry)?
         };
-
-        // this should discount the underyling currency curve
-        let df_r = state
-            .get_discount_curve_element(&discount_index)?
-            .curve()
-            .discount_factor(option.expiry_date())?;
-
-        let df_q = if let Ok(curve) = state.get_dividend_curve_element(&index) {
-            curve.curve().discount_factor(option.expiry_date())?
+        let dividend_discount = if let Ok(curve) = state.get_dividend_curve_element(&index) {
+            curve.curve().discount_factor(expiry)?
         } else {
             Recorded::one()
         };
-
-        let fwd: Recorded = spot_ad * df_q / df_r;
-
-        let undiscounted = if tau <= 0.0 || vol.value().abs() < f64::EPSILON {
-            let strike = strike.resolve(fwd.value());
-            let payoff: Recorded = match option.option_type() {
-                EuroOptionType::Call => fwd - strike,
-                EuroOptionType::Put => Recorded::from(strike) - fwd,
-            };
-            payoff.max(Recorded::zero())
+        let forward: Recorded = spot_ad * dividend_discount / financing_discount;
+        let strike = option.strike().resolve(forward.value());
+        if !forward.value().is_finite()
+            || forward.value() <= 0.0
+            || !strike.is_finite()
+            || strike <= 0.0
+        {
+            return Err(QSError::InvalidValueErr(
+                "Black equity forward and strike must be finite and positive".into(),
+            ));
+        }
+        let volatility = if tau <= 0.0 {
+            Recorded::zero()
         } else {
-            BrownianMotion::<Recorded>::closed_form_price(
-                fwd,
-                strike.resolve(fwd.value()),
-                vol,
-                tau,
-                matches!(option.option_type(), EuroOptionType::Call),
-            )?
+            use crate::volatility::volatilityindexing::{SmileType, VolatilityType};
+            let surface = state.get_volatility_surface_element(&index)?.surface();
+            if surface.smile_type() != SmileType::Strike
+                || surface.volatility_type() != VolatilityType::Black
+            {
+                return Err(QSError::InvalidValueErr(
+                    "Black equity options require a Black strike surface".into(),
+                ));
+            }
+            surface.volatility_from_date(expiry, strike)?
         };
-
-        let value: Recorded = df_r * undiscounted * trade.notional();
+        let payoff = Self::unit_payoff(*option.option_type(), forward, strike, volatility, tau)?;
+        let value: Recorded = payment_discount * payoff * trade.notional() * trade.side().sign();
         let source = Discountable::currency(option);
         let value = if let Some(target) = state
             .get_market_data_reponse()
@@ -176,12 +202,11 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, EquityOptionState>
             let _ = self.handle_value(trade, state)?;
             state.value.ok_or_else(|| {
                 QSError::UnexpectedErr(
-                    "State does not contain price, altough it was requested.".into(),
+                    "State does not contain price, although it was requested.".into(),
                 )
             })?
         };
 
-        // the mark is not being set on the value during pricing
         value.differentiate_accumulating()?;
         let option = trade.instrument();
         let index = option.market_index();
@@ -214,14 +239,18 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, EquityOptionState>
             exposures.push(pillar.derivative()?.value());
         }
 
-        for (label, pillar) in state
-            .get_discount_curve_element(discount_index)?
-            .curve()
-            .pillars()
-            .unwrap_or_default()
+        for curve_index in
+            std::iter::once(index).chain((discount_index != index).then_some(discount_index))
         {
-            ids.push(label);
-            exposures.push(pillar.derivative()?.value());
+            for (label, pillar) in state
+                .get_discount_curve_element(curve_index)?
+                .curve()
+                .pillars()
+                .unwrap_or_default()
+            {
+                ids.push(label);
+                exposures.push(pillar.derivative()?.value());
+            }
         }
 
         if let Ok(curve) = state.get_dividend_curve_element(index) {
@@ -236,10 +265,10 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, EquityOptionState>
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -252,6 +281,7 @@ impl Pricer for BlackEuropeanOptionPricer {
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
+        let _capture = RecordingScope::new();
         let eval_date = ctx.evaluation_date();
         let option = trade.instrument();
         let identifier = option.identifier();
@@ -276,18 +306,11 @@ impl Pricer for BlackEuropeanOptionPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
-            match request {
-                Request::Value => {
-                    let price = self.handle_value(trade, &mut state)?;
-                    results = results.with_price(price);
-                }
-                Request::Sensitivities => {
-                    let sensitivities = self.handle_sensitivities(trade, &mut state)?;
-                    results = results.with_sensitivities(sensitivities);
-                }
-                _ => {}
-            }
+        if requests.contains(&Request::Value) {
+            results = results.with_price(self.handle_value(trade, &mut state)?);
+        }
+        if requests.contains(&Request::Sensitivities) {
+            results = results.with_sensitivities(self.handle_sensitivities(trade, &mut state)?);
         }
 
         Ok(results)
@@ -322,7 +345,7 @@ impl Pricer for BlackEuropeanOptionPricer {
             .with_constructed_elements_request(elements)
             .with_fixings_request(fixings);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -392,21 +415,25 @@ mod tests {
             .map(|(_, exposure)| exposure)
     }
 
-    /// Helper function to set up market data for equity option testing
-    fn setup_markup_for_equity_option_test(
+    struct EquityMarket {
+        market_data: MarketData,
+        discount_curve: FlatForwardTermStructure<Recorded>,
+        dividend_curve: FlatForwardTermStructure<Recorded>,
+        vol_surface: Rc<RefCell<InterpolatedVolatilitySurface<Recorded>>>,
+    }
+
+    /// Keep the pricing inputs available for independent option and sensitivity calculations.
+    fn equity_market(
         trade_date: Date,
         expiry_date: Date,
         market_index: &MarketIndex,
         spot: f64,
         risk_free_rate: f64,
         dividend_rate: f64,
-    ) -> Result<(
-        MarketData,
-        FlatForwardTermStructure<Recorded>,
-        FlatForwardTermStructure<Recorded>,
-        Rc<RefCell<InterpolatedVolatilitySurface<Recorded>>>,
-    )> {
-        let six_month_days = expiry_date - trade_date;
+    ) -> Result<EquityMarket> {
+        let days_to_expiry = i32::try_from(expiry_date - trade_date).map_err(|_| {
+            QSError::InvalidValueErr("Equity option expiry outside the supported period".into())
+        })?;
 
         let discount_curve = FlatForwardTermStructure::new(
             trade_date,
@@ -424,7 +451,7 @@ mod tests {
 
         let mut surface_points = BTreeMap::new();
         surface_points.insert(
-            Period::new(six_month_days as i32, TimeUnit::Days),
+            Period::new(days_to_expiry, TimeUnit::Days),
             BTreeMap::from([
                 (F64Key::new(70.0), Recorded::from(0.28)),
                 (F64Key::new(80.0), Recorded::from(0.24)),
@@ -436,7 +463,7 @@ mod tests {
             ]),
         );
         surface_points.insert(
-            Period::new(six_month_days as i32 + 365, TimeUnit::Days),
+            Period::new(days_to_expiry + 365, TimeUnit::Days),
             BTreeMap::from([
                 (F64Key::new(70.0), Recorded::from(0.30)),
                 (F64Key::new(80.0), Recorded::from(0.26)),
@@ -498,7 +525,12 @@ mod tests {
         let fixings = HashMap::from([(market_index.clone(), BTreeMap::from([(trade_date, spot)]))]);
         let market_data = MarketData::new(fixings, constructed_elements);
 
-        Ok((market_data, discount_curve, dividend_curve, vol_surface))
+        Ok(EquityMarket {
+            market_data,
+            discount_curve,
+            dividend_curve,
+            vol_surface,
+        })
     }
 
     struct SimpleMarketDataProvider {
@@ -520,6 +552,172 @@ mod tests {
     }
 
     #[test]
+    fn put_call_parity_includes_financing_and_distinct_collateral_risk() -> crate::TestResult {
+        use crate::{
+            core::collateral::SingleCurveCSADiscountPolicy,
+            currencies::currency::Currency,
+            instruments::equity::equityforward::{EquityForward, EquityForwardTrade},
+            pricers::equity::equityforwardpricer::EquityForwardPricer,
+        };
+        let today = Date::new(2026, 1, 15);
+        let expiry = Date::new(2027, 1, 15);
+        let index = MarketIndex::Equity("SPX".into());
+        let EquityMarket {
+            mut market_data, ..
+        } = equity_market(today, expiry, &index, 100.0, 0.05, 0.02)?;
+        let payment =
+            FlatForwardTermStructure::new(today, Recorded::new(0.06), RateDefinition::default())
+                .with_pillar_label("payment".into());
+        market_data
+            .constructed_elements_mut()
+            .discount_curves_mut()
+            .insert(
+                MarketIndex::SOFR,
+                DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(payment))),
+            );
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data,
+        };
+        let policy = || {
+            Box::new(SingleCurveCSADiscountPolicy::new(
+                MarketIndex::SOFR,
+                Currency::USD,
+            ))
+        };
+        let measures = [Request::Value, Request::Sensitivities];
+        let mut options = BlackEuropeanOptionPricer::new();
+        options.set_discount_policy(policy());
+        let price = |kind| {
+            let option = EquityEuropeanOption::new(
+                index.clone(),
+                expiry,
+                Strike::Absolute(100.0),
+                kind,
+                "option".into(),
+            );
+            options.evaluate(
+                &EquityEuropeanOptionTrade::new(option, 1.0, today, Side::LongReceive),
+                &measures,
+                &provider,
+            )
+        };
+        let call = price(EuroOptionType::Call)?;
+        let put = price(EuroOptionType::Put)?;
+        let instrument = EquityForward::new(
+            "forward".into(),
+            index,
+            expiry,
+            100.0,
+            Currency::USD,
+            crate::time::daycounter::DayCounter::Actual365,
+        );
+        let mut forwards = EquityForwardPricer::new();
+        forwards.set_discount_policy(policy());
+        let forward = forwards.evaluate(
+            &EquityForwardTrade::new(instrument, today, 1.0, Side::LongReceive),
+            &measures,
+            &provider,
+        )?;
+        assert!(
+            (call.price().ok_or("missing price")?
+                - put.price().ok_or("missing price")?
+                - forward.price().ok_or("missing price")?)
+            .abs()
+                < 1e-10
+        );
+        for key in ["payment", "discount_rate", "dividend_rate"] {
+            let risk = |result: &crate::core::evaluationresults::EvaluationResults| {
+                result
+                    .sensitivities()
+                    .and_then(|map| exposure_for_key(map.instrument_keys(), map.exposure(), key))
+                    .ok_or_else(|| format!("Missing exposure to {key}"))
+            };
+            assert!(
+                (risk(&call)? - risk(&put)? - risk(&forward)?).abs() < 1e-9,
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strike_smile_and_position_risk_preserve_enclosing_capture() -> crate::TestResult {
+        use crate::ad::{Recording, RecordingScope};
+        let _scope = RecordingScope::new();
+        let today = Date::new(2026, 1, 15);
+        let expiry = Date::new(2027, 1, 15);
+        let index = MarketIndex::Equity("SPX".into());
+        let EquityMarket {
+            market_data,
+            discount_curve: discount,
+            dividend_curve: dividend,
+            ..
+        } = equity_market(today, expiry, &index, 100.0, 0.03, 0.01)?;
+        let forward = 100.0 * dividend.discount_factor(expiry)?.value()
+            / discount.discount_factor(expiry)?.value();
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data,
+        };
+        let price = |strike, side| {
+            let option = EquityEuropeanOption::new(
+                index.clone(),
+                expiry,
+                strike,
+                EuroOptionType::Call,
+                "call".into(),
+            );
+            let trade = EquityEuropeanOptionTrade::new(option, 1.0, today, side);
+            BlackEuropeanOptionPricer::new().evaluate(
+                &trade,
+                &[
+                    Request::Sensitivities,
+                    Request::Value,
+                    Request::Sensitivities,
+                ],
+                &provider,
+            )
+        };
+        Recording::start();
+        let mut input = Recorded::new(0.5);
+        input.register_input();
+        let square: Recorded = input * input;
+        let before = Recording::state();
+        assert!(price(Strike::Absolute(500.0), Side::LongReceive).is_err());
+        assert_eq!(Recording::state(), before);
+        for (strike, offset) in [(Strike::ATM, 0.0), (Strike::Relative(5.0), 5.0)] {
+            let long = price(strike, Side::LongReceive)?;
+            let short = price(Strike::Absolute(forward + offset), Side::ShortPay)?;
+            assert!(
+                (long.price().ok_or("missing price")? + short.price().ok_or("missing price")?)
+                    .abs()
+                    < 1e-10
+            );
+            let buy = long.sensitivities().ok_or("missing sensitivities")?;
+            let sell = short.sensitivities().ok_or("missing sensitivities")?;
+            assert_eq!(buy.instrument_keys(), sell.instrument_keys());
+            assert!(buy
+                .exposure()
+                .iter()
+                .zip(sell.exposure())
+                .all(|(a, b)| (a + b).abs() < 1e-10));
+            for key in ["vol_6m_100", "vol_6m_110"] {
+                assert!(
+                    exposure_for_key(buy.instrument_keys(), buy.exposure(), key)
+                        .unwrap_or_default()
+                        > 0.0
+                );
+            }
+        }
+        assert_eq!(Recording::state(), before);
+        Recording::stop();
+        square.differentiate_accumulating()?;
+        assert!((input.derivative()?.value() - 1.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
     fn equity_option_sensitivities_match_closed_form_delta_and_vega() -> Result<()> {
         let trade_date = Date::new(2025, 1, 2);
         let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
@@ -531,18 +729,20 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        // Set up market data (curves, surfaces, fixings)
-        let (market_data, discount_curve, dividend_curve, vol_surface) =
-            setup_markup_for_equity_option_test(
-                trade_date,
-                expiry_date,
-                &market_index,
-                spot,
-                risk_free_rate,
-                dividend_rate,
-            )?;
+        let EquityMarket {
+            market_data,
+            discount_curve,
+            dividend_curve,
+            vol_surface,
+        } = equity_market(
+            trade_date,
+            expiry_date,
+            &market_index,
+            spot,
+            risk_free_rate,
+            dividend_rate,
+        )?;
 
-        // Create the trade
         let option = EquityEuropeanOption::new(
             market_index,
             expiry_date,
@@ -553,7 +753,6 @@ mod tests {
         let trade =
             EquityEuropeanOptionTrade::new(option.clone(), notional, trade_date, Side::LongReceive);
 
-        // Price using the pricer
         let provider = SimpleMarketDataProvider {
             evaluation_date: trade_date,
             market_data,
@@ -568,21 +767,21 @@ mod tests {
 
         // Compute closed-form delta and vega for comparison
         let tau = option.day_counter().year_fraction(trade_date, expiry_date);
-        let df_r = discount_curve.discount_factor(expiry_date)?.value();
-        let df_q = dividend_curve.discount_factor(expiry_date)?.value();
+        let financing_discount = discount_curve.discount_factor(expiry_date)?.value();
+        let dividend_discount = dividend_curve.discount_factor(expiry_date)?.value();
         let vol = vol_surface
             .borrow()
             .volatility_from_date(expiry_date, strike)?
             .value();
 
-        let fwd = spot * df_q / df_r;
-        let vol_sqrt_tau = vol * tau.sqrt();
-        let d1 = (0.5 * vol * vol).mul_add(tau, (fwd / strike).ln()) / vol_sqrt_tau;
+        let forward = spot * dividend_discount / financing_discount;
+        let total_volatility = vol * tau.sqrt();
+        let d1 = (0.5 * vol * vol).mul_add(tau, (forward / strike).ln()) / total_volatility;
 
-        let closed_form_delta = notional * df_q * norm_cdf(d1);
+        let closed_form_delta = notional * dividend_discount * norm_cdf(d1);
         let closed_form_vega = notional
             * spot
-            * df_q
+            * dividend_discount
             * (1.0 / (2.0 * std::f64::consts::PI).sqrt())
             * (-0.5 * d1 * d1).exp()
             * tau.sqrt();
@@ -602,7 +801,6 @@ mod tests {
         )
         .ok_or_else(|| QSError::NotFoundErr("Vol sensitivity not found".to_string()))?;
 
-        println!("Closed-form delta: {closed_form_delta}, AD delta: {ad_delta}");
         assert!((ad_delta - closed_form_delta).abs() < 1e-5);
         assert!((ad_vega - closed_form_vega).abs() < 1e-3);
 
@@ -610,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn equity_option_pricing_works_with_rayon_parallelism() -> Result<()> {
+    fn equity_option_pricing_works_with_rayon_parallelism() -> crate::TestResult {
         use rayon::prelude::*;
 
         let trade_date = Date::new(2025, 1, 2);
@@ -622,32 +820,27 @@ mod tests {
         let risk_free_rate = 0.03;
         let dividend_rate = 0.01;
 
-        // Create multiple options with different strikes
-        let strikes = vec![80.0, 90.0, 100.0, 110.0, 120.0];
+        let strikes = [80.0, 90.0, 100.0, 110.0, 120.0];
 
-        // Price all options in parallel using rayon
-        // Each thread generates its own copy of market data to avoid Rc<RefCell<>> thread safety issues
+        // Each worker builds its own market so no curve or surface is shared across threads.
         let results: Vec<_> = strikes
             .par_iter()
             .map(|&strike| {
-                // Each thread generates its own market data
-                let (market_data, _discount_curve, _dividend_curve, _vol_surface) =
-                    setup_markup_for_equity_option_test(
-                        trade_date,
-                        expiry_date,
-                        &market_index,
-                        spot,
-                        risk_free_rate,
-                        dividend_rate,
-                    )
-                    .unwrap_or_else(|_| panic!("Failed to set up market data for strike {strike}"));
+                let EquityMarket { market_data, .. } = equity_market(
+                    trade_date,
+                    expiry_date,
+                    &market_index,
+                    spot,
+                    risk_free_rate,
+                    dividend_rate,
+                )?;
 
                 let option = EquityEuropeanOption::new(
                     market_index.clone(),
                     expiry_date,
                     Strike::Absolute(strike),
                     EuroOptionType::Call,
-                    format!("SPX_CALL_{}", strike as i32),
+                    format!("SPX_CALL_{strike}"),
                 );
                 let trade =
                     EquityEuropeanOptionTrade::new(option, notional, trade_date, Side::LongReceive);
@@ -658,16 +851,17 @@ mod tests {
                 };
 
                 let pricer = BlackEuropeanOptionPricer::new();
-                let eval_results =
-                    pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider);
+                let eval_results = pricer.evaluate(
+                    &trade,
+                    &[Request::Value, Request::Sensitivities],
+                    &provider,
+                )?;
 
-                (strike, eval_results)
+                Ok((strike, eval_results))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
-        // Verify all pricing results are valid
-        for (strike, result) in results {
-            let eval_results = result?;
+        for (strike, eval_results) in results {
             let price = eval_results.price().ok_or_else(|| {
                 QSError::UnexpectedErr(format!("Missing price for strike {strike}"))
             })?;
@@ -690,20 +884,30 @@ mod tests {
                 sensitivities.exposure(),
                 "EQ:SPX",
             );
+            let delta =
+                delta.ok_or_else(|| format!("Missing spot sensitivity for strike {strike}"))?;
             assert!(
-                delta.is_some(),
-                "Should have spot sensitivity for strike {strike}"
-            );
-
-            // Verify the delta is between 0 and 1 for call options
-            let delta_val = delta.unwrap();
-            assert!(
-                delta_val > 0.0 && delta_val < 1.0,
+                delta > 0.0 && delta < 1.0,
                 "Delta should be between 0 and 1 for call option with strike {strike}"
             );
         }
 
         Ok(())
+    }
+
+    // Common flat rates for the SPX strike ladders and their closed-form bounds.
+    const FINANCING_RATE: f64 = 0.03;
+    const DIVIDEND_RATE: f64 = 0.01;
+
+    #[test]
+    fn invalid_equity_spots_are_rejected_before_delta_calculation() {
+        let today = Date::new(2025, 1, 2);
+        for spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                price_unit_option(today, today + 180, spot, 100.0, EuroOptionType::Call, true)
+                    .is_err()
+            );
+        }
     }
 
     /// Prices a unit-notional option, returning the price and, optionally, the AD delta.
@@ -713,18 +917,16 @@ mod tests {
         spot: f64,
         strike: f64,
         option_type: EuroOptionType,
-        risk_free_rate: f64,
-        dividend_rate: f64,
         with_delta: bool,
     ) -> Result<(f64, Option<f64>)> {
         let market_index = MarketIndex::Equity("SPX".to_string());
-        let (market_data, _, _, _) = setup_markup_for_equity_option_test(
+        let EquityMarket { market_data, .. } = equity_market(
             trade_date,
             expiry_date,
             &market_index,
             spot,
-            risk_free_rate,
-            dividend_rate,
+            FINANCING_RATE,
+            DIVIDEND_RATE,
         )?;
 
         let option = EquityEuropeanOption::new(
@@ -775,16 +977,18 @@ mod tests {
         let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
         let market_index = MarketIndex::Equity("SPX".to_string());
         let spot = 100.0;
-        let risk_free_rate = 0.03;
-        let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let EquityMarket {
+            discount_curve,
+            dividend_curve,
+            ..
+        } = equity_market(
             trade_date,
             expiry_date,
             &market_index,
             spot,
-            risk_free_rate,
-            dividend_rate,
+            FINANCING_RATE,
+            DIVIDEND_RATE,
         )?;
         let df_r = discount_curve.discount_factor(expiry_date)?.value();
         let df_q = dividend_curve.discount_factor(expiry_date)?.value();
@@ -796,12 +1000,10 @@ mod tests {
                 spot,
                 strike,
                 EuroOptionType::Call,
-                risk_free_rate,
-                dividend_rate,
                 false,
             )?;
 
-            let lower = (df_q * spot - df_r * strike).max(0.0);
+            let lower = f64::mul_add(df_r, -strike, df_q * spot).max(0.0);
             let upper = df_q * spot;
             assert!(
                 price >= lower - 1e-9,
@@ -823,16 +1025,18 @@ mod tests {
         let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
         let market_index = MarketIndex::Equity("SPX".to_string());
         let spot = 100.0;
-        let risk_free_rate = 0.03;
-        let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let EquityMarket {
+            discount_curve,
+            dividend_curve,
+            ..
+        } = equity_market(
             trade_date,
             expiry_date,
             &market_index,
             spot,
-            risk_free_rate,
-            dividend_rate,
+            FINANCING_RATE,
+            DIVIDEND_RATE,
         )?;
         let df_r = discount_curve.discount_factor(expiry_date)?.value();
         let df_q = dividend_curve.discount_factor(expiry_date)?.value();
@@ -844,8 +1048,6 @@ mod tests {
                 spot,
                 strike,
                 EuroOptionType::Call,
-                risk_free_rate,
-                dividend_rate,
                 false,
             )?;
             let (put, _) = price_unit_option(
@@ -854,12 +1056,10 @@ mod tests {
                 spot,
                 strike,
                 EuroOptionType::Put,
-                risk_free_rate,
-                dividend_rate,
                 false,
             )?;
 
-            let parity = df_q * spot - df_r * strike;
+            let parity = f64::mul_add(df_r, -strike, df_q * spot);
             assert!(
                 (call - put - parity).abs() < 1e-8,
                 "Put-call parity violated at strike {strike}: C - P = {}, expected {parity}",
@@ -877,16 +1077,18 @@ mod tests {
         let expiry_date = trade_date + Period::new(1, TimeUnit::Days);
         let market_index = MarketIndex::Equity("SPX".to_string());
         let spot = 100.0;
-        let risk_free_rate = 0.03;
-        let dividend_rate = 0.01;
 
-        let (_, discount_curve, dividend_curve, _) = setup_markup_for_equity_option_test(
+        let EquityMarket {
+            discount_curve,
+            dividend_curve,
+            ..
+        } = equity_market(
             trade_date,
             expiry_date,
             &market_index,
             spot,
-            risk_free_rate,
-            dividend_rate,
+            FINANCING_RATE,
+            DIVIDEND_RATE,
         )?;
         let df_r = discount_curve.discount_factor(expiry_date)?.value();
         let df_q = dividend_curve.discount_factor(expiry_date)?.value();
@@ -898,11 +1100,9 @@ mod tests {
             spot,
             80.0,
             EuroOptionType::Call,
-            risk_free_rate,
-            dividend_rate,
             false,
         )?;
-        let intrinsic = df_q * spot - df_r * 80.0;
+        let intrinsic = f64::mul_add(df_r, -80.0, df_q * spot);
         assert!(
             (itm_price - intrinsic).abs() < 1e-6,
             "Short-dated ITM call {itm_price} should equal discounted intrinsic {intrinsic}"
@@ -915,8 +1115,6 @@ mod tests {
             spot,
             120.0,
             EuroOptionType::Call,
-            risk_free_rate,
-            dividend_rate,
             false,
         )?;
         assert!(
@@ -933,8 +1131,6 @@ mod tests {
         let trade_date = Date::new(2025, 1, 2);
         let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
         let spot = 100.0;
-        let risk_free_rate = 0.03;
-        let dividend_rate = 0.01;
         let bump = 1e-2;
 
         for option_type in [EuroOptionType::Call, EuroOptionType::Put] {
@@ -943,16 +1139,8 @@ mod tests {
                 EuroOptionType::Put => "put",
             };
             for strike in [80.0, 90.0, 100.0, 110.0, 120.0] {
-                let (_, ad_delta) = price_unit_option(
-                    trade_date,
-                    expiry_date,
-                    spot,
-                    strike,
-                    option_type.clone(),
-                    risk_free_rate,
-                    dividend_rate,
-                    true,
-                )?;
+                let (_, ad_delta) =
+                    price_unit_option(trade_date, expiry_date, spot, strike, option_type, true)?;
                 let ad_delta = ad_delta.ok_or_else(|| {
                     QSError::NotFoundErr(format!("Spot delta missing for strike {strike}"))
                 })?;
@@ -962,9 +1150,7 @@ mod tests {
                     expiry_date,
                     spot + bump,
                     strike,
-                    option_type.clone(),
-                    risk_free_rate,
-                    dividend_rate,
+                    option_type,
                     false,
                 )?;
                 let (price_down, _) = price_unit_option(
@@ -972,9 +1158,7 @@ mod tests {
                     expiry_date,
                     spot - bump,
                     strike,
-                    option_type.clone(),
-                    risk_free_rate,
-                    dividend_rate,
+                    option_type,
                     false,
                 )?;
                 let fd_delta = (price_up - price_down) / (2.0 * bump);

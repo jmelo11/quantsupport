@@ -137,12 +137,6 @@ impl MakeCreditDefaultSwap {
         self.maturity_tenor = Some(tenor);
         self
     }
-
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
 }
 
 impl MakeInstrument for MakeCreditDefaultSwap {
@@ -234,7 +228,7 @@ mod tests {
         let cds = MakeCreditDefaultSwap::default()
             .with_identifier("cds".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("5Y")?)
+            .with_maturity_tenor(p("5Y")?)
             .with_credit_index(MarketIndex::Credit("borrower".into()))
             .with_discount_index(MarketIndex::ESTR)
             .with_currency(Currency::EUR)

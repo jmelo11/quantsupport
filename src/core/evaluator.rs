@@ -153,9 +153,8 @@ mod tests {
 
         let ctx = PricingContext::new();
         let result = evaluator.evaluate(&UnregisteredTrade, &[Request::Value], &ctx);
-        let err = match result {
-            Ok(_) => panic!("expected downcast failure"),
-            Err(err) => err,
+        let Err(err) = result else {
+            panic!("expected downcast failure");
         };
         assert!(
             err.to_string().contains("DummyTrade"),
@@ -175,7 +174,7 @@ mod resolution_tests {
     fn explicitly_built_trade_is_valued_without_rebuilding_contract_terms() -> Result<()> {
         use crate::core::{evaluator::Evaluator, pricer::ErasedPricer};
         use std::{any::TypeId, collections::HashMap};
-        let mut pricer = LoanPricer::new();
+        let mut pricer = LoanPricer::default();
         pricer.set_discount_policy(Box::new(
             FixedIncomeDiscountPolicy::new(false)
                 .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),

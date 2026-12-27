@@ -25,7 +25,7 @@ rate_index! {
     SONIAIndex {
         market_index: SONIA,
         currency: GBP,
-        calendar: Calendar::UnitedKingdom(UnitedKingdom::new()),
+        calendar: Calendar::UnitedKingdom(UnitedKingdom::default()),
         fixing_lag: 0,
         day_counter: Actual365,
         compounding: Simple,

@@ -1,4 +1,4 @@
-//! BKBM conventions, checked against QuantLib 5f4811e7e03b.
+//! BKBM conventions.
 
 use serde::{Deserialize, Serialize};
 

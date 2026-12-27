@@ -104,12 +104,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets floating day counter for coupon accrual without changing index quoting.
     #[must_use]
     pub const fn with_floating_day_counter(mut self, dc: DayCounter) -> Self {
@@ -183,7 +177,7 @@ where
     }
 
     /// Sets the side. `LongReceive` means receive-fixed / pay-floating;
-    /// `PayShort` means pay-fixed / receive-floating.
+    /// `ShortPay` means pay-fixed / receive-floating.
     #[must_use]
     pub const fn with_side(mut self, side: Side) -> Self {
         self.side = Some(side);
@@ -348,8 +342,8 @@ impl<T: Scalar> MakeInstrument for MakeSwap<T> {
 
         // Floating leg: opposite side
         let floating_side = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
 
         let mut floating_leg = MakeLeg::<T>::default()
@@ -457,16 +451,17 @@ mod tests {
     }
 
     #[test]
-    fn test_build_swap_success() {
+    fn test_build_swap_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected swap build to succeed");
 
-        let swap = result.unwrap();
+        let swap = result?;
         assert_eq!(swap.identifier(), "swap_test");
         assert_eq!(swap.currency(), Currency::USD);
         assert_eq!(swap.forward_index(), MarketIndex::SOFR);
         assert!(!swap.fixed_leg().cashflows().is_empty());
         assert!(!swap.floating_leg().cashflows().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -543,7 +538,7 @@ mod resolution_tests {
         let maker = MakeSwap::<f64>::default()
             .with_identifier("swap".into())
             .with_start_tenor(p("1Y")?)
-            .with_tenor(p("5Y")?)
+            .with_maturity_tenor(p("5Y")?)
             .with_notional(100_000.0)
             .with_fixed_rate(0.03)
             .with_currency(Currency::EUR)

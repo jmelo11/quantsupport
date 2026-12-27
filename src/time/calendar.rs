@@ -140,7 +140,7 @@ impl TryFrom<String> for Calendar {
                 super::calendars::canada::Market::TSX,
             ))),
             "canada" => Ok(Self::Canada(Canada::default())),
-            "switzerland" => Ok(Self::Switzerland(Switzerland::new())),
+            "switzerland" => Ok(Self::Switzerland(Switzerland::default())),
             "newzealand(wellington)" => Ok(Self::NewZealand(NewZealand::new(
                 super::calendars::newzealand::Market::Wellington,
             ))),
@@ -148,9 +148,9 @@ impl TryFrom<String> for Calendar {
                 super::calendars::newzealand::Market::Auckland,
             ))),
             "newzealand" => Ok(Self::NewZealand(NewZealand::default())),
-            "norway" => Ok(Self::Norway(Norway::new())),
-            "sweden" => Ok(Self::Sweden(Sweden::new())),
-            "denmark" => Ok(Self::Denmark(Denmark::new())),
+            "norway" => Ok(Self::Norway(Norway::default())),
+            "sweden" => Ok(Self::Sweden(Sweden::default())),
+            "denmark" => Ok(Self::Denmark(Denmark::default())),
             "southkorea(settlement)" => Ok(Self::SouthKorea(SouthKorea::new(
                 super::calendars::southkorea::Market::Settlement,
             ))),
@@ -158,14 +158,14 @@ impl TryFrom<String> for Calendar {
                 super::calendars::southkorea::Market::KRX,
             ))),
             "southkorea" => Ok(Self::SouthKorea(SouthKorea::default())),
-            "southafrica" => Ok(Self::SouthAfrica(SouthAfrica::new())),
+            "southafrica" => Ok(Self::SouthAfrica(SouthAfrica::default())),
             "china(sse)" => Ok(Self::China(China::new(
                 super::calendars::china::Market::SSE,
             ))),
             "china(ib)" => Ok(Self::China(China::new(super::calendars::china::Market::IB))),
             "china" => Ok(Self::China(China::default())),
-            "unitedkingdom(settlement)" => Ok(Self::UnitedKingdom(UnitedKingdom::new())),
-            "japan" => Ok(Self::Japan(Japan::new())),
+            "unitedkingdom(settlement)" => Ok(Self::UnitedKingdom(UnitedKingdom::default())),
+            "japan" => Ok(Self::Japan(Japan::default())),
             name if name.starts_with("jointcalendar(") => parse_joint_calendar(name),
             "nullcalendar" => Ok(Self::NullCalendar(NullCalendar::new())),
             "weekendsonly" => Ok(Self::WeekendsOnly(WeekendsOnly::new())),
@@ -178,13 +178,13 @@ impl TryFrom<String> for Calendar {
                 super::calendars::unitedstates::Market::LiborImpact,
             ))),
             "unitedstates(nyse)" => Ok(Self::UnitedStates(UnitedStates::new(
-                super::calendars::unitedstates::Market::Nyse,
+                super::calendars::unitedstates::Market::NYSE,
             ))),
             "unitedstates(governmentbond)" => Ok(Self::UnitedStates(UnitedStates::new(
                 super::calendars::unitedstates::Market::GovernmentBond,
             ))),
             "unitedstates(nerc)" => Ok(Self::UnitedStates(UnitedStates::new(
-                super::calendars::unitedstates::Market::Nerc,
+                super::calendars::unitedstates::Market::NERC,
             ))),
             "unitedstates(federalreserve)" => Ok(Self::UnitedStates(UnitedStates::new(
                 super::calendars::unitedstates::Market::FederalReserve,
@@ -192,6 +192,9 @@ impl TryFrom<String> for Calendar {
             "brazil(settlement)" => Ok(Self::Brazil(Brazil::default())),
             "brazil(exchange)" => Ok(Self::Brazil(Brazil::new(
                 super::calendars::brazil::Market::Exchange,
+            ))),
+            "chile(banking)" => Ok(Self::Chile(Chile::new(
+                super::calendars::chile::Market::Banking,
             ))),
             "chile(sse)" => Ok(Self::Chile(Chile::default())),
             "colombia(bvc)" | "colombia" => Ok(Self::Colombia(Colombia::default())),
@@ -495,7 +498,7 @@ mod test {
     };
 
     #[test]
-    fn advance_rejects_empty_dates_and_preserves_calendar_conventions() {
+    fn advance_rejects_empty_dates_and_preserves_calendar_conventions() -> crate::TestResult {
         let calendar = Calendar::TARGET(TARGET::new());
         for units in [
             TimeUnit::Days,
@@ -516,27 +519,75 @@ mod test {
                 .is_err());
         }
         assert_eq!(
-            calendar
-                .advance(
-                    Date::new(2026, 2, 20),
-                    Period::new(2, TimeUnit::Days),
-                    None,
-                    false
-                )
-                .unwrap(),
+            calendar.advance(
+                Date::new(2026, 2, 20),
+                Period::new(2, TimeUnit::Days),
+                None,
+                false
+            )?,
             Date::new(2026, 2, 24)
         );
         assert_eq!(
-            calendar
-                .advance(
-                    Date::new(2026, 1, 30),
-                    Period::new(1, TimeUnit::Months),
-                    Some(BusinessDayConvention::ModifiedFollowing),
-                    true
-                )
-                .unwrap(),
+            calendar.advance(
+                Date::new(2026, 1, 30),
+                Period::new(1, TimeUnit::Months),
+                Some(BusinessDayConvention::ModifiedFollowing),
+                true
+            )?,
             Date::new(2026, 2, 27)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn half_month_modified_following_keeps_the_fifteenth_in_the_first_half() {
+        let calendar = Calendar::WeekendsOnly(WeekendsOnly::new());
+        let convention = Some(BusinessDayConvention::HalfMonthModifiedFollowing);
+        // Saturday 15 March rolls back to Friday. Sunday 16 March rolls forward.
+        assert_eq!(
+            calendar.adjust(Date::new(2025, 3, 15), convention),
+            Date::new(2025, 3, 14)
+        );
+        assert_eq!(
+            calendar.adjust(Date::new(2025, 3, 16), convention),
+            Date::new(2025, 3, 17)
+        );
+    }
+
+    #[test]
+    fn business_day_lists_apply_local_closures_and_reopenings() {
+        let closed = Date::new(2026, 3, 4);
+        let reopened = Date::new(2026, 3, 7);
+        for mut calendar in [
+            Calendar::NullCalendar(NullCalendar::new()),
+            Calendar::WeekendsOnly(WeekendsOnly::new()),
+            Calendar::TARGET(TARGET::new()),
+            Calendar::UnitedStates(UnitedStates::default()),
+            Calendar::Brazil(Brazil::default()),
+            Calendar::Chile(Chile::default()),
+            Calendar::Colombia(Colombia::default()),
+        ] {
+            calendar.add_holiday(closed);
+            calendar.remove_holiday(reopened);
+            assert!(!calendar.is_business_day(&closed));
+            assert!(calendar.is_business_day(&reopened));
+            assert_eq!(
+                calendar.business_day_list(closed, reopened),
+                [closed + 1, closed + 2, reopened],
+                "{}",
+                calendar.name()
+            );
+            assert_eq!(calendar.holiday_list(closed, reopened, true), [closed]);
+
+            // The latest instruction for a date supersedes an earlier exception.
+            calendar.remove_holiday(closed);
+            calendar.add_holiday(reopened);
+            assert_eq!(calendar.holiday_list(closed, reopened, true), [reopened]);
+            assert_eq!(
+                calendar.business_day_list(closed, reopened),
+                [closed, closed + 1, closed + 2]
+            );
+        }
     }
 
     #[test]
@@ -548,7 +599,7 @@ mod test {
         let calendar = Calendar::TARGET(TARGET::new());
         assert_eq!(calendar.impl_name(), "TARGET");
         let calendar = Calendar::UnitedStates(UnitedStates::default());
-        assert_eq!(calendar.impl_name(), "UnitedStates(Sofr)");
+        assert_eq!(calendar.impl_name(), "UnitedStates(SOFR)");
         let calendar = Calendar::Brazil(Brazil::default());
         assert_eq!(calendar.impl_name(), "Brazil(Settlement)");
         let calendar = Calendar::Chile(Chile::default());
@@ -558,31 +609,32 @@ mod test {
     }
 
     #[test]
-    fn calendar_strings_have_one_canonical_spelling() {
+    fn calendar_strings_have_one_canonical_spelling() -> crate::TestResult {
         for name in [
             "NullCalendar",
             "WeekendsOnly",
             "TARGET",
-            "UnitedStates(Sofr)",
+            "UnitedStates(SOFR)",
             "UnitedStates(Settlement)",
             "UnitedStates(LiborImpact)",
-            "UnitedStates(Nyse)",
+            "UnitedStates(NYSE)",
             "UnitedStates(GovernmentBond)",
-            "UnitedStates(Nerc)",
+            "UnitedStates(NERC)",
             "UnitedStates(FederalReserve)",
             "Brazil(Settlement)",
             "Brazil(Exchange)",
             "Chile(SSE)",
+            "Chile(Banking)",
             "Colombia(BVC)",
             "Japan",
             "UnitedKingdom(Settlement)",
             "JointCalendar(JoinHolidays,UnitedKingdom(Settlement),Japan)",
-            "JointCalendar(JoinBusinessDays,TARGET,JointCalendar(JoinHolidays,Japan,UnitedStates(Sofr)))",
+            "JointCalendar(JoinBusinessDays,TARGET,JointCalendar(JoinHolidays,Japan,UnitedStates(SOFR)))",
         ] {
-            let calendar = Calendar::try_from(name.to_string()).unwrap();
+            let calendar = Calendar::try_from(name.to_string())?;
             assert_eq!(String::from(calendar.clone()), name);
-            let json = serde_json::to_string(&calendar).unwrap();
-            assert_eq!(serde_json::from_str::<Calendar>(&json).unwrap(), calendar);
+            let json = serde_json::to_string(&calendar)?;
+            assert_eq!(serde_json::from_str::<Calendar>(&json)?, calendar);
         }
         for spelling in [
             "target",
@@ -606,5 +658,6 @@ mod test {
             assert!(Calendar::try_from(alias.to_string()).is_err());
             assert!(serde_json::from_value::<Calendar>(serde_json::json!(alias)).is_err());
         }
+        Ok(())
     }
 }

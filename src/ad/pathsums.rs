@@ -1,7 +1,8 @@
-//! Parallel scenario reduction results.
+//! Combining values and sensitivities across Monte Carlo paths.
 
-/// Deterministically chunk-reduced (for a fixed Rayon pool size) Monte Carlo
-/// value and gradient sums. No normalization is applied to the results.
+/// Sums of path values and their derivatives. Each worker adds a group of
+/// paths in a fixed order for a given Rayon pool size. Divide the totals
+/// by the path count to obtain the corresponding averages.
 #[derive(Clone, Debug)]
 pub struct PathSums {
     /// Sum of compiled values across all paths.
@@ -75,22 +76,25 @@ impl PathSums {
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // Path counts are used as floating-point divisors.
     pub fn mean(&self) -> Option<f64> {
-        (self.count != 0).then(|| self.value / self.count as f64)
+        if self.count == 0 {
+            return None;
+        }
+        Some(self.value / self.count as f64)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::PathSums;
-    /// Checks mean has no value for empty sums.
+
     #[test]
-    fn mean_has_no_value_for_empty_sums() {
-        let empty = PathSums::new(0);
-        assert_eq!(empty.mean(), None);
-        let mut nonempty = PathSums::new(0);
-        for _ in 0..3 {
-            nonempty.accumulate(3.0, &[]);
+    fn mean_is_available_only_after_the_first_path() {
+        let mut paths = PathSums::new(0);
+        assert_eq!(paths.mean(), None);
+
+        for payoff in [0.0, 3.0, 6.0] {
+            paths.accumulate(payoff, &[]);
         }
-        assert_eq!(nonempty.mean(), Some(3.0));
+        assert_eq!(paths.mean(), Some(3.0));
     }
 }

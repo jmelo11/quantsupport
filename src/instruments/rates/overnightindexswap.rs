@@ -232,7 +232,7 @@ mod tests {
         time::{enums::TimeUnit, period::Period},
     };
 
-    fn make_ois() -> OvernightIndexSwap<f64> {
+    fn make_ois() -> Result<OvernightIndexSwap<f64>> {
         MakeOvernightIndexSwap::new(
             MarketIndex::SOFR,
             Date::new(2026, 1, 5),
@@ -243,19 +243,18 @@ mod tests {
         .with_notional(1_000_000.0)
         .with_spread(0.001)
         .build()
-        .unwrap()
     }
 
     #[test]
-    fn ois_builder_preserves_contract_and_generic_legs() {
-        let ois = make_ois();
+    fn ois_builder_preserves_contract_and_generic_legs() -> crate::TestResult {
+        let ois = make_ois()?;
         assert_eq!(ois.identifier(), "SOFR_OIS");
         assert_eq!(ois.forward_index(), MarketIndex::SOFR);
         assert_eq!(ois.currency(), Currency::USD);
         assert_eq!(ois.legs().len(), 2);
         assert_eq!(ois.fixed_leg().side(), Side::LongReceive);
-        assert_eq!(ois.floating_leg().side(), Side::PayShort);
-        assert!((ois.floating_leg().spread().unwrap() - 0.001).abs() < 1e-12);
+        assert_eq!(ois.floating_leg().side(), Side::ShortPay);
+        assert!((ois.floating_leg().spread().ok_or("missing spread")? - 0.001).abs() < 1e-12);
         let CashflowType::FixedRateCoupon(fixed) = &ois.fixed_leg().cashflows()[0] else {
             panic!("expected fixed coupon")
         };
@@ -265,11 +264,12 @@ mod tests {
         assert!((fixed.notional() - 1_000_000.0).abs() < 1e-12);
         assert!((fixed.rate().rate() - 0.04).abs() < 1e-12);
         assert!(floating.overnight_conventions().is_some());
+        Ok(())
     }
 
     #[test]
-    fn ois_constructor_rejects_regular_coupon_semantics() {
-        let ois = make_ois();
+    fn ois_constructor_rejects_regular_coupon_semantics() -> Result<()> {
+        let ois = make_ois()?;
         let mut floating_leg = ois.floating_leg().clone();
         let CashflowType::FloatingRateCoupon(coupon) = &floating_leg.cashflows()[0] else {
             panic!("expected overnight coupon")
@@ -281,7 +281,7 @@ mod tests {
             coupon.accrual_start_date(),
             coupon.accrual_end_date(),
             coupon.payment_date(),
-        ));
+        )?);
         floating_leg.cashflows_mut()[0] = regular_coupon;
         assert!(OvernightIndexSwap::new(
             "INVALID_OIS".into(),
@@ -291,11 +291,12 @@ mod tests {
             Currency::USD,
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_constructor_rejects_term_index_and_mismatched_legs() {
-        let ois = make_ois();
+    fn ois_constructor_rejects_term_index_and_mismatched_legs() -> Result<()> {
+        let ois = make_ois()?;
         assert!(OvernightIndexSwap::new(
             "TERM_OIS".into(),
             ois.fixed_leg().clone(),
@@ -320,14 +321,15 @@ mod tests {
             Currency::USD,
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_scalar_and_trade_roundtrip_preserves_overnight_conventions() {
-        let ois = make_ois();
+    fn ois_scalar_and_trade_roundtrip_preserves_overnight_conventions() -> Result<()> {
+        let ois = make_ois()?;
         let date = Date::new(2026, 1, 5);
         let expected_payment = ois.floating_leg().last_payment_date();
-        let trade = OvernightIndexSwapTrade::new(ois, date, 1_000_000.0, Side::PayShort);
+        let trade = OvernightIndexSwapTrade::new(ois, date, 1_000_000.0, Side::ShortPay);
         let dual_trade: OvernightIndexSwapTrade<Recorded> = trade.into();
         assert_eq!(dual_trade.legs().len(), 2);
         let trade: OvernightIndexSwapTrade<f64> = dual_trade.into();
@@ -335,7 +337,7 @@ mod tests {
         assert_eq!(trade.instrument().forward_index(), MarketIndex::SOFR);
         assert_eq!(trade.instrument().currency(), Currency::USD);
         assert_eq!(trade.trade_date(), date);
-        assert_eq!(trade.side(), Side::PayShort);
+        assert_eq!(trade.side(), Side::ShortPay);
         assert!((trade.notional() - 1_000_000.0).abs() < 1e-12);
         assert_eq!(trade.legs()[1].last_payment_date(), expected_payment);
         let CashflowType::FloatingRateCoupon(coupon) = &trade.legs()[1].cashflows()[0] else {
@@ -344,6 +346,7 @@ mod tests {
         assert!(coupon.overnight_conventions().is_some());
         assert!((coupon.spread() - 0.001).abs() < 1e-12);
         assert!((coupon.notional() - 1_000_000.0).abs() < 1e-12);
-        assert!(!trade.into_contingent_claims().unwrap().is_empty());
+        assert!(!trade.into_contingent_claims()?.is_empty());
+        Ok(())
     }
 }

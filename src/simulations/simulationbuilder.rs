@@ -1,18 +1,14 @@
-//! Builds Monte Carlo simulations from [`SimulationConfiguration`](crate::models::modelconfiguration::SimulationConfiguration)s.
+//! Generating Monte Carlo paths from [simulation settings](crate::models::modelconfiguration::SimulationConfiguration).
 //!
-//! For each configuration the builder:
-//! 1. constructs the simulation date grid (reference date → horizon),
-//! 2. instantiates the configured model against the constructed market data
-//!    (discount curves, volatility surfaces/cubes, fixings),
-//! 3. resolves or calibrates the model volatility,
-//! 4. generates the paths, and
-//! 5. wraps them in a [`MonteCarloSimulationElement`](crate::core::elements::montecarlosimulationelement::MonteCarloSimulationElement) keyed by market index.
+//! The builder creates observation dates after the reference date up to the
+//! horizon. It looks up the model's curves, fixings and volatility data, then
+//! uses the specified or calibrated volatility to generate paths. It stores
+//! the [simulation results](crate::core::elements::montecarlosimulationelement::MonteCarloSimulationElement) by market index.
 //!
-//! Curves and model paths are evaluated with `f64` using seeded pseudorandom
-//! normal draws. Stored AD wrappers do not retain path-generation sensitivities.
-//! Dates exclude the reference date. For Brownian motion, the constant drift
-//! rate is the continuously compounded curve rate to the simulation horizon,
-//! not a time-varying curve drift.
+//! The model uses `f64` and seeded normal draws. The stored paths carry no
+//! derivatives of the path generation step. For geometric Brownian motion,
+//! the initial discount curve and the dividend yield determine the forward
+//! price at each observation date.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -28,7 +24,7 @@ use crate::{
     models::{
         brownianmotion::BrownianMotion,
         hullwhite::hullwhitemodel::HullWhite,
-        lgm::lgmcomponents::LgmRateModel,
+        lgm::lgmcomponents::LGMRateModel,
         modelconfiguration::{ModelConfiguration, ParameterSource, SimulationConfiguration},
         montecarloengine::{PathGenerator, TimeDependentVolatility},
     },
@@ -66,6 +62,15 @@ impl SimulationBuilder {
         fixing_store: &FixingStore,
         level: Level,
     ) -> Result<HashMap<MarketIndex, MonteCarloSimulationElement>> {
+        let mut indices = std::collections::HashSet::new();
+        for spec in &self.specs {
+            let index = spec.market_index();
+            if !indices.insert(index) {
+                return Err(QSError::InvalidValueErr(format!(
+                    "Duplicate simulation configuration for {index}"
+                )));
+            }
+        }
         let mut simulations = HashMap::new();
         for spec in &self.specs {
             let element = Self::build_one(spec, store, selector, fixing_store, level)?;
@@ -122,7 +127,7 @@ impl SimulationBuilder {
                 match parameter_source {
                     ParameterSource::Fixed(fixed) => {
                         fixed.validate()?;
-                        hw = hw.with_constant_volatility(fixed.sigma);
+                        hw = hw.with_constant_volatility(fixed.sigma());
                     }
                     ParameterSource::Calibrated(configuration) => {
                         hw.calibrate_with_configuration(
@@ -142,12 +147,11 @@ impl SimulationBuilder {
                 dividend_rate,
             } => {
                 let spot = fixing_store.fixing(&index, reference_date)?;
-                let t_end = times.last().copied().unwrap_or(1.0);
-                let rate = -curve.discount_factor_from_time(t_end)?.ln() / t_end;
+
                 let vol_func: Box<dyn TimeDependentVolatility<f64>> = match parameter_source {
                     ParameterSource::Fixed(fixed) => {
                         fixed.validate()?;
-                        Box::new(ConstantVolatility::new(fixed.volatility))
+                        Box::new(ConstantVolatility::new(fixed.volatility()))
                     }
                     ParameterSource::Calibrated(configuration) => {
                         Box::new(bootstrap_black_term_volatility(
@@ -158,12 +162,24 @@ impl SimulationBuilder {
                         )?)
                     }
                 };
-                let bm = BrownianMotion::new(spot, rate, vol_func, *dividend_rate);
-                generate_paths(&bm, &times, spec.n_paths(), spec.seed())?
+                // The cumulative product of the step carry ratios D(t_i)/D(t_{i+1})
+                // telescopes to 1/D(t). Compute these factors once for the grid.
+                let discounts = dates
+                    .iter()
+                    .map(|date| curve.discount_factor(*date))
+                    .collect::<Result<Vec<_>>>()?;
+                let model = BrownianMotion::new(spot, 0.0, vol_func, *dividend_rate);
+                let mut scenarios = generate_paths(&model, &times, spec.n_paths(), spec.seed())?;
+                for path in &mut scenarios {
+                    for (level, discount) in path.iter_mut().zip(&discounts) {
+                        *level /= discount;
+                    }
+                }
+                scenarios
             }
-            ModelConfiguration::Lgm { .. } => {
+            ModelConfiguration::LGM { .. } => {
                 let lgm =
-                    LgmRateModel::from_configuration(spec.model(), &curve, store, selector, level)?;
+                    LGMRateModel::from_configuration(spec.model(), &curve, store, selector, level)?;
                 generate_paths(&lgm, &times, spec.n_paths(), spec.seed())?
             }
         };
@@ -257,6 +273,7 @@ mod tests {
             7,
             Period::new(2, TimeUnit::Years),
             Frequency::Monthly,
+            DayCounter::Actual365,
         )
     }
 
@@ -286,127 +303,148 @@ mod tests {
         );
     }
 
-    fn caplet_calibration(index: &MarketIndex) -> ModelCalibrationConfiguration {
-        ModelCalibrationConfiguration::new(CalibrationSource::Surface {
-            market_index: index.clone(),
-        })
+    fn calibrated_equity_model(index: &MarketIndex) -> ModelConfiguration {
+        ModelConfiguration::BrownianMotion {
+            parameter_source: ParameterSource::Calibrated(ModelCalibrationConfiguration::new(
+                CalibrationSource::Surface {
+                    market_index: index.clone(),
+                },
+            )),
+            dividend_rate: None,
+        }
+    }
+
+    fn spot_fixing(index: &MarketIndex) -> FixingStore {
+        let mut fixings = FixingStore::default();
+        fixings.add_fixing(index, reference_date(), 100.0);
+        fixings
     }
 
     #[test]
-    fn builds_brownian_motion_simulation_with_constant_vol() -> Result<()> {
-        let index = MarketIndex::Equity("SPX".to_string());
-        let store = setup_store(&index)?;
+    fn equity_carry_uses_each_grid_date_and_rejects_competing_horizons() -> Result<()> {
+        let index = MarketIndex::Equity("SPX".into());
+        let today = reference_date();
+        let dates = vec![
+            today,
+            today + Period::new(1, TimeUnit::Years),
+            today + Period::new(2, TimeUnit::Years),
+        ];
+        let curve = DiscountTermStructure::<Recorded>::new(
+            dates,
+            vec![Recorded::new(1.0), Recorded::new(0.95), Recorded::new(0.86)],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            true,
+        )?;
+        let mut store = ConstructedElementStore::default();
+        store.discount_curves_mut().insert(
+            index.clone(),
+            DiscountCurveElement::new(index.clone(), Rc::new(RefCell::new(curve))),
+        );
+        let fixings = spot_fixing(&index);
+        let configuration = |years| {
+            SimulationConfiguration::new(
+                index.clone(),
+                ModelConfiguration::BrownianMotion {
+                    parameter_source: ParameterSource::Fixed(LognormalModelParameters::new(0.0)),
+                    dividend_rate: None,
+                },
+                1,
+                42,
+                Period::new(years, TimeUnit::Years),
+                Frequency::Annual,
+                DayCounter::Actual365,
+            )
+        };
+        let simulate = |configs| {
+            SimulationBuilder::new(configs).build(
+                &store,
+                &QuoteStore::new(today),
+                &fixings,
+                Level::Mid,
+            )
+        };
+        for years in [1, 2] {
+            let simulations = simulate(vec![configuration(years)])?;
+            let simulation = simulations[&index].simulation().borrow();
+            assert!((simulation.path()[0][0].value() - 100.0 / 0.95).abs() < 1e-10);
+            if years == 2 {
+                assert!((simulation.path()[0][1].value() - 100.0 / 0.86).abs() < 1e-10);
+            }
+            let competing = vec![configuration(years), configuration(3 - years)];
+            assert!(matches!(
+                simulate(competing),
+                Err(QSError::InvalidValueErr(message)) if message.contains("Duplicate")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_and_calibrated_equity_volatility_produce_positive_monthly_spots() -> Result<()> {
+        let index = MarketIndex::Equity("SPX".into());
+        let fixed_store = setup_store(&index)?;
+        let mut calibrated_store = fixed_store.clone();
+        add_flat_surface(&mut calibrated_store, &index, 0.2);
         let quotes = QuoteStore::new(reference_date());
-        let mut fixings = FixingStore::default();
-        fixings.add_fixing(&index, reference_date(), 100.0);
-
-        let builder = SimulationBuilder::new(vec![spec(
-            &index,
-            ModelConfiguration::BrownianMotion {
-                parameter_source: ParameterSource::Fixed(LognormalModelParameters::new(0.2)),
-                dividend_rate: None,
-            },
-        )]);
-        let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
-        let element = simulations
-            .get(&index)
-            .ok_or_else(|| QSError::NotFoundErr("simulation missing".into()))?;
-
-        let simulation = element.simulation().borrow();
-        assert_eq!(simulation.n_paths(), 25);
-        assert_eq!(simulation.path().len(), 25);
-        assert_eq!(simulation.dates().len(), 24);
-        for path in simulation.path() {
-            assert_eq!(path.len(), 24);
-            for spot in path {
-                assert!(spot.value() > 0.0, "GBM spot must stay positive");
+        let fixings = spot_fixing(&index);
+        let fixed = ModelConfiguration::BrownianMotion {
+            parameter_source: ParameterSource::Fixed(LognormalModelParameters::new(0.2)),
+            dividend_rate: None,
+        };
+        for (model, store) in [
+            (fixed, fixed_store),
+            (calibrated_equity_model(&index), calibrated_store),
+        ] {
+            let builder = SimulationBuilder::new(vec![spec(&index, model)]);
+            let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
+            let simulation = simulations[&index].simulation().borrow();
+            assert_eq!(simulation.n_paths(), 25);
+            assert_eq!(simulation.path().len(), 25);
+            assert_eq!(simulation.dates().len(), 24);
+            for path in simulation.path() {
+                assert_eq!(path.len(), 24);
+                assert!(path
+                    .iter()
+                    .all(|spot| spot.value().is_finite() && spot.value() > 0.0));
             }
         }
         Ok(())
     }
 
     #[test]
-    fn builds_hull_white_simulation_with_constant_vol() -> Result<()> {
+    fn fixed_volatility_gaussian_models_generate_monthly_short_rates() -> Result<()> {
         let index = MarketIndex::SOFR;
         let store = setup_store(&index)?;
         let quotes = QuoteStore::new(reference_date());
         let fixings = FixingStore::default();
-
-        let builder = SimulationBuilder::new(vec![spec(
-            &index,
+        let volatility = ParameterSource::Fixed(GaussianRateModelParameters::new(0.01));
+        for model in [
             ModelConfiguration::HullWhite {
                 alpha: 0.1,
-                parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
+                parameter_source: volatility.clone(),
             },
-        )]);
-        let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
-        let element = simulations
-            .get(&index)
-            .ok_or_else(|| QSError::NotFoundErr("simulation missing".into()))?;
-        let simulation = element.simulation().borrow();
-        assert_eq!(simulation.n_paths(), 25);
-        assert_eq!(simulation.path().len(), 25);
-        assert!(simulation.dt() > 0.0);
-        Ok(())
-    }
-
-    #[test]
-    fn builds_brownian_motion_simulation_with_calibrated_vol() -> Result<()> {
-        let index = MarketIndex::Equity("SPX".to_string());
-        let mut store = setup_store(&index)?;
-        add_flat_surface(&mut store, &index, 0.2);
-        let quotes = QuoteStore::new(reference_date());
-        let mut fixings = FixingStore::default();
-        fixings.add_fixing(&index, reference_date(), 100.0);
-
-        let builder = SimulationBuilder::new(vec![spec(
-            &index,
-            ModelConfiguration::BrownianMotion {
-                parameter_source: ParameterSource::Calibrated(caplet_calibration(&index)),
-                dividend_rate: None,
-            },
-        )]);
-        let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
-        let element = simulations
-            .get(&index)
-            .ok_or_else(|| QSError::NotFoundErr("simulation missing".into()))?;
-        let simulation = element.simulation().borrow();
-        assert_eq!(simulation.n_paths(), 25);
-        for path in simulation.path() {
-            for spot in path {
-                assert!(spot.value() > 0.0, "GBM spot must stay positive");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn builds_lgm_simulation_with_constant_vol() -> Result<()> {
-        let index = MarketIndex::SOFR;
-        let store = setup_store(&index)?;
-        let quotes = QuoteStore::new(reference_date());
-        let fixings = FixingStore::default();
-
-        let builder = SimulationBuilder::new(vec![spec(
-            &index,
-            ModelConfiguration::Lgm {
+            ModelConfiguration::LGM {
                 lambda: 0.05,
-                parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
+                parameter_source: volatility,
             },
-        )]);
-        let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
-        let element = simulations
-            .get(&index)
-            .ok_or_else(|| QSError::NotFoundErr("simulation missing".into()))?;
-        let simulation = element.simulation().borrow();
-        assert_eq!(simulation.n_paths(), 25);
-        for path in simulation.path() {
-            for rate in path {
-                assert!(
-                    (rate.value() - 0.03).abs() < 0.05,
-                    "short rate {} far from curve level",
-                    rate.value()
-                );
+        ] {
+            let builder = SimulationBuilder::new(vec![spec(&index, model)]);
+            let simulations = builder.build(&store, &quotes, &fixings, Level::Mid)?;
+            let simulation = simulations[&index].simulation().borrow();
+            assert_eq!(simulation.n_paths(), 25);
+            assert_eq!(simulation.path().len(), 25);
+            assert_eq!(simulation.dates().len(), 24);
+            assert!(simulation.dt() > 0.0);
+            for path in simulation.path() {
+                assert_eq!(path.len(), 24);
+                for rate in path {
+                    assert!(
+                        (rate.value() - 0.03).abs() < 0.05,
+                        "unexpected short rate {}",
+                        rate.value()
+                    );
+                }
             }
         }
         Ok(())
@@ -414,23 +452,20 @@ mod tests {
 
     #[test]
     fn calibrated_asset_model_requires_constructed_volatility_market() -> Result<()> {
-        let index = MarketIndex::SOFR;
+        let index = MarketIndex::Equity("SPX".into());
         let store = setup_store(&index)?;
         let quotes = QuoteStore::new(reference_date());
-        let fixings = FixingStore::default();
+        let builder = SimulationBuilder::new(vec![spec(&index, calibrated_equity_model(&index))]);
 
-        // Brownian motion calibration requires the surface to be constructed.
-        let bm_calibrated = SimulationBuilder::new(vec![spec(
-            &index,
-            ModelConfiguration::BrownianMotion {
-                parameter_source: ParameterSource::Calibrated(caplet_calibration(&index)),
-                dividend_rate: None,
-            },
-        )]);
-        assert!(bm_calibrated
-            .build(&store, &quotes, &fixings, Level::Mid)
-            .is_err());
-
+        // Missing spot and missing surface are independent input failures.
+        assert!(matches!(
+            builder.build(&store, &quotes, &FixingStore::default(), Level::Mid),
+            Err(QSError::NotFoundErr(message)) if message.contains("fixings data")
+        ));
+        assert!(matches!(
+            builder.build(&store, &quotes, &spot_fixing(&index), Level::Mid),
+            Err(QSError::NotFoundErr(message)) if message.contains("Volatility surface")
+        ));
         Ok(())
     }
 
@@ -492,20 +527,14 @@ mod tests {
             ));
         };
         assert_eq!(
-            calibration
-                .calibration_basket()
-                .expiries()
-                .map(|values| values.len()),
+            calibration.calibration_basket().expiries().map(<[_]>::len),
             Some(2)
         );
         assert_eq!(
-            calibration
-                .calibration_basket()
-                .tenors()
-                .map(|values| values.len()),
+            calibration.calibration_basket().tenors().map(<[_]>::len),
             Some(1)
         );
-        assert_eq!(calibration.calibration_basket().strike(), Some(Strike::Atm));
+        assert_eq!(calibration.calibration_basket().strike(), Some(Strike::ATM));
 
         let ambiguous_name = json.replace("calibration_basket", "basket");
         assert!(serde_json::from_str::<SimulationConfiguration>(&ambiguous_name).is_err());

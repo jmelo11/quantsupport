@@ -1,3 +1,5 @@
+//! Interest rates and conversions between annual rates and compound factors.
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -8,9 +10,9 @@ use crate::{
 
 use super::compounding::Compounding;
 
-/// Day count, compounding, and frequency used to interpret a decimal rate.
+/// Day-count convention, compounding method and compounding frequency for a rate.
 ///
-/// The default is Actual360, Simple compounding, and Annual frequency.
+/// The default is simple interest on ACT/360. The frequency field defaults to annual.
 ///
 /// # Example
 /// ```
@@ -43,6 +45,64 @@ impl RateDefinition {
         }
     }
 
+    /// Converts a compound factor into an annual rate in decimal units.
+    ///
+    /// For a forward rate, use the start discount factor divided by the end
+    /// discount factor. Measure `years` on the index or contract day count.
+    ///
+    /// # Errors
+    /// Rejects nonpositive or nonfinite factors, negative or nonfinite times,
+    /// and invalid periodic frequencies. At zero time the factor must be
+    /// within `1e-12` of one.
+    pub fn rate_from_factor<T: Scalar>(self, factor: T, years: f64) -> Result<T> {
+        if !factor.value().is_finite() || factor.value() <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Positive finite compound factor required".into(),
+            ));
+        }
+        if !years.is_finite() || years < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Non-negative finite time required".into(),
+            ));
+        }
+        let periods_per_year = f64::from(self.frequency as i32);
+        if !matches!(
+            self.compounding,
+            Compounding::Simple | Compounding::Continuous
+        ) && matches!(
+            self.frequency,
+            Frequency::Once | Frequency::NoFrequency | Frequency::OtherFrequency
+        ) {
+            return Err(QSError::InvalidValueErr(
+                "Periodic compounding requires a periodic frequency".into(),
+            ));
+        }
+        if years == 0.0 {
+            return if (factor.value() - 1.0).abs() < 1e-12 {
+                Ok(T::zero())
+            } else {
+                Err(QSError::InvalidValueErr("Positive time required".into()))
+            };
+        }
+        // Keep the derivative at a unit factor for positive accrual periods.
+        let simple = || factor.sub_val(T::one()).div_val(T::scalar(years));
+        let periodic = || {
+            factor
+                .powf(1.0 / (periods_per_year * years))
+                .sub_val(T::one())
+                .mul_val(T::scalar(periods_per_year))
+        };
+        Ok(match self.compounding {
+            Compounding::Simple => simple(),
+            Compounding::Continuous => factor.ln().div_val(T::scalar(years)),
+            Compounding::SimpleThenCompounded if years <= 1.0 / periods_per_year => simple(),
+            Compounding::CompoundedThenSimple if years > 1.0 / periods_per_year => simple(),
+            Compounding::Compounded
+            | Compounding::SimpleThenCompounded
+            | Compounding::CompoundedThenSimple => periodic(),
+        })
+    }
+
     /// Returns the compounding method of this rate definition.
     #[must_use]
     pub const fn compounding(&self) -> Compounding {
@@ -61,7 +121,7 @@ impl RateDefinition {
         self.day_counter
     }
 
-    /// Replaces the day count while preserving compounding and frequency.
+    /// Changes the day-count convention and keeps the compounding method and frequency.
     #[must_use]
     pub const fn with_day_counter(mut self, day_counter: DayCounter) -> Self {
         self.day_counter = day_counter;
@@ -71,11 +131,11 @@ impl RateDefinition {
 
 impl Default for RateDefinition {
     fn default() -> Self {
-        Self::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
-        )
+        Self {
+            day_counter: DayCounter::Actual360,
+            compounding: Compounding::Simple,
+            frequency: Frequency::Annual,
+        }
     }
 }
 
@@ -131,6 +191,27 @@ where
         }
     }
 
+    /// Calculates the annual rate implied by a compound factor over `t` years
+    /// and retains the conventions for subsequent accruals.
+    ///
+    /// # Errors
+    /// Returns an error if the factor, time or frequency is invalid for
+    /// [the requested compounding convention](RateDefinition::rate_from_factor).
+    pub fn implied_rate(
+        compound: T,
+        result_dc: DayCounter,
+        comp: Compounding,
+        freq: Frequency,
+        t: f64,
+    ) -> Result<Self> {
+        let rate_definition = RateDefinition::new(result_dc, comp, freq);
+        let rate = rate_definition.rate_from_factor(compound, t)?;
+        Ok(Self {
+            rate,
+            rate_definition,
+        })
+    }
+
     /// Returns the rate value of this interest rate.
     #[must_use]
     pub const fn rate_ref(&self) -> &T {
@@ -158,92 +239,37 @@ where
     /// Returns the compounding method of this interest rate.
     #[must_use]
     pub const fn compounding(&self) -> Compounding {
-        self.rate_definition.compounding()
+        self.rate_definition.compounding
     }
 
     /// Returns the frequency of this interest rate.
     #[must_use]
     pub const fn frequency(&self) -> Frequency {
-        self.rate_definition.frequency()
+        self.rate_definition.frequency
     }
 
     /// Returns the day counter of this interest rate.
     #[must_use]
     pub const fn day_counter(&self) -> DayCounter {
-        self.rate_definition.day_counter()
+        self.rate_definition.day_counter
     }
 }
 
 impl From<InterestRate<f64>> for InterestRate<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Keeps the rate conventions when converting the numerical rate to a recorded value.
     fn from(value: InterestRate<f64>) -> Self {
         Self::from_rate_definition(Recorded::new(value.rate().value()), value.rate_definition())
     }
 }
 
 impl From<InterestRate<Recorded>> for InterestRate<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the current rate and its conventions without carrying derivatives.
     fn from(value: InterestRate<Recorded>) -> Self {
         Self::from_rate_definition(value.rate().value(), value.rate_definition())
     }
 }
 
 impl InterestRate<f64> {
-    /// Calculates the implied interest rate from a compound factor.
-    ///
-    /// # Errors
-    /// Returns an error if the compound factor or time are invalid for the
-    /// requested compounding convention.
-    pub fn implied_rate(
-        compound: f64,
-        result_dc: DayCounter,
-        comp: Compounding,
-        freq: Frequency,
-        t: f64,
-    ) -> Result<Self> {
-        if compound <= 0.0 {
-            return Err(QSError::InvalidValueErr(
-                "Positive compound factor required".to_string(),
-            ));
-        }
-        let r: f64;
-        let f = f64::from(freq as i32);
-        if (compound - 1.0).abs() < 1e-12 {
-            if t < 0.0 {
-                return Err(QSError::InvalidValueErr(
-                    "Non-negative time required".to_string(),
-                ));
-            }
-            r = 0.0;
-        } else {
-            if t <= 0.0 {
-                return Err(QSError::InvalidValueErr(
-                    "Positive time required".to_string(),
-                ));
-            }
-            match comp {
-                Compounding::Simple => r = (compound - 1.0) / t,
-                Compounding::Compounded => r = (compound.powf(1.0 / (f * t)) - 1.0) * f,
-                Compounding::Continuous => r = (compound).ln() / t,
-                Compounding::SimpleThenCompounded => {
-                    if t <= 1.0 / f {
-                        r = (compound - 1.0) / t;
-                    } else {
-                        r = (compound.powf(1.0 / (f * t)) - 1.0) * f;
-                    }
-                }
-                Compounding::CompoundedThenSimple => {
-                    if t > 1.0 / f {
-                        r = (compound - 1.0) / t;
-                    } else {
-                        r = (compound.powf(1.0 / (f * t)) - 1.0) * f;
-                    }
-                }
-            }
-        }
-        Ok(Self::new(r, comp, freq, result_dc))
-    }
-
     /// Calculates the compound factor between two dates using the day counter.
     #[must_use]
     pub fn compound_factor(&self, start: Date, end: Date) -> f64 {
@@ -284,92 +310,9 @@ impl InterestRate<f64> {
     pub fn discount_factor(&self, start: Date, end: Date) -> f64 {
         1.0 / self.compound_factor(start, end)
     }
-
-    /// Returns the stored decimal rate unchanged.
-    ///
-    /// Dates, compounding, and frequency are ignored; this compatibility
-    /// accessor does not derive a curve forward or convert rate conventions.
-    #[must_use]
-    pub const fn forward_rate(
-        &self,
-        _start_date: Date,
-        _end_date: Date,
-        _comp: Compounding,
-        _freq: Frequency,
-    ) -> f64 {
-        self.rate
-    }
 }
 
 impl InterestRate<Recorded> {
-    /// Calculates the implied interest rate from a compound factor.
-    ///
-    /// # Errors
-    /// Returns an error if the compound factor or time are invalid for the
-    /// requested compounding convention.
-    pub fn implied_rate(
-        compound: Recorded,
-        result_dc: DayCounter,
-        comp: Compounding,
-        freq: Frequency,
-        t: f64,
-    ) -> Result<Self> {
-        if compound <= 0.0 {
-            return Err(QSError::InvalidValueErr(
-                "Positive compound factor required".to_string(),
-            ));
-        }
-        // NOTE: Unlike the f64 version we do NOT short-circuit when
-        // compound ≈ 1.  Returning `Recorded::zero()` would sever the
-        // connection to the AD capture and produce a zero-row Jacobian,
-        // which breaks Newton solvers that rely on AD derivatives
-        // (e.g. multi-curve bootstrapping).  The normal formulas below
-        // evaluate to ≈ 0 with the correct non-zero partial derivatives.
-        if t <= 0.0 {
-            // The only safe early-out: when time is non-positive AND
-            // compound ≈ 1 the rate is mathematically 0.  Otherwise error.
-            if (compound.value() - 1.0).abs() < 1e-12 {
-                return Ok(Self::new(Recorded::zero(), comp, freq, result_dc));
-            }
-            return Err(QSError::InvalidValueErr(
-                "Positive time required".to_string(),
-            ));
-        }
-        let f = f64::from(freq as i32);
-        match comp {
-            Compounding::Simple => {
-                let r = (compound - 1.0) / t;
-                Ok(Self::new(r, comp, freq, result_dc))
-            }
-            Compounding::Compounded => {
-                let r = (compound.pow_expr(1.0_f64 / (t * f)) - 1.0) * f;
-                Ok(Self::new(r, comp, freq, result_dc))
-            }
-            Compounding::Continuous => {
-                let r = (compound).ln() / t;
-                Ok(Self::new(r, comp, freq, result_dc))
-            }
-            Compounding::SimpleThenCompounded => {
-                if t <= 1.0 / f {
-                    let r = (compound - 1.0) / t;
-                    Ok(Self::new(r, comp, freq, result_dc))
-                } else {
-                    let r = (compound.pow_expr(1.0_f64 / (t * f)) - 1.0) * f;
-                    Ok(Self::new(r, comp, freq, result_dc))
-                }
-            }
-            Compounding::CompoundedThenSimple => {
-                if t > 1.0 / f {
-                    let r = (compound - 1.0) / t;
-                    Ok(Self::new(r, comp, freq, result_dc))
-                } else {
-                    let r = (compound.pow_expr(1.0_f64 / (t * f)) - 1.0) * f;
-                    Ok(Self::new(r, comp, freq, result_dc))
-                }
-            }
-        }
-    }
-
     /// Calculates the compound factor between two dates using the day counter.
     #[must_use]
     pub fn compound_factor(&self, start: Date, end: Date) -> Recorded {
@@ -410,32 +353,18 @@ impl InterestRate<Recorded> {
     pub fn discount_factor(&self, start: Date, end: Date) -> Recorded {
         1.0_f64 / self.compound_factor(start, end)
     }
-
-    /// Returns the stored decimal AD rate unchanged.
-    ///
-    /// Dates, compounding, and frequency are ignored; no forward-rate or
-    /// convention conversion is performed.
-    #[must_use]
-    pub const fn forward_rate(
-        &self,
-        _start_date: Date,
-        _end_date: Date,
-        _comp: Compounding,
-        _freq: Frequency,
-    ) -> Recorded {
-        self.rate
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{
+        ad::{Recorded, Recording, RecordingScope},
         rates::{
             compounding::Compounding,
             interestrate::{InterestRate, RateDefinition},
         },
         time::{daycounter::DayCounter, enums::Frequency},
-        utils::errors::Result,
+        utils::errors::{QSError, Result},
     };
 
     struct InterestRateData {
@@ -832,6 +761,77 @@ mod tests {
     }
 
     const EPSILON: f64 = 1e-9; // or any other small value that you choose
+
+    #[test]
+    fn unit_factor_retains_the_forward_sensitivity_over_a_positive_period() -> Result<()> {
+        let definition = RateDefinition::default();
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let start = Recorded::new(0.5);
+        let end = Recorded::new(0.5);
+        let rate = definition.rate_from_factor(start / end, 0.25)?;
+        Recording::stop();
+        rate.differentiate()?;
+
+        // For (start / end - 1) / years, equal discounts give opposite
+        // derivatives of magnitude 1 / (end * years). All inputs are exact.
+        assert_eq!(rate.value(), 0.0);
+        assert_eq!(start.derivative()?.value(), 8.0);
+        assert_eq!(end.derivative()?.value(), -8.0);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_time_requires_a_unit_compound_factor() -> Result<()> {
+        let definition = RateDefinition::default();
+        assert_eq!(definition.rate_from_factor(1.0, 0.0)?, 0.0);
+        assert!(matches!(
+            definition.rate_from_factor(1.01, 0.0),
+            Err(QSError::InvalidValueErr(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_periodic_rates_require_a_periodic_frequency() {
+        for frequency in [
+            Frequency::Once,
+            Frequency::NoFrequency,
+            Frequency::OtherFrequency,
+        ] {
+            for compounding in [
+                Compounding::Simple,
+                Compounding::Continuous,
+                Compounding::Compounded,
+                Compounding::SimpleThenCompounded,
+                Compounding::CompoundedThenSimple,
+            ] {
+                let allowed = matches!(compounding, Compounding::Simple | Compounding::Continuous);
+                assert_eq!(
+                    InterestRate::<f64>::implied_rate(
+                        1.04,
+                        DayCounter::Actual360,
+                        compounding,
+                        frequency,
+                        1.0
+                    )
+                    .is_ok(),
+                    allowed
+                );
+                assert_eq!(
+                    InterestRate::<Recorded>::implied_rate(
+                        Recorded::new(1.04),
+                        DayCounter::Actual360,
+                        compounding,
+                        frequency,
+                        1.0
+                    )
+                    .is_ok(),
+                    allowed
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_implied_rate() -> Result<()> {

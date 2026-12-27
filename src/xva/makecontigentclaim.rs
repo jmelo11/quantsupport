@@ -1,8 +1,8 @@
-//! Builder and conversion utilities for [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim).
+//! Creating [contingent claims](crate::xva::contigentclaim::ContingentClaim) for exposure calculations.
 //!
-//! * [`MakeContingentClaim`](crate::xva::makecontigentclaim::MakeContingentClaim) — step-by-step builder with validation.
-//! * [`IntoContingentClaims`](crate::xva::makecontigentclaim::IntoContingentClaims) — trait for decomposing high-level
-//!   structures (e.g. [`Leg`](crate::instruments::cashflows::leg::Leg)) into a flat list of claims.
+//! Use the [claim builder](crate::xva::makecontigentclaim::MakeContingentClaim) to specify and validate one
+//! cashflow. Use [trade conversion](crate::xva::makecontigentclaim::IntoContingentClaims) to obtain the
+//! claims for a complete instrument or [payment leg](crate::instruments::cashflows::leg::Leg).
 
 use crate::{
     core::{collateral::Discountable, trade::Side},
@@ -192,12 +192,15 @@ impl MakeContingentClaim {
 /// Trait for types that can be decomposed into a flat list of [`ContingentClaim`]s.
 ///
 /// Implemented for [`Leg<f64>`] (converts each cashflow into one claim)
-/// and for `Vec<Leg<f64>>` (concatenates all legs).
+/// and for slices or vectors of legs (concatenates them in order).
+/// Floating coupons retain their contractual accrual basis, including any
+/// override of the benchmark's day count on a capped or floored payment.
 pub trait IntoContingentClaims {
     /// Decomposes `self` into contingent claims, tagging each with `trade_id`.
     ///
     /// # Errors
-    /// Returns an error if a cashflow cannot be converted into a contingent claim.
+    /// Returns an error for unsupported cashflows or an option-bearing coupon
+    /// with neither a contractual day count nor an interest-rate index convention.
     #[allow(clippy::wrong_self_convention)]
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>>;
 }
@@ -251,12 +254,6 @@ impl IntoContingentClaims for Leg<f64> {
                         .forward_index()
                         .cloned()
                         .unwrap_or_else(|| coupon.market_index().clone());
-                    let day_counter = coupon
-                        .market_index()
-                        .rate_index_details()
-                        .map_or(crate::time::daycounter::DayCounter::Actual360, |d| {
-                            d.rate_definition().day_counter()
-                        });
                     base.with_payment_date(NonLinearCoupon::<f64>::payment_date(coupon))
                         .with_fixing_date(NonLinearCoupon::<f64>::accrual_start_date(coupon))
                         .with_accrual_start(NonLinearCoupon::<f64>::accrual_start_date(coupon))
@@ -267,7 +264,7 @@ impl IntoContingentClaims for Leg<f64> {
                             payoff_ops: coupon.payoff_ops().clone(),
                             spread: coupon.spread(),
                             strike: 0.0,
-                            day_counter,
+                            day_counter: coupon.day_counter()?,
                         })
                         .build()?
                 }
@@ -307,10 +304,83 @@ impl IntoContingentClaims for Leg<f64> {
 
 impl IntoContingentClaims for Vec<Leg<f64>> {
     fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
+        self.as_slice().into_contingent_claims(trade_id)
+    }
+}
+
+impl IntoContingentClaims for [Leg<f64>] {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         let mut claims = Vec::new();
         for leg in self {
             claims.extend(leg.into_contingent_claims(trade_id)?);
         }
         Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IntoContingentClaims;
+    use crate::{
+        core::{instrument::AssetClass, trade::Side},
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::cashflows::{
+            cashflowtype::CashflowType, leg::Leg, optionembeddedcoupon::OptionEmbeddedCoupon,
+            payoffops::PayoffOps,
+        },
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+        xva::visitors::marketmodel::SimulationResponse,
+    };
+
+    #[test]
+    fn option_coupon_uses_contract_accrual_and_rejects_an_unknown_basis() -> Result<()> {
+        let start = Date::new(2025, 1, 1);
+        let end = Date::new(2025, 4, 1);
+        let coupon = |index| {
+            OptionEmbeddedCoupon::new(
+                1_000.0,
+                index,
+                0.0,
+                start,
+                end,
+                end,
+                PayoffOps::Min(Box::new(PayoffOps::Index), Box::new(PayoffOps::Const(0.05))),
+            )
+        };
+        let leg = |coupon| {
+            Leg::<f64>::new(
+                0,
+                vec![CashflowType::OptionEmbeddedCoupon(coupon)],
+                Currency::USD,
+                None,
+                None,
+                None,
+                None,
+                Side::LongReceive,
+                false,
+                AssetClass::InterestRate,
+                end,
+                end,
+            )
+        };
+
+        // The 6% fixing is capped at 5% for 90 actual days on the contractual
+        // 365-day year. The benchmark itself quotes on a 360-day year.
+        let capped = coupon(MarketIndex::TermSOFR3m).with_day_counter(DayCounter::Actual365);
+        let claims = leg(capped).into_contingent_claims("cap")?;
+        let mut response = SimulationResponse::new();
+        response.set_discounts(Some(1.0));
+        response.set_forward_rates(Some(0.06));
+        let amount = claims[0].evaluate::<f64>(&response)?;
+        assert!((amount - 50.0 * 90.0 / 365.0).abs() < 1e-12);
+
+        let unknown = coupon(MarketIndex::Other("CUSTOM".into()));
+        assert!(matches!(
+            leg(unknown).into_contingent_claims("unknown"),
+            Err(QSError::InvalidValueErr(_))
+        ));
+        Ok(())
     }
 }

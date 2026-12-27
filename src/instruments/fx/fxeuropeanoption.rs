@@ -5,7 +5,7 @@ use crate::{
         trade::{Side, Trade},
     },
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
     instruments::{cashflows::payoffops::PayoffOps, equity::equityeuropeanoption::EuroOptionType},
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
@@ -20,9 +20,9 @@ use crate::{
 /// exchange a notional amount of base currency for quote currency at a fixed
 /// strike rate on the expiry date.
 #[derive(Clone)]
-pub struct FxEuropeanOption {
+pub struct FXEuropeanOption {
     identifier: String,
-    /// Must be of type [`MarketIndex::FxPair`].
+    /// Must be of type [`MarketIndex::FXPair`].
     market_index: MarketIndex,
     expiry_date: Date,
     strike: Strike,
@@ -32,8 +32,8 @@ pub struct FxEuropeanOption {
     day_counter: DayCounter,
 }
 
-impl FxEuropeanOption {
-    /// Creates a new [`FxEuropeanOption`].
+impl FXEuropeanOption {
+    /// Creates a new [`FXEuropeanOption`].
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -104,9 +104,9 @@ impl FxEuropeanOption {
     ///
     /// # Errors
     /// Returns an error if the market index is not an FX pair.
-    pub fn pair(&self) -> Result<FxPair> {
+    pub fn pair(&self) -> Result<FXPair> {
         match self.market_index {
-            MarketIndex::FxPair(pair) => Ok(pair),
+            MarketIndex::FXPair(pair) => Ok(pair),
             _ => Err(QSError::InvalidValueErr(
                 "Invalid Market Index for FXEuropeanOption".into(),
             )),
@@ -114,37 +114,37 @@ impl FxEuropeanOption {
     }
 }
 
-impl Instrument for FxEuropeanOption {
+impl Instrument for FXEuropeanOption {
     fn identifier(&self) -> String {
         self.identifier.clone()
     }
 }
 
-impl Discountable for FxEuropeanOption {
+impl Discountable for FXEuropeanOption {
     fn currency(&self) -> Currency {
         self.quote_currency
     }
 
     fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
+        AssetClass::FX
     }
 }
 
 /// Represents a trade of an FX option.
-pub struct FxEuropeanOptionTrade {
-    instrument: FxEuropeanOption,
+pub struct FXEuropeanOptionTrade {
+    instrument: FXEuropeanOption,
     trade_date: Date,
     notional: f64,
     side: Side,
 }
 
-impl FxEuropeanOptionTrade {
-    /// Creates a new [`FxEuropeanOptionTrade`].
+impl FXEuropeanOptionTrade {
+    /// Creates a new [`FXEuropeanOptionTrade`].
     ///
     /// `notional` is in base-currency terms.
     #[must_use]
     pub const fn new(
-        instrument: FxEuropeanOption,
+        instrument: FXEuropeanOption,
         trade_date: Date,
         notional: f64,
         side: Side,
@@ -213,8 +213,8 @@ impl FxEuropeanOptionTrade {
     }
 }
 
-impl Trade<FxEuropeanOption> for FxEuropeanOptionTrade {
-    fn instrument(&self) -> &FxEuropeanOption {
+impl Trade<FXEuropeanOption> for FXEuropeanOptionTrade {
+    fn instrument(&self) -> &FXEuropeanOption {
         &self.instrument
     }
 

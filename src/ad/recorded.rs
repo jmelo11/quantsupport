@@ -1,12 +1,11 @@
-//! One-time numerical recording frontend for the Cranelift backend.
+//! Records the pricing calculation used to measure sensitivities to market inputs.
 //!
-//! `Recorded` implements the existing QS `Scalar` and `InnerScalar`
-//! contracts so scalar-generic numerical code can be executed *once* to
-//! capture operations without pointer-linked nodes or stored local derivatives.
-//! `Graph` rejects input-dependent Rust branches. `CompiledProgram` retains
-//! ordinary comparison results as replay guards. Numerical selections allow
-//! branches to vary during execution. Reusable captures reject primal-value
-//! extraction; per-call pricing captures permit it and recapture current branches.
+//! Each independent quote is an input to a sequence of operations that produces
+//! a price. Differentiating that sequence gives the change in price per unit
+//! change in each quote. A reusable graph requires the same operations across
+//! scenarios. A branch selected from a market value can change those operations,
+//! so strict recording rejects such branches and compiled valuations check
+//! whether the recorded comparisons still hold before reusing the calculation.
 
 use std::{
     cell::RefCell,
@@ -34,6 +33,7 @@ use super::{
     gradientkernel::GradientKernel,
     graph::Graph,
     operation::Operation as Op,
+    recording::Recording,
 };
 
 struct Trace {
@@ -51,7 +51,8 @@ struct Trace {
     dynamic: Vec<bool>,
 }
 
-/// An opaque saved compiler capture, owned by an isolated recording scope.
+/// Preserves a valuation's derivative calculations while a second valuation
+/// runs independently. Restoring it keeps the two sets of market sensitivities separate.
 pub struct SavedRecording(Option<Trace>);
 
 struct CachedProgram {
@@ -70,12 +71,11 @@ thread_local! {
 
 static NEXT_TRACE: AtomicU64 = AtomicU64::new(1);
 
-/// A persistent numerical market value or an expression in a compiler capture.
+/// A market input or calculated value whose derivatives can be traced back to the original quotes.
 ///
-/// `new` registers an independent input while a pricing capture is active;
-/// `from`, `constant` and `detached` construct constants. Market pillars are
-/// registered at pricing boundaries. Strict `Graph` capture values must stay
-/// within their capture lifetime. Derivatives execute native code.
+/// During a valuation, [`Self::new`] makes the value an independent input.
+/// [`Self::constant`] holds a value fixed when pricing. A value recorded by
+/// [`Graph::trace`] belongs to that calculation alone.
 #[derive(Clone, Copy)]
 pub struct Recorded {
     id: usize,
@@ -113,7 +113,9 @@ impl Recorded {
             },
         )
     }
+}
 
+impl Graph {
     /// Records a scalar-generic numerical function using sample inputs.
     ///
     /// The samples supply numerical values while the closure is captured.
@@ -127,9 +129,9 @@ impl Recorded {
     /// # Panics
     /// Panics if a `Recorded` value from a different recording is mixed in,
     /// or if a numerical operation is attempted outside an active recording.
-    pub fn capture<F>(example_inputs: &[f64], f: F) -> Result<Graph, CompileError>
+    pub fn trace<F>(samples: &[f64], function: F) -> Result<Self, CompileError>
     where
-        F: FnOnce(&[Self]) -> Self,
+        F: FnOnce(&[Recorded]) -> Recorded,
     {
         let saved = CURRENT.with(|slot| {
             let mut current = slot.borrow_mut();
@@ -143,7 +145,7 @@ impl Recorded {
         let _cleanup = DropGuard::new(saved, |previous| {
             CURRENT.with(|slot| *slot.borrow_mut() = previous);
         });
-        let inputs: Vec<Self> = example_inputs
+        let inputs: Vec<Recorded> = samples
             .iter()
             .enumerate()
             .map(|(index, &value)| {
@@ -156,7 +158,7 @@ impl Recorded {
                 emit(Op::Input(index), value)
             })
             .collect();
-        let output = f(&inputs);
+        let output = function(&inputs);
         let trace =
             CURRENT.with(|slot| slot.borrow_mut().take().ok_or(CompileError::CaptureMissing))?;
         if output.token != token {
@@ -165,12 +167,106 @@ impl Recorded {
         if trace.observed_primal || !trace.comparison_guards.is_empty() {
             return Err(CompileError::DynamicControlFlow);
         }
-        Graph::new(trace.ops, trace.inputs, output.id)
+        Self::new(trace.ops, trace.inputs, output.id)
+    }
+}
+
+impl Recording {
+    /// Starts a new recording of the operations used to price a trade.
+    pub fn start() {
+        let token = NEXT_TRACE.fetch_add(1, AtomicOrdering::Relaxed);
+        CURRENT.with(|slot| *slot.borrow_mut() = Some(Trace::new(token, false)));
+    }
+
+    /// Stops recording operations and keeps the calculated input derivatives available.
+    pub fn stop() {
+        CURRENT.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                trace.enabled = false;
+            }
+        });
+    }
+
+    /// Returns whether a pricing capture currently records numerical operations.
+    #[must_use]
+    pub fn is_active() -> bool {
+        CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(|trace| trace.enabled))
+    }
+
+    /// Clears a pricing capture while preserving whether recording is enabled.
+    pub fn clear() {
+        let enabled = Self::is_active();
+        Self::start();
+        if !enabled {
+            Self::stop();
+        }
+    }
+
+    /// Saves the market and model calculations shared by all simulation paths.
+    pub fn checkpoint() {
+        CURRENT.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                trace.checkpoint = (trace.ops.len(), trace.inputs, trace.comparison_guards.len());
+            }
+        });
+    }
+
+    /// Discards the previous path’s operations and keeps the accumulated derivatives.
+    pub fn restart() {
+        CURRENT.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                let (ops, inputs, guards) = trace.checkpoint;
+                trace.ops.truncate(ops);
+                trace.dynamic.truncate(ops);
+                trace.inputs = inputs;
+                trace.input_values.truncate(inputs);
+                trace.gradients.truncate(inputs);
+                trace.comparison_guards.truncate(guards);
+                trace
+                    .aliases
+                    .retain(|&key, value| key < ops && *value < ops);
+            }
+        });
+    }
+
+    /// Releases the checkpoint and keeps the input derivatives accumulated across paths.
+    pub fn release_checkpoint() {
+        CURRENT.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                trace.checkpoint = (0, 0, 0);
+            }
+        });
+    }
+
+    /// Clears previously calculated input derivatives.
+    pub fn reset_derivatives() {
+        CURRENT.with(|slot| {
+            if let Some(trace) = slot.borrow_mut().as_mut() {
+                trace.gradients.fill(0.0);
+            }
+        });
+    }
+
+    /// Returns the operation count, checkpoint position and recording state.
+    #[must_use]
+    pub fn state() -> (usize, usize, bool) {
+        CURRENT.with(|slot| {
+            slot.borrow().as_ref().map_or((0, 0, false), |trace| {
+                (trace.ops.len(), trace.checkpoint.0, trace.enabled)
+            })
+        })
+    }
+
+    /// Returns the operation count in the current capture for diagnostic reporting.
+    #[must_use]
+    pub fn operation_count() -> usize {
+        CURRENT.with(|slot| slot.borrow().as_ref().map_or(0, |trace| trace.ops.len()))
     }
 }
 
 impl Trace {
-    /// Creates an empty compiler capture with a fresh owner token and capture policy.
+    /// Starts a separate calculation so a quote recorded in a previous valuation
+    /// cannot contribute a derivative to this one.
     fn new(token: u64, strict: bool) -> Self {
         Self {
             token,
@@ -565,7 +661,7 @@ impl InnerScalar for Recorded {}
 impl NormCDF for Recorded {
     /// Calculates the standard normal CDF with compiled analytic derivatives.
     fn norm_cdf(self) -> Self {
-        self.unary(Op::NormalCdf, self.primal.norm_cdf())
+        self.unary(Op::NormalCDF, self.primal.norm_cdf())
     }
 }
 
@@ -673,7 +769,7 @@ impl Recorded {
     /// # Errors
     /// Propagates capture, graph validation, compilation and buffer errors.
     pub fn differentiate(&self) -> QSResult<()> {
-        Self::reset_derivatives();
+        Recording::reset_derivatives();
         self.differentiate_accumulating()
     }
     /// Executes native reverse differentiation and adds the result to input derivatives.
@@ -765,88 +861,46 @@ impl Recorded {
             .collect()
     }
     /// Installs a calibrated first-order map using ordinary compiler arithmetic.
-    pub fn set_linearization(&self, inputs: &[Self], derivatives: &[f64]) {
-        let mut expression = Self::constant(self.primal);
-        for (&input, &derivative) in inputs.iter().zip(derivatives) {
+    ///
+    /// # Errors
+    /// Rejects a missing input or slope before changing the capture.
+    ///
+    /// # Panics
+    /// Panics if a nonzero slope mixes values from incompatible strict captures.
+    pub fn set_linearization(&self, inputs: &[Self], derivatives: &[f64]) -> QSResult<()> {
+        if inputs.len() != derivatives.len() {
+            return Err(QSError::InvalidValueErr(
+                "Linearization needs one slope per input".into(),
+            ));
+        }
+        self.set_linearization_terms(inputs.iter().copied().zip(derivatives.iter().copied()));
+        Ok(())
+    }
+
+    /// Connects this value to pairs of inputs and first derivatives in the active recording.
+    ///
+    /// Each pair adds the input's change from its current value times the derivative.
+    /// This preserves the calibrated value and adds the slopes of repeated inputs.
+    ///
+    /// # Panics
+    /// Panics if a nonzero slope mixes values from incompatible strict captures.
+    pub fn set_linearization_terms(&self, terms: impl IntoIterator<Item = (Self, f64)>) {
+        // Even a row of zero slopes needs a recorded constant as its alias target.
+        let mut expression = emit(Op::Constant(self.primal), self.primal);
+        for (input, derivative) in terms {
             if derivative != 0.0 {
                 expression += (input - Self::constant(input.primal)) * derivative;
             }
         }
         CURRENT.with(|slot| {
             if let Some(trace) = slot.borrow_mut().as_mut() {
-                if trace.token == self.token {
+                if trace.token == self.token && expression.token == trace.token {
                     trace.aliases.insert(self.id, expression.id);
                 }
             }
         });
     }
-    /// Starts a fresh compiler capture for an existing pricing operation.
-    pub fn begin_recording() {
-        let token = NEXT_TRACE.fetch_add(1, AtomicOrdering::Relaxed);
-        CURRENT.with(|slot| *slot.borrow_mut() = Some(Trace::new(token, false)));
-    }
-    /// Ends IR construction while retaining native derivative results.
-    pub fn end_recording() {
-        CURRENT.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                trace.enabled = false;
-            }
-        });
-    }
-    /// Returns whether a pricing capture currently records numerical operations.
-    #[must_use]
-    pub fn recording_enabled() -> bool {
-        CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(|trace| trace.enabled))
-    }
-    /// Clears a pricing capture while preserving whether recording is enabled.
-    pub fn clear_recording() {
-        let enabled = Self::recording_enabled();
-        Self::begin_recording();
-        if !enabled {
-            Self::end_recording();
-        }
-    }
-    /// Marks the immutable setup prefix so path IR can be discarded after execution.
-    pub fn checkpoint_recording() {
-        CURRENT.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                trace.checkpoint = (trace.ops.len(), trace.inputs, trace.comparison_guards.len());
-            }
-        });
-    }
-    /// Discards transient path IR while retaining setup inputs and accumulated native risks.
-    pub fn restart_recording() {
-        CURRENT.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                let (ops, inputs, guards) = trace.checkpoint;
-                trace.ops.truncate(ops);
-                trace.dynamic.truncate(ops);
-                trace.inputs = inputs;
-                trace.input_values.truncate(inputs);
-                trace.gradients.truncate(inputs);
-                trace.comparison_guards.truncate(guards);
-                trace
-                    .aliases
-                    .retain(|&key, value| key < ops && *value < ops);
-            }
-        });
-    }
-    /// Releases a setup checkpoint without changing its accumulated input risks.
-    pub fn release_recording_checkpoint() {
-        CURRENT.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                trace.checkpoint = (0, 0, 0);
-            }
-        });
-    }
-    /// Clears previously calculated input derivatives.
-    pub fn reset_derivatives() {
-        CURRENT.with(|slot| {
-            if let Some(trace) = slot.borrow_mut().as_mut() {
-                trace.gradients.fill(0.0);
-            }
-        });
-    }
+
     /// Temporarily removes an enclosing pricing capture for isolated market construction.
     #[must_use]
     pub fn suspend_recording() -> SavedRecording {
@@ -856,20 +910,7 @@ impl Recorded {
     pub fn restore_recording(saved: SavedRecording) {
         CURRENT.with(|slot| *slot.borrow_mut() = saved.0);
     }
-    /// Returns the operation count, checkpoint position and recording state.
-    #[must_use]
-    pub fn recording_state() -> (usize, usize, bool) {
-        CURRENT.with(|slot| {
-            slot.borrow().as_ref().map_or((0, 0, false), |trace| {
-                (trace.ops.len(), trace.checkpoint.0, trace.enabled)
-            })
-        })
-    }
-    /// Returns the operation count in the current capture for diagnostic reporting.
-    #[must_use]
-    pub fn recording_operation_count() -> usize {
-        CURRENT.with(|slot| slot.borrow().as_ref().map_or(0, |trace| trace.ops.len()))
-    }
+
     /// Calculates the absolute value using the corresponding compiler instruction.
     #[must_use]
     pub fn abs(self) -> Self {
@@ -1084,10 +1125,37 @@ impl<'de> Deserialize<'de> for Recorded {
     }
 }
 
+impl From<Recorded> for f64 {
+    /// Extracts a numerical primal under the strict-capture observation rules.
+    fn from(value: Recorded) -> Self {
+        value.value()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::panic::catch_unwind;
+
+    use super::Recorded;
+    use crate::{
+        ad::{CompileError, Graph, Recording, RecordingScope},
+        utils::errors::Result as QSResult,
+    };
+
+    #[test]
+    fn zero_slope_linearization_keeps_the_calibrated_value_constant() -> QSResult<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.03);
+        let node = Recorded::new(0.9);
+        node.set_linearization(&[quote], &[0.0])?;
+
+        // Only the explicit quote factor contributes to the product's derivative.
+        (node * quote).differentiate()?;
+        assert_eq!(quote.derivative()?.value(), 0.9);
+        assert_eq!(node.derivative()?.value(), 0.0);
+        Ok(())
+    }
 
     /// Checks capture state is cleared after unwinding.
     #[test]
@@ -1104,7 +1172,16 @@ mod tests {
     /// Checks rejection of input dependent branches.
     #[test]
     fn rejects_input_dependent_branches() {
-        let result = Graph::trace(&[1.0], |x| if x[0] > 0.0 { x[0] } else { -x[0] });
+        // An explicit Rust branch depends on the observed input. A recorded
+        // scalar operation such as abs() would not exercise this restriction.
+        let result = Graph::trace(&[1.0], |inputs| {
+            let rate = inputs[0];
+            if rate > 0.0 {
+                rate
+            } else {
+                rate * 0.5
+            }
+        });
         assert!(matches!(result, Err(CompileError::DynamicControlFlow)));
     }
 
@@ -1121,12 +1198,5 @@ mod tests {
             x[0]
         });
         assert!(matches!(result, Err(CompileError::DynamicControlFlow)));
-    }
-}
-
-impl From<Recorded> for f64 {
-    /// Extracts a numerical primal under the strict-capture observation rules.
-    fn from(value: Recorded) -> Self {
-        value.value()
     }
 }

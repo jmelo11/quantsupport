@@ -48,9 +48,9 @@ fn accrued_interest(leg: &Leg<Recorded>, settlement_date: Date) -> Result<f64> {
     Ok(0.0)
 }
 
-/// Converts a clean or dirty quote into an optional dirty price per bond
-/// units; spread anchors do not provide a target price.
-pub(super) fn quoted_dirty_price(
+/// Returns the dirty price per quoted amount of principal for price anchors.
+/// A spread anchor has no target price.
+pub fn quoted_dirty_price(
     anchor: BondPricingAnchor,
     leg: &Leg<Recorded>,
     units: f64,
@@ -67,16 +67,28 @@ pub(super) fn quoted_dirty_price(
     }
 }
 
-/// Solves a monotone decreasing bond-price objective by adaptive bracketing
-/// followed by bisection.
-pub(super) fn bracketed_root(
-    mut objective: impl FnMut(f64) -> Result<f64>,
-    initial_lower: f64,
-    initial_upper: f64,
-    hard_lower: f64,
+/// Selects the search interval for the bond price equation.
+#[derive(Clone, Copy)]
+pub enum BondRoot {
+    /// Continuously compounded Z-spread or option-adjusted spread.
+    Spread,
+    /// Yield to maturity with a lower limit set by the cashflows and compounding.
+    Yield { lower_bound: f64 },
+}
+
+/// Finds the yield or spread that reprices a bond at the target settlement value.
+/// The price must decrease as the trial rate increases.
+pub fn bracketed_root(
+    root: BondRoot,
+    target: f64,
+    mut price: impl FnMut(f64) -> Result<f64>,
 ) -> Result<f64> {
-    let mut lower = initial_lower.max(hard_lower);
-    let mut upper = initial_upper;
+    let (mut upper, hard_lower) = match root {
+        BondRoot::Spread => (0.05, -10.0),
+        BondRoot::Yield { lower_bound } => (0.10, lower_bound),
+    };
+    let mut lower = (-0.05_f64).max(hard_lower);
+    let mut objective = |rate| -> Result<f64> { Ok(price(rate)? - target) };
     let mut f_lower = objective(lower)?;
     let mut f_upper = objective(upper)?;
 
@@ -127,6 +139,16 @@ pub(super) fn bracketed_root(
     ))
 }
 
+/// Hybrid conventions switch at a single compounding period.
+fn uses_simple_interest(compounding: Compounding, time: f64, frequency: f64) -> bool {
+    match compounding {
+        Compounding::Simple => true,
+        Compounding::Compounded | Compounding::Continuous => false,
+        Compounding::SimpleThenCompounded => time <= 1.0 / frequency,
+        Compounding::CompoundedThenSimple => time > 1.0 / frequency,
+    }
+}
+
 /// Returns a yield discount factor and its analytic first derivative for one
 /// time under the requested compounding convention.
 fn yield_discount_and_derivative(
@@ -136,7 +158,7 @@ fn yield_discount_and_derivative(
     frequency: Frequency,
 ) -> Result<(f64, f64)> {
     let frequency_value = f64::from(frequency as i32);
-    let simple = || {
+    if uses_simple_interest(compounding, time, frequency_value) {
         let compound = rate.mul_add(time, 1.0);
         if compound <= 0.0 {
             return Err(QSError::InvalidValueErr(
@@ -144,8 +166,10 @@ fn yield_discount_and_derivative(
             ));
         }
         Ok((1.0 / compound, -time / (compound * compound)))
-    };
-    let compounded = || {
+    } else if compounding == Compounding::Continuous {
+        let discount = (-rate * time).exp();
+        Ok((discount, -time * discount))
+    } else {
         let base = rate / frequency_value + 1.0;
         if base <= 0.0 {
             return Err(QSError::InvalidValueErr(
@@ -154,34 +178,11 @@ fn yield_discount_and_derivative(
         }
         let discount = base.powf(-frequency_value * time);
         Ok((discount, -time * discount / base))
-    };
-
-    match compounding {
-        Compounding::Simple => simple(),
-        Compounding::Compounded => compounded(),
-        Compounding::Continuous => {
-            let discount = (-rate * time).exp();
-            Ok((discount, -time * discount))
-        }
-        Compounding::SimpleThenCompounded => {
-            if time <= 1.0 / frequency_value {
-                simple()
-            } else {
-                compounded()
-            }
-        }
-        Compounding::CompoundedThenSimple => {
-            if time > 1.0 / frequency_value {
-                simple()
-            } else {
-                compounded()
-            }
-        }
     }
 }
 
 /// Returns dirty yield price and `dP/dy` for all remaining cashflows.
-pub(super) fn yield_price_and_derivative(
+pub fn yield_price_and_derivative(
     cashflows: &[ResolvedCashflow<f64>],
     settlement_date: Date,
     rate_definition: RateDefinition,
@@ -192,35 +193,74 @@ pub(super) fn yield_price_and_derivative(
         .try_fold((0.0, 0.0), |(price, derivative), cashflow| {
             let time = rate_definition
                 .day_counter()
-                .year_fraction(settlement_date, cashflow.payment_date);
+                .year_fraction(settlement_date, cashflow.payment_date());
             let (discount, discount_derivative) = yield_discount_and_derivative(
                 yield_rate,
                 time,
                 rate_definition.compounding(),
                 rate_definition.frequency(),
             )?;
-            let price = f64::mul_add(cashflow.amount, discount, price);
-            let derivative = f64::mul_add(cashflow.amount, discount_derivative, derivative);
+            let price = f64::mul_add(cashflow.amount(), discount, price);
+            let derivative = f64::mul_add(cashflow.amount(), discount_derivative, derivative);
             Ok((price, derivative))
         })
 }
 
+/// Keeps every trial yield inside the domain of every remaining discount
+/// factor. Simple interest requires `1 + y t > 0` and periodic compounding
+/// requires `1 + y / f > 0`, even when a bond uses both conventions.
+fn yield_lower_bound(
+    cashflows: &[ResolvedCashflow<f64>],
+    settlement_date: Date,
+    rate_definition: RateDefinition,
+) -> Result<f64> {
+    let compounding = rate_definition.compounding();
+    if compounding == Compounding::Continuous {
+        return Ok(-10.0);
+    }
+    let frequency = rate_definition.frequency();
+    if compounding != Compounding::Simple
+        && matches!(
+            frequency,
+            Frequency::Once | Frequency::NoFrequency | Frequency::OtherFrequency
+        )
+    {
+        return Err(QSError::InvalidValueErr(
+            "Periodic compounding requires a periodic frequency".into(),
+        ));
+    }
+    let frequency_value = f64::from(frequency as i32);
+    let mut lower = f64::NEG_INFINITY;
+    for cashflow in cashflows {
+        let time = rate_definition
+            .day_counter()
+            .year_fraction(settlement_date, cashflow.payment_date());
+        if time <= 0.0 {
+            continue;
+        }
+        let limit = if uses_simple_interest(compounding, time, frequency_value) {
+            -1.0 / time
+        } else {
+            -frequency_value
+        };
+        lower = lower.max(limit);
+    }
+    // Move just inside the open boundary to keep roundoff from reaching a pole.
+    Ok(lower.next_up())
+}
+
 /// Solves yield to maturity from the model dirty value under the bond's rate
 /// definition.
-pub(super) fn solve_yield(
+pub fn solve_yield(
     cashflows: &[ResolvedCashflow<f64>],
     settlement_date: Date,
     rate_definition: RateDefinition,
     target_value: f64,
 ) -> Result<f64> {
-    let frequency_value = f64::from(rate_definition.frequency() as i32);
-    let hard_lower = match rate_definition.compounding() {
-        Compounding::Compounded
-        | Compounding::SimpleThenCompounded
-        | Compounding::CompoundedThenSimple => -0.999_999 * frequency_value,
-        Compounding::Simple | Compounding::Continuous => -10.0,
-    };
+    let lower_bound = yield_lower_bound(cashflows, settlement_date, rate_definition)?;
     bracketed_root(
+        BondRoot::Yield { lower_bound },
+        target_value,
         |yield_rate| {
             let (price, _) = yield_price_and_derivative(
                 cashflows,
@@ -228,10 +268,153 @@ pub(super) fn solve_yield(
                 rate_definition,
                 yield_rate,
             )?;
-            Ok(price - target_value)
+            Ok(price)
         },
-        -0.05,
-        0.10,
-        hard_lower,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::makeinstrument::MakeInstrument, currencies::currency::Currency,
+        instruments::fixedincome::makefixedratebond::MakeFixedRateBond,
+        time::daycounter::DayCounter,
+    };
+
+    /// A 6% coupon accrues 90 days of ACT/360 interest by 1 April.
+    /// The seller receives 1,500 on 100,000 face, or 1.50 per 100 quoted.
+    #[test]
+    fn clean_price_adds_accrued_interest_per_hundred_at_settlement() -> Result<()> {
+        let principal = 100_000.0;
+        let bond = MakeFixedRateBond::<Recorded>::default()
+            .with_identifier("USD-6PCT".into())
+            .with_start_date(Date::new(2026, 1, 1))
+            .with_maturity_date(Date::new(2027, 1, 1))
+            .with_currency(Currency::USD)
+            .with_notional(principal)
+            .with_units(100.0)
+            .with_rate(0.06)
+            .with_payment_frequency(Frequency::Semiannual)
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual360,
+                Compounding::Simple,
+                Frequency::Semiannual,
+            ))
+            .build()?;
+        let dirty = quoted_dirty_price(
+            BondPricingAnchor::CleanPrice(98.25),
+            bond.leg(),
+            bond.units(),
+            Date::new(2026, 4, 1),
+            principal,
+        )?;
+        assert!(
+            dirty.is_some_and(|price| (price - 99.75).abs() < 1e-12),
+            "{dirty:?}"
+        );
+        Ok(())
+    }
+
+    /// Reprice a two-year zero-coupon bond around a 6% yield. Simple interest
+    /// accrues once over two years, while semiannual compounding spans four periods.
+    #[test]
+    fn nonzero_yield_derivative_matches_repricing_under_both_conventions() -> Result<()> {
+        let settlement = Date::new(2025, 1, 2);
+        let redemption = [ResolvedCashflow::new(Date::new(2027, 1, 2), 100.0)];
+        let yield_rate = 0.06;
+        let bump = 1e-5;
+        for convention in [Compounding::Simple, Compounding::Compounded] {
+            let definition =
+                RateDefinition::new(DayCounter::Actual365, convention, Frequency::Semiannual);
+            let reprice = |rate: f64| {
+                if convention == Compounding::Simple {
+                    100.0 / rate.mul_add(2.0, 1.0)
+                } else {
+                    100.0 / (1.0 + rate / 2.0).powi(4)
+                }
+            };
+            let slope = (reprice(yield_rate + bump) - reprice(yield_rate - bump)) / (2.0 * bump);
+            let (price, derivative) =
+                yield_price_and_derivative(&redemption, settlement, definition, yield_rate)?;
+            assert!(
+                (price - reprice(yield_rate)).abs() < 1e-12,
+                "{convention:?}: {price}"
+            );
+            assert!(
+                (derivative - slope).abs() < 1e-7,
+                "{convention:?}: {derivative} vs {slope}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A 20-year annual coupon bond under ACT/360 extends past the pole at
+    /// -5% simple yield. At zero yield, its price equals all cashflows paid.
+    #[test]
+    fn long_simple_bond_recovers_zero_yield_and_modified_duration() -> Result<()> {
+        let settlement = Date::new(2026, 2, 24);
+        let definition = RateDefinition::new(
+            DayCounter::Actual360,
+            Compounding::Simple,
+            Frequency::Annual,
+        );
+        let mut cashflows = Vec::new();
+        let mut previous = settlement;
+        for year in 2027..=2046 {
+            let payment_date = Date::new(year, 2, 24);
+            let accrual = definition
+                .day_counter()
+                .year_fraction(previous, payment_date);
+            cashflows.push(ResolvedCashflow::new(payment_date, 50_000.0 * accrual));
+            previous = payment_date;
+        }
+        cashflows.push(ResolvedCashflow::new(previous, 1_000_000.0));
+        let value = 1_000_000.0 + 50_000.0 * 7305.0 / 360.0;
+        let rate = solve_yield(&cashflows, settlement, definition, value)?;
+        assert!(rate.abs() < 1e-12);
+        let (price, derivative) =
+            yield_price_and_derivative(&cashflows, settlement, definition, rate)?;
+        assert!((price - value).abs() < 1e-6);
+        assert!((-derivative / value - 15.437_510_054_004_37).abs() < 1e-10);
+        Ok(())
+    }
+
+    /// The 10-year redemption constrains the lower bound even when a short
+    /// coupon comes last in the input and the first bracket misses the root.
+    #[test]
+    fn negative_yield_expansion_respects_each_payments_domain() -> Result<()> {
+        let settlement = Date::new(2026, 2, 24);
+        let redemption = Date::new(2036, 2, 24);
+        let coupon = Date::new(2026, 8, 24);
+        let cashflows = [
+            ResolvedCashflow::new(redemption, 100.0),
+            ResolvedCashflow::new(coupon, 5.0),
+        ];
+        let day_count = DayCounter::Actual365;
+        let expected = -0.08_f64;
+        let redemption_value =
+            100.0 / expected.mul_add(day_count.year_fraction(settlement, redemption), 1.0);
+        let coupon_time = day_count.year_fraction(settlement, coupon);
+        for (convention, coupon_value) in [
+            (
+                Compounding::Simple,
+                5.0 / expected.mul_add(coupon_time, 1.0),
+            ),
+            (
+                Compounding::CompoundedThenSimple,
+                5.0 / (1.0 + expected).powf(coupon_time),
+            ),
+        ] {
+            let definition = RateDefinition::new(day_count, convention, Frequency::Annual);
+            let rate = solve_yield(
+                &cashflows,
+                settlement,
+                definition,
+                redemption_value + coupon_value,
+            )?;
+            assert!((rate - expected).abs() < 1e-12, "{convention:?}: {rate}");
+        }
+        Ok(())
+    }
 }

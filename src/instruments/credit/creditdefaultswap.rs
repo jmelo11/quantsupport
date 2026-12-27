@@ -1,11 +1,12 @@
-//! Credit default swap (CDS) instrument.
+//! Premiums and protection payments on a single reference entity.
 //!
-//! A [`CreditDefaultSwap`](crate::instruments::credit::creditdefaultswap::CreditDefaultSwap) exchanges a running premium (spread) paid on a
-//! regular schedule against a protection payment of `(1 − recovery)` on
-//! default of the reference entity. Survival probabilities are sourced from
-//! the credit curve keyed by [`MarketIndex::Credit`](crate::indices::marketindex::MarketIndex::Credit), while cash flows are
-//! discounted with the curve keyed by `discount_index` (or a CSA discount
-//! policy when one is supplied to the pricer).
+//! A [credit default swap](crate::instruments::credit::creditdefaultswap::CreditDefaultSwap) exchanges scheduled premiums
+//! for protection against default. On default, the protection buyer receives
+//! the notional multiplied by one minus the recovery rate.
+//!
+//! The [reference entity's credit index](crate::indices::marketindex::MarketIndex::Credit) identifies the
+//! survival curve. The pricer discounts payments using `discount_index` unless
+//! the collateral agreement specifies a different curve.
 
 use crate::{
     core::{
@@ -164,15 +165,15 @@ impl Discountable for CreditDefaultSwap {
 /// A position on a [`CreditDefaultSwap`].
 ///
 /// [`Side::LongReceive`] represents the protection buyer (pays the premium,
-/// receives protection); [`Side::PayShort`] the protection seller.
-pub struct CdsTrade {
+/// receives protection); [`Side::ShortPay`] the protection seller.
+pub struct CDSTrade {
     instrument: CreditDefaultSwap,
     trade_date: Date,
     notional: f64,
     side: Side,
 }
 
-impl CdsTrade {
+impl CDSTrade {
     /// Creates a new CDS trade.
     #[must_use]
     pub const fn new(
@@ -196,7 +197,7 @@ impl CdsTrade {
     }
 }
 
-impl Trade<CreditDefaultSwap> for CdsTrade {
+impl Trade<CreditDefaultSwap> for CDSTrade {
     fn instrument(&self) -> &CreditDefaultSwap {
         &self.instrument
     }

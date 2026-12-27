@@ -15,9 +15,11 @@ pub enum PrepaymentModelConfiguration {
     #[default]
     None,
     /// Constant annual conditional prepayment rate.
-    Cpr(f64),
+    #[serde(rename = "Cpr", alias = "CPR")]
+    CPR(f64),
     /// Annual CPR by effective date; zero before the first date, flat afterwards.
-    CprCurve(Vec<(Date, f64)>),
+    #[serde(rename = "CprCurve", alias = "CPRCurve")]
+    CPRCurve(Vec<(Date, f64)>),
     /// Base annual CPR plus sensitivity to coupon minus refinancing benchmark.
     Refinancing {
         /// Annual CPR absent a positive refinancing incentive.
@@ -39,8 +41,8 @@ impl PrepaymentModelConfiguration {
         let valid_cpr = |rate: f64| rate.is_finite() && (0.0..=1.0).contains(&rate);
         let valid = match self {
             Self::None => true,
-            Self::Cpr(rate) => valid_cpr(*rate),
-            Self::CprCurve(points) => {
+            Self::CPR(rate) => valid_cpr(*rate),
+            Self::CPRCurve(points) => {
                 points.iter().all(|(_, rate)| valid_cpr(*rate))
                     && points.windows(2).all(|pair| pair[0].0 < pair[1].0)
             }
@@ -93,8 +95,8 @@ impl<T: Scalar> PrepaymentModel<T> for PrepaymentModelConfiguration {
         }
         let cpr = match self {
             Self::None => T::zero(),
-            Self::Cpr(rate) => T::scalar(*rate),
-            Self::CprCurve(points) => T::scalar(
+            Self::CPR(rate) => T::scalar(*rate),
+            Self::CPRCurve(points) => T::scalar(
                 points
                     .iter()
                     .rev()
@@ -146,7 +148,7 @@ mod tests {
     }
     #[test]
     fn annual_cpr_converts_to_conditional_monthly_probability() -> Result<()> {
-        let probability = PrepaymentModelConfiguration::Cpr(0.12)
+        let probability = PrepaymentModelConfiguration::CPR(0.12)
             .conditional_prepayment_probability(&sample_monthly_prepayment_state())?;
         assert!((probability - (1.0 - 0.88_f64.powf(1.0 / 12.0))).abs() < 1e-14);
         Ok(())
@@ -154,21 +156,21 @@ mod tests {
     #[test]
     fn dated_cpr_uses_interval_start_and_validates_dates() -> Result<()> {
         let date = Date::new(2026, 1, 1);
-        let curve = PrepaymentModelConfiguration::CprCurve(vec![
+        let curve = PrepaymentModelConfiguration::CPRCurve(vec![
             (date, 0.12),
             (Date::new(2026, 2, 1), 0.24),
         ]);
         assert_eq!(
             curve.conditional_prepayment_probability(&sample_monthly_prepayment_state())?,
-            PrepaymentModelConfiguration::Cpr(0.12)
+            PrepaymentModelConfiguration::CPR(0.12)
                 .conditional_prepayment_probability(&sample_monthly_prepayment_state())?
         );
         assert!(
-            PrepaymentModelConfiguration::CprCurve(vec![(date, 0.1), (date, 0.2)])
+            PrepaymentModelConfiguration::CPRCurve(vec![(date, 0.1), (date, 0.2)])
                 .conditional_prepayment_probability(&sample_monthly_prepayment_state())
                 .is_err()
         );
-        assert!(PrepaymentModelConfiguration::Cpr(f64::NAN)
+        assert!(PrepaymentModelConfiguration::CPR(f64::NAN)
             .conditional_prepayment_probability(&sample_monthly_prepayment_state())
             .is_err());
         Ok(())
@@ -182,11 +184,11 @@ mod tests {
         };
         assert!(
             model.conditional_prepayment_probability(&sample_monthly_prepayment_state())?
-                > PrepaymentModelConfiguration::Cpr(0.05)
+                > PrepaymentModelConfiguration::CPR(0.05)
                     .conditional_prepayment_probability(&sample_monthly_prepayment_state())?
         );
         assert_eq!(
-            PrepaymentModelConfiguration::Cpr(1.0)
+            PrepaymentModelConfiguration::CPR(1.0)
                 .conditional_prepayment_probability(&sample_monthly_prepayment_state())?,
             1.0
         );

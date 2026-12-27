@@ -15,7 +15,10 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::scripting::nodes::{node::Node, traits::NodeVisitor};
+use crate::scripting::nodes::{
+    node::{HasChildren, Node},
+    traits::NodeVisitor,
+};
 
 /// Visitor transforming `if` statement conditions into a canonical
 /// form using only `> 0`, `>= 0` or `== 0` comparisons. This is
@@ -33,73 +36,73 @@ impl IfConditionTransform {
     fn transform_cond(&self, node: &mut Node) {
         match node {
             Node::Superior(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[0].clone();
-                let right = data.children[1].clone();
-                data.children.clear();
-                data.children
+                let left = data.children()[0].clone();
+                let right = data.children()[1].clone();
+                data.children().clear();
+                data.children()
                     .push(Node::new_subtract_with_values(left, right));
-                data.children.push(Node::new_constant(0.0));
+                data.children().push(Node::new_constant(0.0));
             }
             Node::SuperiorOrEqual(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[0].clone();
-                let right = data.children[1].clone();
-                data.children.clear();
-                data.children
+                let left = data.children()[0].clone();
+                let right = data.children()[1].clone();
+                data.children().clear();
+                data.children()
                     .push(Node::new_subtract_with_values(left, right));
-                data.children.push(Node::new_constant(0.0));
+                data.children().push(Node::new_constant(0.0));
             }
             Node::Inferior(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[1].clone();
-                let right = data.children[0].clone();
+                let left = data.children()[1].clone();
+                let right = data.children()[0].clone();
                 *node = Node::new_superior_with_values(
                     Node::new_subtract_with_values(left, right),
                     Node::new_constant(0.0),
                 );
             }
             Node::InferiorOrEqual(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[1].clone();
-                let right = data.children[0].clone();
+                let left = data.children()[1].clone();
+                let right = data.children()[0].clone();
                 *node = Node::new_superior_or_equal_with_values(
                     Node::new_subtract_with_values(left, right),
                     Node::new_constant(0.0),
                 );
             }
             Node::Equal(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[0].clone();
-                let right = data.children[1].clone();
-                data.children.clear();
-                data.children
+                let left = data.children()[0].clone();
+                let right = data.children()[1].clone();
+                data.children().clear();
+                data.children()
                     .push(Node::new_subtract_with_values(left, right));
-                data.children.push(Node::new_constant(0.0));
+                data.children().push(Node::new_constant(0.0));
             }
             Node::NotEqual(data) => {
-                for c in &mut data.children {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
-                let left = data.children[0].clone();
-                let right = data.children[1].clone();
+                let left = data.children()[0].clone();
+                let right = data.children()[1].clone();
                 *node = Node::new_not_with_value(Node::new_equal_with_values(
                     Node::new_subtract_with_values(left, right),
                     Node::new_constant(0.0),
                 ));
             }
             Node::And(data) | Node::Or(data) | Node::Not(data) => {
-                for c in data.children.iter_mut() {
+                for c in data.children() {
                     self.transform_cond(c);
                 }
             }
@@ -108,7 +111,7 @@ impl IfConditionTransform {
             | Node::False
             | Node::String(_)
             | Node::Spot(_)
-            | Node::Df(_)
+            | Node::DF(_)
             | Node::RateIndex(_) => {}
             _ => {
                 for c in node.children_mut().iter_mut() {
@@ -131,10 +134,10 @@ impl NodeVisitor for IfConditionTransform {
     fn visit(&self, node: &mut Node) {
         match node {
             Node::If(data) => {
-                if let Some(cond) = data.children.get_mut(0) {
+                if let Some(cond) = data.children().first_mut() {
                     self.transform_cond(cond);
                 }
-                for c in data.children.iter_mut().skip(1) {
+                for c in data.children().iter_mut().skip(1) {
                     self.visit(c);
                 }
             }
@@ -143,7 +146,7 @@ impl NodeVisitor for IfConditionTransform {
             | Node::False
             | Node::String(_)
             | Node::Spot(_)
-            | Node::Df(_)
+            | Node::DF(_)
             | Node::RateIndex(_) => {}
             _ => {
                 for c in node.children_mut().iter_mut() {
@@ -168,8 +171,8 @@ mod tests {
         transformer.visit(&mut expr);
 
         let cond = match &expr {
-            Node::Base(b) => match &b.children[0] {
-                Node::If(data) => &data.children[0],
+            Node::Base(b) => match &b.operands()[0] {
+                Node::If(data) => &data.statements()[0],
                 _ => panic!("expected if"),
             },
             _ => panic!("expected base"),

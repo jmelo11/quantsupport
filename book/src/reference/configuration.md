@@ -132,9 +132,9 @@ frequency, and time basis.
 
 ## XVA, CSA and payoff inputs
 
-- `XvaEngineConfig` holds the rate models and driver mappings, the FX models,
+- `XVAEngineConfig` holds the rate models and driver mappings, the FX models,
   and the path and grid settings.
-- `CsaTerms` holds the collateral, margin, credit, and funding terms of a legal
+- `CSATerms` holds the collateral, margin, credit, and funding terms of a legal
   agreement. Set these separately from the rate model.
 
 See [Netting and collateral](../xva/netting-csa.md) for the order in which

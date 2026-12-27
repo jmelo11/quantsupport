@@ -4,14 +4,14 @@
 //! [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)).
 
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -23,7 +23,7 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// State struct for storing intermediate values during Monte Carlo pricing of an equity option.
+/// Keeps the discounted payoff and the market inputs used to value it.
 #[derive(Default)]
 struct MonteCarloState {
     value: Option<Recorded>,
@@ -40,27 +40,71 @@ impl PricerState for MonteCarloState {
     }
 }
 
-/// A Monte Carlo pricer for European equity options.
+/// Prices European equity calls and puts from simulated prices at expiry.
 ///
-/// The pricer consumes a pre-generated simulation of the underlying (built by
-/// the [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)
-/// from a model configuration, e.g. Brownian motion with a constant or
-/// surface-implied volatility) and averages the discounted payoff over the
-/// simulated spot levels at the simulation date closest to expiry.
-/// The strike for ATM/relative specifications is resolved from the mean
-/// terminal spot. Discounting still uses the exact expiry date.
+/// The simulation must include the exact expiry date. The mean spot on
+/// that date sets the at-the-money strike. A relative strike adds its
+/// offset to this mean. Each path uses the same strike.
 ///
-/// Sensitivities report discount-curve pillars and any spot FX conversion risk.
-/// Materialized paths do not retain derivatives through spot, model volatility, or calibration;
-/// storing them as `Recorded` does not provide those risks.
-///
-/// When a [`DiscountPolicy`] is set, the pricer uses the CSA discount curve
-/// for payment discounting instead of the instrument's `market_index` curve.
+/// The pricer averages the payoffs and discounts the result to today.
+/// A [`DiscountPolicy`] selects the collateral curve for discounting.
+/// Sensitivities cover this discounting and any FX conversion. The stored
+/// paths are fixed, so the result excludes equity spot, model volatility
+/// and calibration sensitivities.
 pub struct BlackMCEuropeanOptionPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
 impl BlackMCEuropeanOptionPricer {
+    fn mean_payoff(
+        option: &crate::instruments::equity::equityeuropeanoption::EquityEuropeanOption,
+        simulation: &dyn crate::core::elements::montecarlosimulationelement::ADMonteCarloSimulationElement,
+    ) -> Result<f64> {
+        let expiry_index = simulation
+            .dates()
+            .iter()
+            .position(|date| *date == option.expiry_date())
+            .ok_or_else(|| {
+                QSError::InvalidValueErr(format!(
+                    "Simulation has no observation at expiry {}",
+                    option.expiry_date()
+                ))
+            })?;
+        let paths = simulation.path();
+        if paths.is_empty() {
+            return Err(QSError::InvalidValueErr(
+                "Simulation contains no paths".into(),
+            ));
+        }
+        // Materialized paths deliberately have no model-input derivatives.
+        // Reduce their payoffs numerically; only discounting/FX enter the AD program.
+        let terminal_spots: Vec<f64> = paths
+            .iter()
+            .map(|path| {
+                path.get(expiry_index).map(Recorded::value).ok_or_else(|| {
+                    QSError::InvalidValueErr("Simulation path shorter than date grid".into())
+                })
+            })
+            .collect::<Result<_>>()?;
+        #[allow(clippy::cast_precision_loss)]
+        let path_count = terminal_spots.len() as f64;
+        let mean_terminal = terminal_spots.iter().sum::<f64>() / path_count;
+        let strike = option.strike().resolve(mean_terminal);
+        let is_call = matches!(option.option_type(), EuroOptionType::Call);
+        Ok(terminal_spots
+            .into_iter()
+            .map(|terminal| {
+                let intrinsic = if is_call {
+                    terminal - strike
+                } else {
+                    strike - terminal
+                };
+                intrinsic.max(0.0)
+            })
+            .sum::<f64>()
+            / path_count)
+    }
+
     /// Creates a new [`BlackMCEuropeanOptionPricer`].
     #[must_use]
     pub fn new() -> Self {
@@ -99,55 +143,15 @@ impl HandleValue<EquityEuropeanOptionTrade, MonteCarloState> for BlackMCEuropean
         let simulation_element = state.get_simulation_element(&index)?.clone();
         let simulation = simulation_element.simulation().borrow();
 
-        // Pick the simulation date closest to expiry.
-        let date_idx = simulation
-            .dates()
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, d)| (**d - expiry).abs())
-            .map(|(i, _)| i)
-            .ok_or_else(|| QSError::InvalidValueErr("Simulation contains no dates".into()))?;
+        let mean_payoff = Self::mean_payoff(option, &*simulation)?;
 
-        let paths = simulation.path();
-        if paths.is_empty() {
-            return Err(QSError::InvalidValueErr(
-                "Simulation contains no paths".into(),
-            ));
-        }
-        // Materialized paths deliberately have no model-input derivatives.
-        // Reduce their payoffs numerically; only discounting/FX enter the AD program.
-        let terminal_spots: Vec<f64> = paths
-            .iter()
-            .map(|path| {
-                path.get(date_idx).map(Recorded::value).ok_or_else(|| {
-                    QSError::InvalidValueErr("Simulation path shorter than date grid".into())
-                })
-            })
-            .collect::<Result<_>>()?;
-        #[allow(clippy::cast_precision_loss)]
-        let n = terminal_spots.len() as f64;
-        let mean_terminal = terminal_spots.iter().sum::<f64>() / n;
-        let strike = option.strike().resolve(mean_terminal);
-        let is_call = matches!(option.option_type(), EuroOptionType::Call);
-        let mean_payoff = terminal_spots
-            .into_iter()
-            .map(|terminal| {
-                let intrinsic = if is_call {
-                    terminal - strike
-                } else {
-                    strike - terminal
-                };
-                intrinsic.max(0.0)
-            })
-            .sum::<f64>()
-            / n;
-
-        let df = state
+        let payment_discount = state
             .get_discount_curve_element(&discount_index)?
             .curve()
             .discount_factor(expiry)?;
 
-        let value: Recorded = df * mean_payoff * trade.notional();
+        let value: Recorded =
+            payment_discount * mean_payoff * trade.notional() * trade.side().sign();
         let source = Discountable::currency(option);
         let value = if let Some(target) = state
             .get_market_data_reponse()
@@ -211,10 +215,10 @@ impl HandleSensitivities<EquityEuropeanOptionTrade, MonteCarloState>
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -227,9 +231,15 @@ impl Pricer for BlackMCEuropeanOptionPricer {
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
+        let _capture = RecordingScope::new();
         let eval_date = ctx.evaluation_date();
         let option = trade.instrument();
         let identifier = option.identifier();
+        if option.expiry_date() < eval_date {
+            return Ok(EvaluationResults::new(eval_date, identifier)
+                .with_price(0.0)
+                .with_sensitivities(SensitivityMap::default()));
+        }
 
         let md_request = self
             .market_data_request(trade)
@@ -241,18 +251,11 @@ impl Pricer for BlackMCEuropeanOptionPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
-            match request {
-                Request::Value => {
-                    let price = self.handle_value(trade, &mut state)?;
-                    results = results.with_price(price);
-                }
-                Request::Sensitivities => {
-                    let sensitivities = self.handle_sensitivities(trade, &mut state)?;
-                    results = results.with_sensitivities(sensitivities);
-                }
-                _ => {}
-            }
+        if requests.contains(&Request::Value) {
+            results = results.with_price(self.handle_value(trade, &mut state)?);
+        }
+        if requests.contains(&Request::Sensitivities) {
+            results = results.with_sensitivities(self.handle_sensitivities(trade, &mut state)?);
         }
 
         Ok(results)
@@ -281,7 +284,7 @@ impl Pricer for BlackMCEuropeanOptionPricer {
 
         let mut request = MarketDataRequest::default().with_constructed_elements_request(elements);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -349,6 +352,86 @@ mod tests {
     }
 
     #[test]
+    fn stored_paths_require_exact_expiry_and_signed_payoff() -> crate::TestResult {
+        use crate::{
+            core::elements::montecarlosimulationelement::MonteCarloSimulationElement,
+            simulations::generatedsimulation::GeneratedMonteCarloSimulation,
+        };
+        let today = Date::new(2026, 1, 15);
+        let expiry = Date::new(2027, 1, 15);
+        let index = MarketIndex::Equity("SPX".into());
+        let simulation = GeneratedMonteCarloSimulation::new(
+            index.clone(),
+            vec![expiry],
+            vec![vec![90.0], vec![100.0], vec![110.0], vec![120.0]],
+            1.0,
+        );
+        let curve = DiscountTermStructure::<Recorded>::new(
+            vec![today, expiry],
+            vec![Recorded::new(1.0), Recorded::new(0.95)],
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            true,
+        )?
+        .with_pillar_labels(vec!["today".into(), "expiry".into()])?;
+        let mut store = ConstructedElementStore::default();
+        store.discount_curves_mut().insert(
+            index.clone(),
+            DiscountCurveElement::new(index.clone(), Rc::new(RefCell::new(curve))),
+        );
+        store.simulations_mut().insert(
+            index.clone(),
+            MonteCarloSimulationElement::new(index.clone(), Rc::new(RefCell::new(simulation))),
+        );
+        let provider = SimpleMarketDataProvider {
+            evaluation_date: today,
+            market_data: MarketData::new(HashMap::new(), store),
+        };
+        let price = |date, side| {
+            let option = EquityEuropeanOption::new(
+                index.clone(),
+                date,
+                Strike::Absolute(100.0),
+                EuroOptionType::Call,
+                "call".into(),
+            );
+            let trade = EquityEuropeanOptionTrade::new(option, 1.0, today, side);
+            BlackMCEuropeanOptionPricer::new().evaluate(
+                &trade,
+                &[
+                    Request::Value,
+                    Request::Sensitivities,
+                    Request::Sensitivities,
+                ],
+                &provider,
+            )
+        };
+        let long = price(expiry, Side::LongReceive)?;
+        let short = price(expiry, Side::ShortPay)?;
+        assert_eq!(long.price(), Some(7.125));
+        assert_eq!(short.price(), Some(-7.125));
+        let long_risk = long
+            .sensitivities()
+            .ok_or("missing sensitivities")?
+            .exposure();
+        let short_risk = short
+            .sensitivities()
+            .ok_or("missing sensitivities")?
+            .exposure();
+        assert_eq!(long_risk.len(), short_risk.len());
+        assert!(long_risk.iter().any(|value| value.abs() > 0.1));
+        assert!(long_risk
+            .iter()
+            .zip(short_risk)
+            .all(|(buy, sell)| (buy + sell).abs() < 1e-10));
+        for date in [expiry - 30, expiry + 30] {
+            assert!(price(date, Side::LongReceive).is_err());
+        }
+        assert_eq!(price(today - 1, Side::LongReceive)?.price(), Some(0.0));
+        Ok(())
+    }
+
+    #[test]
     fn mc_price_converges_to_black_closed_form() -> Result<()> {
         let reference_date = Date::new(2025, 1, 2);
         let expiry = reference_date + Period::new(1, TimeUnit::Years);
@@ -395,6 +478,7 @@ mod tests {
             42,
             Period::new(1, TimeUnit::Years),
             Frequency::Monthly,
+            DayCounter::Actual365,
         )]);
         let simulations = builder.build(&store, &quotes, &fixing_store, Level::Mid)?;
         for (idx, simulation) in simulations {

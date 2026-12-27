@@ -1,4 +1,4 @@
-//! NIBOR conventions, checked against QuantLib 5f4811e7e03b.
+//! NIBOR conventions.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ rate_index! {
     NIBOR1mIndex {
         market_index: NIBOR1m,
         currency: NOK,
-        calendar: Calendar::Norway(Norway::new()),
+        calendar: Calendar::Norway(Norway::default()),
         fixing_lag: 2,
         day_counter: Actual360,
         compounding: Simple,
@@ -47,7 +47,7 @@ rate_index! {
     NIBOR3mIndex {
         market_index: NIBOR3m,
         currency: NOK,
-        calendar: Calendar::Norway(Norway::new()),
+        calendar: Calendar::Norway(Norway::default()),
         fixing_lag: 2,
         day_counter: Actual360,
         compounding: Simple,
@@ -68,7 +68,7 @@ rate_index! {
     NIBOR6mIndex {
         market_index: NIBOR6m,
         currency: NOK,
-        calendar: Calendar::Norway(Norway::new()),
+        calendar: Calendar::Norway(Norway::default()),
         fixing_lag: 2,
         day_counter: Actual360,
         compounding: Simple,
@@ -89,7 +89,7 @@ rate_index! {
     NIBOR12mIndex {
         market_index: NIBOR12m,
         currency: NOK,
-        calendar: Calendar::Norway(Norway::new()),
+        calendar: Calendar::Norway(Norway::default()),
         fixing_lag: 2,
         day_counter: Actual360,
         compounding: Simple,

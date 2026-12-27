@@ -85,7 +85,7 @@ Default conventions:
 Optional positional fields in the identifier override these conventions. Empty
 fields keep the default. For example, `OIS_USD_SOFR_1Y___0_3` keeps the
 frequencies and sets settlement to zero days and payment lag to three days.
-Calendars use their full names, such as `UnitedStates(Sofr)`, not just a
+Calendars use their full names, such as `UnitedStates(SOFR)`, not just a
 country name.
 
 How OIS coupons are computed:
@@ -152,9 +152,9 @@ interpolation, and valuation assumptions, not only the quoted rates. Also:
 - The curve's day counter measures interpolation time only. It does not change
   the fixed or floating day counts of the swap quotes.
 
-The [Euribor 3M reconciliation](https://github.com/jmelo11/quantsupport/blob/main/examples/bootstrap/src/bin/euribor3m-reconciliation.rs)
-example compares annual and semiannual fixed legs and checks the cashflows
-independently.
+The [Euribor 3M curve](https://github.com/jmelo11/quantsupport/blob/main/examples/bootstrap/src/bin/euribor3m-reconciliation.rs)
+example builds a projection curve under €STR discounting and shows how to
+query rates for forward periods starting at the spot date.
 
 ## Differentiating calibration
 

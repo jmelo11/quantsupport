@@ -12,7 +12,7 @@ use crate::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
             forwardraterequest::ForwardRateRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -47,7 +47,7 @@ use crate::{
     },
     models::prepaymentmodelstate::PrepaymentModelState,
     rates::interestrate::InterestRate,
-    time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
+    time::{date::Date, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
 };
 use std::{
@@ -55,14 +55,13 @@ use std::{
     ops::Range,
 };
 
-/// Prices the existing loan leg.
+/// Prices contractual loan repayments and projects prepayments and recoveries.
 ///
-/// Configure a discount policy before valuation; its currency mapping selects
-/// the curve independently of the contract.
-/// French installments are recalculated at each contractual rate/reset change.
-/// Prepayment and credit affect projected receipts only. `Request::Cashflows(true)`
-/// uses the shared handler; legs 0/1/2 represent scheduled receipts, prepayment,
-/// and recovery, all using the library's existing cashflow variants.
+/// Configure a discount policy to select a curve for the loan currency.
+/// French amortization recalculates the level installment at each rate reset.
+/// Prepayment and credit assumptions affect projected receipts only.
+/// `Request::Cashflows(true)` reports scheduled receipts on leg 0,
+/// prepayments on leg 1 and recoveries on leg 2.
 #[derive(Default)]
 pub struct LoanPricer {
     discount_policy: Option<Box<dyn DiscountPolicy>>,
@@ -71,12 +70,6 @@ pub struct LoanPricer {
 }
 
 impl LoanPricer {
-    /// Creates a pricer that preserves contractual amortization in fair-rate trials.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Creates the native pricer from the context's typed loan configuration.
     /// Discounting is supplied separately through [`Pricer::set_discount_policy`].
     ///
@@ -470,7 +463,8 @@ impl HandleSensitivities<LoanTrade<Recorded>, LoanValuationState> for LoanPricer
     }
 }
 
-impl<N: LoanAmortizationScalar> HandleAccruedAmount<LoanTrade<N>, LoanValuationState> for LoanPricer
+impl<N: Scalar + From<Recorded>> HandleAccruedAmount<LoanTrade<N>, LoanValuationState>
+    for LoanPricer
 where
     FixedRateCoupon<N>: Cashflow<N>,
     FloatingRateCoupon<N>: Cashflow<N>,
@@ -564,7 +558,7 @@ impl Pricer for LoanPricer {
         }
         let mut results =
             EvaluationResults::new(ctx.evaluation_date(), trade.instrument().identifier());
-        for request in requests {
+        for request in Request::distinct(requests) {
             results = match request {
                 Request::Value => results.with_price(self.handle_value(trade, &mut state)?),
                 Request::Sensitivities => {
@@ -663,7 +657,7 @@ impl Pricer for LoanPricer {
             .with_constructed_elements_request(elements)
             .with_fixings_request(fixings);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(loan.currency()));
+        fx.push(FXRequest::single(loan.currency()));
         request = request.with_fx_request(fx);
         Some(request)
     }
@@ -855,45 +849,18 @@ impl<'a, N: Scalar + From<Recorded>> ProjectionCurves<'a, N> {
     }
 }
 
-/// Scalars supporting reset installments without recording each annuity step.
-trait LoanAmortizationScalar: Scalar + From<Recorded> {
-    /// Discounts the actual remaining accrual fractions at the current reset rate.
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = f64>,
-    ) -> Result<Self>;
-}
-
-impl LoanAmortizationScalar for f64 {
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = Self>,
-    ) -> Result<Self> {
-        level_installment(
-            principal,
-            residual,
-            fractions.map(|fraction| rate * fraction),
-        )
-    }
-}
-
-impl LoanAmortizationScalar for Recorded {
-    fn reset_installment(
-        principal: Self,
-        residual: Self,
-        rate: Self,
-        fractions: impl Iterator<Item = f64>,
-    ) -> Result<Self> {
-        level_installment(
-            principal,
-            residual,
-            fractions.map(|fraction| rate * fraction),
-        )
-    }
+/// Discounts the actual remaining accrual periods at the current reset rate.
+fn reset_installment<N: Scalar>(
+    principal: N,
+    residual: N,
+    rate: N,
+    fractions: impl Iterator<Item = f64>,
+) -> Result<N> {
+    level_installment(
+        principal,
+        residual,
+        fractions.map(|fraction| rate.mul_val(N::scalar(fraction))),
+    )
 }
 
 /// Mutable amortization and prepayment state. All rate-dependent balances retain AD.
@@ -981,7 +948,7 @@ impl<N: Scalar> LoanProjection<N> {
 impl LoanPricer {
     /// Projects from origination, recasting French installments at each contractual reset.
     /// A horizon settles the remaining balance for a fair-rate prefix objective.
-    fn project_expected_receipts<N: LoanAmortizationScalar>(
+    fn project_expected_receipts<N: Scalar + From<Recorded>>(
         &self,
         trade: &LoanTrade<N>,
         state: &LoanValuationState,
@@ -1032,7 +999,7 @@ impl LoanPricer {
                     }
                     _ => 0.0,
                 };
-                projection.installment = N::reset_installment(
+                projection.installment = reset_installment(
                     projection.balance,
                     N::scalar(residual),
                     period.rate,
@@ -1140,7 +1107,8 @@ impl LoanPricer {
         Ok(())
     }
 
-    /// Converts the model's origination-based interval probability to expected principal.
+    /// A regular monthly instalment uses one twelfth of the annual prepayment
+    /// period. Other intervals use the loan's contractual accrual fraction.
     fn prepayment_probability<N: Scalar + From<Recorded>>(
         &self,
         loan: &Loan<N>,
@@ -1159,7 +1127,7 @@ impl LoanPricer {
         let fraction = if period.start.advance(1, TimeUnit::Months)? == period.end {
             1.0 / 12.0
         } else {
-            DayCounter::Actual365.year_fraction(period.start, period.end)
+            period.fraction
         };
         let probability = loan.prepayment_model().conditional_prepayment_probability(
             &PrepaymentModelState::new(
@@ -1299,7 +1267,7 @@ impl LoanFairRateObjective<'_> {
                         coupon.accrual_start_date(),
                         coupon.accrual_end_date(),
                         coupon.payment_date(),
-                    )
+                    )?
                     .with_day_counter(coupon.day_counter())
                     .with_fixing_date(coupon.fixing_date());
                     trial.set_fixing(
@@ -1403,7 +1371,7 @@ impl LoanFairRateObjective<'_> {
                         coupon.accrual_start_date(),
                         coupon.accrual_end_date(),
                         coupon.payment_date(),
-                    )
+                    )?
                     .with_day_counter(coupon.day_counter())
                     .with_fixing_date(coupon.fixing_date());
                     rebound.set_fixing(
@@ -1568,12 +1536,12 @@ impl HandleFairRate<LoanTrade<Recorded>, LoanValuationState> for LoanPricer {
                 let solution = Bisection::new(-0.05, upper, 100)
                     .with_ftol(1e-11)
                     .solve(&objective)?;
-                if !matches!(solution.status, SolutionStatus::Converged) {
+                if !matches!(solution.status(), SolutionStatus::Converged) {
                     return Err(QSError::SolverErr(
                         "Loan fair rate did not converge in [-5%, 50%]".into(),
                     ));
                 }
-                Ok(solution.x)
+                Ok(*solution.x())
             };
             let rate = solve().map_err(|error| {
                 QSError::SolverErr(format!("Loan fair-rate segment {}: {error}", position + 1))
@@ -1669,7 +1637,7 @@ mod tests {
     }
     /// Builds a loan pricer that discounts EUR receipts on ESTR.
     fn estr_loan_pricer() -> LoanPricer {
-        let mut pricer = LoanPricer::new();
+        let mut pricer = LoanPricer::default();
         pricer.set_discount_policy(Box::new(
             FixedIncomeDiscountPolicy::new(false)
                 .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),
@@ -1689,20 +1657,11 @@ mod tests {
                 let principal = Recorded::new(100_000.0);
                 let residual = Recorded::new(residual_value);
                 let rate_input = Recorded::new(rate);
-                let payment = Recorded::reset_installment(
-                    principal,
-                    residual,
-                    rate_input,
-                    fractions.iter().copied(),
-                )?;
+                let payment =
+                    reset_installment(principal, residual, rate_input, fractions.iter().copied())?;
                 payment.differentiate()?;
                 let numerical = |rate| {
-                    f64::reset_installment(
-                        100_000.0,
-                        residual_value,
-                        rate,
-                        fractions.iter().copied(),
-                    )
+                    reset_installment(100_000.0, residual_value, rate, fractions.iter().copied())
                 };
                 let bump = 1e-6;
                 let finite_difference =
@@ -1722,7 +1681,7 @@ mod tests {
         Recording::stop();
         let provider = build_test_market(0.03, 0.04, 0.0);
         let loan = default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.12))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.12))
             .build()?;
         let trade = LoanTrade::new(loan, provider.date, Side::LongReceive);
         let pricer = estr_loan_pricer();
@@ -1755,7 +1714,7 @@ mod tests {
         assert!(loan.discount_index().is_none());
         assert!(loan.contractual_leg().discount_index().is_none());
         let trade = LoanTrade::new(loan, provider.date, Side::LongReceive);
-        let error = LoanPricer::new()
+        let error = LoanPricer::default()
             .evaluate(&trade, &[Request::Value], &provider)
             .err()
             .ok_or_else(|| QSError::ValueNotSetErr("Expected missing policy error".into()))?;
@@ -1770,8 +1729,11 @@ mod tests {
         let euribor = pricer.evaluate(&trade, &requests, &provider)?;
         assert!(euribor.price() < estr.price());
         assert_eq!(
-            estr.cashflows().map(|table| table.amounts()),
-            euribor.cashflows().map(|table| table.amounts())
+            estr.cashflows()
+                .map(crate::core::evaluationresults::CashflowsTable::amounts),
+            euribor
+                .cashflows()
+                .map(crate::core::evaluationresults::CashflowsTable::amounts)
         );
         assert!(trade
             .instrument()
@@ -1816,7 +1778,7 @@ mod tests {
     fn shared_cashflow_request_matches_pv_and_request_order_is_stable() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
         let loan = default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.25))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.25))
             .build()?;
         let original = loan.contractual_leg().cashflows().len();
         let trade = LoanTrade::new(loan, provider.date, Side::LongReceive);
@@ -1861,7 +1823,7 @@ mod tests {
             trade.instrument().contractual_leg().cashflows().len(),
             original
         );
-        let short = LoanTrade::new(trade.instrument().clone(), provider.date, Side::PayShort);
+        let short = LoanTrade::new(trade.instrument().clone(), provider.date, Side::ShortPay);
         let short_result = pricer.evaluate(&short, &[Request::Cashflows(true)], &provider)?;
         let short_table = short_result
             .cashflows()
@@ -1886,7 +1848,7 @@ mod tests {
                 0.01,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.05)
             .with_calendar(Calendar::TARGET(
                 crate::time::calendars::target::TARGET::new(),
@@ -1939,7 +1901,7 @@ mod tests {
                 0.01,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.05)
             .build()?;
         let mut provider = build_test_market(0.03, 0.04, 0.0);
@@ -2005,10 +1967,13 @@ mod tests {
                     }
                 }
             }
-            prefix_value += (side.sign() * 100_000.0 - repaid)
-                * (-0.03 * DayCounter::Actual365.year_fraction(provider.date, end)).exp();
+            let outstanding = side.sign().mul_add(100_000.0, -repaid);
+            prefix_value = outstanding.mul_add(
+                (-0.03 * DayCounter::Actual365.year_fraction(provider.date, end)).exp(),
+                prefix_value,
+            );
             assert!(
-                (prefix_value - side.sign() * 100_000.0).abs() < 1e-5,
+                side.sign().mul_add(-100_000.0, prefix_value).abs() < 1e-5,
                 "segment {segment}, rebuild={rebuild}: {prefix_value}"
             );
         }
@@ -2019,19 +1984,17 @@ mod tests {
     fn fair_rates_bootstrap_mixed_and_stepped_segments_with_early_principal_repayment() -> Result<()>
     {
         let provider = build_test_market(0.03, 0.04, 0.0);
-        let coupon_schedule = |rates: &[f64]| {
-            rates
-                .iter()
-                .enumerate()
-                .flat_map(|(position, rate)| {
-                    let coupon = if position < 2 {
-                        CashflowType::fixed(*rate)
-                    } else {
-                        CashflowType::floating(MarketIndex::EURIBOR12m, *rate, None, None)
-                    };
-                    vec![coupon; 6]
-                })
-                .collect()
+        let coupon_schedule = |rates: &[f64]| -> Result<Vec<CashflowType<Recorded>>> {
+            let mut schedule = Vec::with_capacity(rates.len() * 6);
+            for (position, &rate) in rates.iter().enumerate() {
+                let coupon = if position < 2 {
+                    CashflowType::fixed(rate, DayCounter::Actual365)
+                } else {
+                    CashflowType::floating(MarketIndex::EURIBOR12m, rate, None, None)?
+                };
+                schedule.extend(std::iter::repeat_n(coupon, 6));
+            }
+            Ok(schedule)
         };
         for repayment in [
             LoanRepaymentStructure::French,
@@ -2042,9 +2005,9 @@ mod tests {
         ] {
             let builder = default_loan_builder()
                 .with_repayment_structure(repayment)
-                .with_coupons(coupon_schedule(&[0.06, 0.04, 0.01, 0.005]))
+                .with_coupons(coupon_schedule(&[0.06, 0.04, 0.01, 0.005])?)
                 .with_initial_amortization_rate(0.05);
-            for side in [Side::LongReceive, Side::PayShort] {
+            for side in [Side::LongReceive, Side::ShortPay] {
                 let trade = LoanTrade::new(builder.clone().build()?, provider.date, side);
                 let original = estr_loan_pricer().evaluate(
                     &trade,
@@ -2073,7 +2036,7 @@ mod tests {
                     let candidate = LoanTrade::new(
                         builder
                             .clone()
-                            .with_coupons(coupon_schedule(&rates))
+                            .with_coupons(coupon_schedule(&rates)?)
                             .with_initial_amortization_rate(if rebuild { rates[0] } else { 0.05 })
                             .build()?,
                         provider.date,
@@ -2085,7 +2048,9 @@ mod tests {
                         &provider,
                     )?;
                     assert!(
-                        (par.price().unwrap_or_default() - side.sign() * 100_000.0).abs() < 1e-5
+                        f64::mul_add(side.sign(), -100_000.0, par.price().unwrap_or_default())
+                            .abs()
+                            < 1e-5
                     );
                     let table = par
                         .cashflows()
@@ -2093,8 +2058,12 @@ mod tests {
                     assert_prefixes_at_par(table, &provider, side, rebuild)?;
                     assert_eq!(original.price(), result.price());
                     assert_eq!(
-                        original.cashflows().map(|table| table.amounts()),
-                        result.cashflows().map(|table| table.amounts())
+                        original
+                            .cashflows()
+                            .map(crate::core::evaluationresults::CashflowsTable::amounts),
+                        result
+                            .cashflows()
+                            .map(crate::core::evaluationresults::CashflowsTable::amounts)
                     );
                 }
             }
@@ -2105,16 +2074,16 @@ mod tests {
     #[test]
     fn coupon_segments_preserve_repeated_levels_and_ignore_principal_and_index_resets() -> Result<()>
     {
-        let mut coupons = vec![CashflowType::fixed(0.03); 6];
-        coupons.extend(vec![CashflowType::fixed(0.04); 6]);
-        coupons.extend(vec![CashflowType::fixed(0.03); 6]);
+        let mut coupons = vec![CashflowType::fixed(0.03, DayCounter::Actual365); 6];
+        coupons.extend(vec![CashflowType::fixed(0.04, DayCounter::Actual365); 6]);
+        coupons.extend(vec![CashflowType::fixed(0.03, DayCounter::Actual365); 6]);
         coupons.extend(vec![
             CashflowType::floating(
                 MarketIndex::EURIBOR12m,
                 0.03,
                 None,
                 None
-            );
+            )?;
             3
         ]);
         coupons.push(CashflowType::floating(
@@ -2122,7 +2091,7 @@ mod tests {
             0.03,
             None,
             None,
-        ));
+        )?);
         let loan = default_loan_builder().with_coupons(coupons).build()?;
         let segments = LoanPricer::coupon_segments(loan.contractual_leg().cashflows());
         let ranges = segments
@@ -2136,7 +2105,7 @@ mod tests {
                 0.01,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.05)
             .build()?;
         assert_eq!(
@@ -2149,16 +2118,16 @@ mod tests {
     #[test]
     fn floating_first_bootstrap_retains_the_solved_initial_amortization_rate() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
-        let coupons = |spread, fixed_rate| {
+        let coupons = |spread, fixed_rate| -> Result<Vec<CashflowType<Recorded>>> {
             let mut coupons =
-                vec![CashflowType::floating(MarketIndex::EURIBOR12m, spread, None, None); 12];
-            coupons.push(CashflowType::fixed(fixed_rate));
-            coupons
+                vec![CashflowType::floating(MarketIndex::EURIBOR12m, spread, None, None)?; 12];
+            coupons.push(CashflowType::fixed(fixed_rate, DayCounter::Actual365));
+            Ok(coupons)
         };
         let builder = default_loan_builder()
-            .with_coupons(coupons(0.01, 0.06))
+            .with_coupons(coupons(0.01, 0.06)?)
             .with_initial_amortization_rate(0.05);
-        let trade = LoanTrade::new(builder.clone().build()?, provider.date, Side::LongReceive);
+        let trade = LoanTrade::new(builder.build()?, provider.date, Side::LongReceive);
         for rebuild in [false, true] {
             let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
             let rates = (0..2)
@@ -2177,7 +2146,7 @@ mod tests {
             let candidate = LoanTrade::new(
                 builder
                     .clone()
-                    .with_coupons(coupons(rates[0], rates[1]))
+                    .with_coupons(coupons(rates[0], rates[1])?)
                     .with_initial_amortization_rate(initial_rate)
                     .build()?,
                 provider.date,
@@ -2195,12 +2164,12 @@ mod tests {
     #[test]
     fn fully_prepaid_segments_report_an_unidentifiable_rate() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
-        let mut coupons = vec![CashflowType::fixed(0.04); 12];
-        coupons.push(CashflowType::fixed(0.06));
+        let mut coupons = vec![CashflowType::fixed(0.04, DayCounter::Actual365); 12];
+        coupons.push(CashflowType::fixed(0.06, DayCounter::Actual365));
         let trade = LoanTrade::new(
             default_loan_builder()
                 .with_coupons(coupons)
-                .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(1.0))
+                .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(1.0))
                 .build()?,
             provider.date,
             Side::LongReceive,
@@ -2227,25 +2196,25 @@ mod tests {
         let provider = build_test_market(0.03, 0.04, 0.0);
         for floating in [false, true] {
             let rate = if floating {
-                CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)
+                CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)?
             } else {
-                CashflowType::fixed(0.06)
+                CashflowType::fixed(0.06, DayCounter::Actual365)
             };
             let builder = default_loan_builder()
                 .with_maturity_date(Date::new(2056, 1, 1))
                 .with_notional(250_000.0)
                 .with_coupons(vec![rate])
                 .with_initial_amortization_rate(if floating { 0.05 } else { 0.06 });
-            let trade = LoanTrade::new(builder.clone().build()?, provider.date, Side::LongReceive);
+            let trade = LoanTrade::new(builder.build()?, provider.date, Side::LongReceive);
             let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(true);
             let fair = pricer
                 .evaluate(&trade, &[Request::FairRate(0)], &provider)?
                 .fair_rate()
                 .ok_or_else(|| QSError::ValueNotSetErr("Mortgage fair rate".into()))?;
             let rate = if floating {
-                CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)
+                CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)?
             } else {
-                CashflowType::fixed(fair)
+                CashflowType::fixed(fair, DayCounter::Actual365)
             };
             let initial_index = 0.04_f64.exp_m1() / (365.0 / 360.0);
             let par = LoanTrade::new(
@@ -2286,19 +2255,15 @@ mod tests {
         let provider = build_test_market(0.03, 0.04, 0.0);
         for floating in [false, true] {
             let rate = if floating {
-                CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)
+                CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)?
             } else {
-                CashflowType::fixed(0.09)
+                CashflowType::fixed(0.09, DayCounter::Actual365)
             };
             let original_rate = if floating { 0.05 } else { 0.09 };
             let original_builder = default_loan_builder()
                 .with_coupons(vec![rate])
                 .with_initial_amortization_rate(original_rate);
-            let trade = LoanTrade::new(
-                original_builder.clone().build()?,
-                provider.date,
-                Side::LongReceive,
-            );
+            let trade = LoanTrade::new(original_builder.build()?, provider.date, Side::LongReceive);
             let snapshot = contractual_redemptions(trade.instrument());
             for rebuild in [false, true] {
                 let pricer = estr_loan_pricer().with_fair_rate_amortization_rebuild(rebuild);
@@ -2307,9 +2272,9 @@ mod tests {
                     .fair_rate()
                     .ok_or_else(|| QSError::ValueNotSetErr("Fair rate".into()))?;
                 let rate = if floating {
-                    CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)
+                    CashflowType::floating(MarketIndex::EURIBOR12m, fair, None, None)?
                 } else {
-                    CashflowType::fixed(fair)
+                    CashflowType::fixed(fair, DayCounter::Actual365)
                 };
                 let initial_index = 0.04_f64.exp_m1() / (365.0 / 360.0);
                 let amortization_rate = if rebuild {
@@ -2390,7 +2355,7 @@ mod tests {
                 0.02,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.06)
             .with_credit_curve_index(MarketIndex::Credit("BORROWER".into()))
             .with_prepayment_configuration(PrepaymentModelConfiguration::Refinancing {
@@ -2449,7 +2414,10 @@ mod tests {
         let (growth, annuity) = periods
             .iter()
             .fold((1.0, 0.0), |(growth, annuity), (rate, _)| {
-                (growth * (1.0 + rate), annuity * (1.0 + rate) + 1.0)
+                (
+                    growth * (1.0 + rate),
+                    f64::mul_add(annuity, 1.0 + rate, 1.0),
+                )
             });
         let installment = principal * growth / annuity;
         let mut balance = principal;
@@ -2469,9 +2437,9 @@ mod tests {
             balance -= redemption;
             let discounted = receipt * (-discount_rate * time).exp();
             expected_pv += discounted;
-            expected_sensitivity -= time * discounted;
-            up_pv += receipt * (-(discount_rate + bump) * time).exp();
-            down_pv += receipt * (-(discount_rate - bump) * time).exp();
+            expected_sensitivity = f64::mul_add(time, -discounted, expected_sensitivity);
+            up_pv = f64::mul_add(receipt, (-(discount_rate + bump) * time).exp(), up_pv);
+            down_pv = f64::mul_add(receipt, (-(discount_rate - bump) * time).exp(), down_pv);
         }
         let provider = build_test_market(discount_rate, 0.04, 0.0);
         let loan = default_loan_builder()
@@ -2517,7 +2485,7 @@ mod tests {
             ] {
                 for prepayment in [
                     PrepaymentModelConfiguration::None,
-                    PrepaymentModelConfiguration::Cpr(0.1),
+                    PrepaymentModelConfiguration::CPR(0.1),
                     PrepaymentModelConfiguration::Refinancing {
                         base_cpr: 0.02,
                         incentive_multiplier: 4.0,
@@ -2525,9 +2493,9 @@ mod tests {
                     },
                 ] {
                     let coupon = if floating {
-                        CashflowType::floating(MarketIndex::EURIBOR12m, 0.02, None, None)
+                        CashflowType::floating(MarketIndex::EURIBOR12m, 0.02, None, None)?
                     } else {
-                        CashflowType::fixed(0.06)
+                        CashflowType::fixed(0.06, DayCounter::Actual365)
                     };
                     let loan = default_loan_builder()
                         .with_maturity_date(Date::new(2056, 1, 1))
@@ -2588,7 +2556,7 @@ mod tests {
         let risk = result
             .sensitivities()
             .ok_or_else(|| QSError::ValueNotSetErr("Loan risk".into()))?;
-        assert!(!risk.instrument_keys().is_empty());
+        assert_ne!(risk.instrument_keys(), [] as [String; 0]);
         assert_eq!(risk.instrument_keys().len(), risk.exposure().len());
         let exposures = risk
             .instrument_keys()
@@ -2617,7 +2585,7 @@ mod tests {
     }
 
     #[test]
-    fn five_french_loans_have_five_times_single_loan_sensitivities() -> Result<()> {
+    fn five_french_loans_scale_single_trade_risk_and_match_the_portfolio() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
         let pricer = estr_loan_pricer();
         let loans = five_identical_french_loans()?;
@@ -2625,26 +2593,17 @@ mod tests {
         let single = pricer.evaluate(&loans[0], &[Request::Sensitivities], &provider)?;
         let single = loan_sensitivities_by_label(&single)?;
         assert!(single["DISCOUNT"] < -1.0);
-        let total = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
-        assert!(total.keys().eq(single.keys()));
+        let expected = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
+        assert!(expected.keys().eq(single.keys()));
         for (label, exposure) in single {
-            let expected = 5.0 * exposure;
+            let scaled = 5.0 * exposure;
             assert!(
-                (total[&label] - expected).abs() < 1e-6,
-                "{label}: five loans {}, expected {expected}",
-                total[&label]
+                (expected[&label] - scaled).abs() < 1e-6,
+                "{label} individual sum {} vs five times one trade {scaled}",
+                expected[&label]
             );
         }
-        Ok(())
-    }
 
-    #[test]
-    fn french_loan_portfolio_sensitivities_match_sum_of_five_individual_loans() -> Result<()> {
-        let provider = build_test_market(0.03, 0.04, 0.0);
-        let pricer = estr_loan_pricer();
-        let loans = five_identical_french_loans()?;
-        assert_eq!(loans.len(), 5);
-        let expected = sum_individual_loan_sensitivities(&loans, &pricer, &provider)?;
         let portfolio = Portfolio::new("FIVE-FRENCH-LOANS".into(), loans)?;
         let result = PortfolioPricer::new(pricer).evaluate(
             &portfolio,
@@ -2672,7 +2631,7 @@ mod tests {
             .with_repayment_structure(LoanRepaymentStructure::French)
             .build()?;
         let long = LoanTrade::new(loan.clone(), provider.date, Side::LongReceive);
-        let short = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let short = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let requests = [Request::Value, Request::Sensitivities];
         let single = estr_loan_pricer().evaluate(&long, &requests, &provider)?;
         let single_risk = loan_sensitivities_by_label(&single)?;
@@ -2732,7 +2691,7 @@ mod tests {
             provider.date,
             Side::LongReceive,
         );
-        let result = LoanPricer::new().evaluate(
+        let result = LoanPricer::default().evaluate(
             &trade,
             &[
                 Request::YieldToMaturity,
@@ -2757,9 +2716,9 @@ mod tests {
         let provider = build_test_market(0.03, 0.04, 0.0);
         let loan = default_loan_builder()
             .with_repayment_structure(LoanRepaymentStructure::Bullet)
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.12))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.12))
             .build()?;
-        let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let start = Date::new(2026, 2, 1);
         let end = Date::new(2026, 3, 1);
         let result = estr_loan_pricer().evaluate(
@@ -2790,7 +2749,7 @@ mod tests {
                 Ok(Recorded::scalar(0.01))
             })
             .build()?;
-        let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let pricer = estr_loan_pricer();
         let accrual = Request::AccruedAmount(Date::new(2026, 2, 1), Date::new(2026, 3, 1));
         let standalone = pricer.evaluate(&trade, &[accrual], &provider)?;
@@ -2821,7 +2780,7 @@ mod tests {
     #[test]
     fn generic_accrual_accepts_f64_contracts_and_f64_prepayment_models() -> Result<()> {
         let provider = build_test_market(0.03, 0.04, 0.0);
-        let configuration = PrepaymentModelConfiguration::Cpr(0.12);
+        let configuration = PrepaymentModelConfiguration::CPR(0.12);
         let trade = LoanTrade::new(
             default_loan_builder()
                 .with_repayment_structure(LoanRepaymentStructure::Bullet)
@@ -2896,9 +2855,9 @@ mod tests {
     #[test]
     fn numeric_accrual_matches_projected_coupon_receipts_and_preserves_risk() -> Result<()> {
         for coupon in [
-            CashflowType::fixed(0.06),
-            CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None),
-            CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, Some(0.02), Some(0.045)),
+            CashflowType::fixed(0.06, DayCounter::Actual365),
+            CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)?,
+            CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, Some(0.02), Some(0.045))?,
         ] {
             let provider = build_test_market(0.03, 0.04, 0.01);
             let loan = default_loan_builder()
@@ -2911,7 +2870,7 @@ mod tests {
                     maximum_cpr: 0.4,
                 })
                 .build()?;
-            let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+            let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
             let pricer =
                 estr_loan_pricer().with_refinancing_benchmark_index(MarketIndex::EURIBOR12m);
             let request = Request::AccruedAmount(provider.date, Date::new(2028, 1, 1));
@@ -2948,9 +2907,9 @@ mod tests {
         let mut payments = BTreeMap::new();
         for row in table
             .rows()
-            .filter(|row| row.leg_index == 0 && !matches!(row.kind, CashflowKind::Disbursement))
+            .filter(|row| row.leg_index() == 0 && !matches!(row.kind(), CashflowKind::Disbursement))
         {
-            *payments.entry(row.payment_date).or_default() += row.amount;
+            *payments.entry(row.payment_date()).or_default() += row.amount();
         }
         payments
     }
@@ -2996,8 +2955,8 @@ mod tests {
             );
             let principal: f64 = table
                 .rows()
-                .filter(|row| matches!(row.kind, CashflowKind::Redemption))
-                .map(|row| row.amount)
+                .filter(|row| matches!(row.kind(), CashflowKind::Redemption))
+                .map(|row| row.amount())
                 .sum();
             assert!((principal - 100_000.0).abs() < 1e-7);
         }
@@ -3014,11 +2973,11 @@ mod tests {
                 0.01,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.05)
             .with_fixing_lag_business_days(2);
-        let mut stepped = vec![CashflowType::fixed(0.04); 12];
-        stepped.push(CashflowType::fixed(0.07));
+        let mut stepped = vec![CashflowType::fixed(0.04, DayCounter::Actual365); 12];
+        stepped.push(CashflowType::fixed(0.07, DayCounter::Actual365));
         for maker in [floating, default_loan_builder().with_coupons(stepped)] {
             let trade = LoanTrade::new(maker.build()?, provider.date, Side::LongReceive);
             let result =
@@ -3040,7 +2999,7 @@ mod tests {
     ) -> Result<()> {
         let mut provider = build_test_market(0.03, 0.04, 0.0);
         let loan = default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.12))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.12))
             .build()?;
         let later = Date::new(2027, 1, 1);
         let expected = loan.contractual_principal(later)? * 0.88;
@@ -3079,8 +3038,8 @@ mod tests {
             .all(|date| *date > later));
         let principal: f64 = future_table
             .rows()
-            .filter(|row| matches!(row.kind, CashflowKind::Redemption))
-            .map(|row| row.amount)
+            .filter(|row| matches!(row.kind(), CashflowKind::Redemption))
+            .map(|row| row.amount())
             .sum();
         assert!((principal - expected).abs() < 1e-7);
         Ok(())
@@ -3095,7 +3054,7 @@ mod tests {
                 0.01,
                 None,
                 None,
-            )])
+            )?])
             .with_initial_amortization_rate(0.05)
             .with_fixing_lag_business_days(2)
             .build()?;
@@ -3107,18 +3066,18 @@ mod tests {
             .ok_or_else(|| QSError::ValueNotSetErr("Cashflows".into()))?;
         let dates: Vec<_> = table
             .rows()
-            .filter(|row| matches!(row.kind, CashflowKind::FloatingRateCoupon))
-            .map(|row| row.fixing_date)
+            .filter(|row| matches!(row.kind(), CashflowKind::FloatingRateCoupon))
+            .map(|row| row.fixing_date())
             .collect();
         assert_eq!(&dates[..12], &[Some(Date::new(2025, 12, 30)); 12]);
         assert_eq!(&dates[12..], &[Some(Date::new(2026, 12, 30)); 12]);
         assert!(table
             .rows()
             .filter(|row| matches!(
-                row.kind,
+                row.kind(),
                 CashflowKind::Redemption | CashflowKind::Disbursement
             ))
-            .all(|row| row.fixing_date.is_none()));
+            .all(|row| row.fixing_date().is_none()));
         Ok(())
     }
 }
@@ -3157,7 +3116,7 @@ mod resolution_tests {
         for (a, b) in balances(&resolved).iter().zip(balances(&explicit)) {
             assert!((a - b).abs() < 1e-8);
         }
-        let mut pricer = LoanPricer::new();
+        let mut pricer = LoanPricer::default();
         pricer.set_discount_policy(Box::new(
             FixedIncomeDiscountPolicy::new(false)
                 .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),
@@ -3245,7 +3204,7 @@ mod resolution_tests {
             cashflows(auto.contractual_leg())?,
             cashflows(ignored.contractual_leg())?
         );
-        let mut pricer = LoanPricer::new();
+        let mut pricer = LoanPricer::default();
         pricer.set_discount_policy(Box::new(
             FixedIncomeDiscountPolicy::new(false)
                 .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),

@@ -2,12 +2,11 @@ use std::{cell::RefCell, rc::Rc};
 
 use quantsupport::prelude::*;
 
-/// Build a 5-year receive-fixed / pay-floating vanilla USD swap.
-fn create_swap() -> SwapTrade<Recorded> {
+/// Build a five-year USD swap that receives fixed and pays floating.
+fn create_swap(fixed_rate: f64) -> Result<SwapTrade<Recorded>> {
     let start_date = Date::new(2024, 1, 15);
     let maturity_date = Date::new(2029, 1, 15);
     let notional = 10_000_000.0;
-    let fixed_rate = 0.030;
 
     let rate_definition = RateDefinition::new(
         DayCounter::Actual360,
@@ -27,10 +26,14 @@ fn create_swap() -> SwapTrade<Recorded> {
         .with_side(Side::LongReceive) // receive fixed, pay floating
         .with_fixed_leg_frequency(Frequency::Semiannual)
         .with_floating_leg_frequency(Frequency::Semiannual)
-        .build()
-        .expect("Failed to build swap");
+        .build()?;
 
-    SwapTrade::new(swap, start_date, notional, Side::LongReceive)
+    Ok(SwapTrade::new(
+        swap,
+        start_date,
+        notional,
+        Side::LongReceive,
+    ))
 }
 
 /// Build a pricing context backed by a flat SOFR discount curve at 3.0%.
@@ -38,7 +41,6 @@ fn create_pricing_context() -> PricingContext {
     let evaluation_date = Date::new(2024, 1, 15);
     let discount_rate = 0.03; // 3.0% flat curve
 
-    // -- Discount curve (flat forward) --
     let curve_definition = RateDefinition::new(
         DayCounter::Actual360,
         Compounding::Continuous,
@@ -57,7 +59,7 @@ fn create_pricing_context() -> PricingContext {
         DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve))),
     );
 
-    // -- Quote / Fixing stores (empty for this example) --
+    // The flat curve is supplied directly, so the quote store can be empty.
     let quote_store = QuoteStore::new(evaluation_date);
     let fixing_store = FixingStore::default();
 
@@ -68,60 +70,49 @@ fn create_pricing_context() -> PricingContext {
         .with_constructed_elements(constructed_elements)
 }
 
-/// Prices the example swap and reports fair rate, cashflows, and curve sensitivities.
-///
-/// # Errors
-/// Propagates market-input, instrument construction, and valuation errors.
+/// Request the position value, par coupon, rate sensitivity and signed cashflows together.
 fn main() -> Result<()> {
-    // ── 1. Set up the trade and context ───────────────────────────────
-    let trade = create_swap();
     let context = create_pricing_context();
-
-    // ── 2. Price the swap ─────────────────────────────────────────────
+    let trade = create_swap(0.03)?;
     let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
-    let requests = vec![
+    let requests = [
         Request::Value,
+        Request::FairRate(0),
         Request::Cashflows(true),
         Request::Sensitivities,
     ];
     let results = pricer.evaluate(&trade, &requests, &context)?;
+    let price = results
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr("Swap NPV".into()))?;
+    let fair_rate = results
+        .fair_rate()
+        .ok_or_else(|| QSError::ValueNotSetErr("Fixed leg par rate".into()))?;
+    println!("Receive-fixed swap NPV is USD {price:.2}");
+    println!("Fixed leg par coupon is {:.6}%", fair_rate * 100.0);
 
-    // ── 3. Display results ────────────────────────────────────────────
-    // Price
-    if let Some(price) = results.price() {
-        println!("Swap NPV = {price:.2}");
-    }
-
-    // Sensitivities
-    if let Some(sensitivities) = results.sensitivities() {
-        println!("\nSensitivities:");
-        let keys = sensitivities.instrument_keys();
-        let exposures = sensitivities.exposure();
-        for (key, exposure) in keys.iter().zip(exposures.iter()) {
-            println!("  {key}: {exposure:.4}");
-        }
-    }
-
-    // Cashflows
-    if let Some(cashflows) = results.cashflows() {
-        let dates = cashflows.payment_dates();
-        let types = cashflows.cashflow_types();
-        let amounts = cashflows.amounts();
-        let currencies = cashflows.currencies();
-
-        println!("\nCashflows ({} rows):", dates.len());
+    let risk = results
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr("Swap sensitivities".into()))?;
+    for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
         println!(
-            "  {:<12} {:<22} {:>14} {:>6}",
-            "Date", "Type", "Amount", "Ccy"
+            "{pillar} +1 bp estimated P&L is USD {:.2}",
+            derivative * 1e-4
         );
-        println!("  {}", "-".repeat(58));
-        for i in 0..dates.len() {
-            println!(
-                "  {:<12} {:<22} {:>14.2} {:>6}",
-                dates[i], types[i], amounts[i], currencies[i]
-            );
-        }
     }
 
+    let cashflows = results
+        .cashflows()
+        .ok_or_else(|| QSError::ValueNotSetErr("Swap cashflows".into()))?;
+    println!("\nDate         Type                 Signed amount");
+    for row in cashflows.rows() {
+        println!(
+            "{}   {:<22} {:>14.2} {}",
+            row.payment_date(),
+            row.kind().as_str(),
+            row.amount(),
+            row.currency()
+        );
+    }
     Ok(())
 }

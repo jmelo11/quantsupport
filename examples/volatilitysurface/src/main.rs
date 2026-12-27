@@ -1,37 +1,36 @@
+//! Build a SOFR caplet surface and query Black volatility by expiry and strike.
+
 mod utils;
 
 use quantsupport::prelude::*;
-use std::path::PathBuf;
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    // 1. Load quotes from JSON.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let path = manifest_dir.join("data/quotes.json");
-    let quote_store = utils::load_quotes(&path)?;
+type ExampleResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    // 2. Collect all quote identifiers for the surface configuration.
-    let quote_ids: Vec<String> = quote_store.quotes().keys().cloned().collect();
-
-    println!("Loaded {} caplet vol quotes", quote_ids.len());
-
-    // 3. Build a VolatilitySurfaceConfiguration for SOFR caplet Black vols.
+/// All input quotes refer to three-month caplets. Only expiry and strike vary.
+fn build_surface(quotes: &QuoteStore) -> Result<VolatilitySurfaceElement> {
     let config = VolatilitySurfaceConfiguration::new(
         MarketIndex::SOFR,
         VolatilityType::Black,
         SmileType::Strike,
-        quote_ids,
+        quotes.quotes().keys().cloned().collect(),
+    );
+    VolatilitySurfaceBuilder::new(vec![config])
+        .build(quotes, Level::Mid)?
+        .remove(&MarketIndex::SOFR)
+        .ok_or_else(|| QSError::NotFoundErr("SOFR Black caplet surface".into()))
+}
+
+fn main() -> ExampleResult<()> {
+    let quotes = utils::load_quotes()?;
+    let element = build_surface(&quotes)?;
+    let surface = element.surface();
+    println!(
+        "{} SOFR caplet quotes on {}",
+        quotes.quotes().len(),
+        quotes.reference_date()
     );
 
-    // 4. Use the builder to construct the surface.
-    let builder = VolatilitySurfaceBuilder::new(vec![config]);
-    let surfaces = builder.build(&quote_store, Level::Mid)?;
-    let element = surfaces
-        .get(&MarketIndex::SOFR)
-        .expect("SOFR surface should exist");
-
-    let surface_ref = element.surface();
-
-    // 5. Query a few interior points and print.
+    // The API takes decimal strikes and returns decimal annualized volatilities.
     println!("\n{:<12} {:>8} {:>12}", "Expiry", "Strike", "Black Vol");
     println!("{:-<12} {:->8} {:->12}", "", "", "");
 
@@ -42,18 +41,51 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         (Period::new(3, TimeUnit::Years), 0.035),
         (Period::new(5, TimeUnit::Years), 0.030),
         (Period::new(7, TimeUnit::Years), 0.050),
-        // interpolated mid-points
+        // The last two queries interpolate between quoted expiries.
         (Period::new(9, TimeUnit::Months), 0.0325),
         (Period::new(4, TimeUnit::Years), 0.045),
     ];
 
-    for (expiry, strike) in &queries {
-        let vol = surface_ref.volatility_from_period(*expiry, *strike)?;
-        println!("{:<12} {:>8.4} {:>12.6}", expiry, strike, vol.value());
+    for (expiry, strike) in queries {
+        let volatility = surface.volatility_from_period(expiry, strike)?.value();
+        println!(
+            "{:<12} {:>7.2}% {:>11.4}%",
+            expiry,
+            strike * 100.0,
+            volatility * 100.0
+        );
     }
 
-    println!("\nVolatility type: {:?}", surface_ref.volatility_type());
-    println!("Smile type:      {:?}", surface_ref.smile_type());
+    println!("\nVolatility type: {:?}", surface.volatility_type());
+    println!("Smile type:      {:?}", surface.smile_type());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplied_surface_recovers_every_mid_quote() -> ExampleResult<()> {
+        let quotes = utils::load_quotes()?;
+        let element = build_surface(&quotes)?;
+        let surface = element.surface();
+        for (identifier, quote) in quotes.quotes() {
+            let expiry = quote
+                .details()
+                .option_expiry()
+                .ok_or_else(|| format!("Missing expiry for {identifier}"))?;
+            let Some(Strike::Absolute(strike)) = quote.details().strike() else {
+                return Err(format!("Expected absolute strike for {identifier}").into());
+            };
+            let expected = quote.levels().value(Level::Mid)?;
+            let actual = surface.volatility_from_period(expiry, strike)?.value();
+            assert!(
+                (actual - expected).abs() <= 1e-12,
+                "{identifier}: {actual} vs {expected}"
+            );
+        }
+        Ok(())
+    }
 }

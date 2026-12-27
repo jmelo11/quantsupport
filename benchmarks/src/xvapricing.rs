@@ -11,13 +11,13 @@ use crate::xva_fixture::{load_credit_curve_specs, load_curve_specs, load_quotes,
 /// Every execution returns the complete netting-set exposure cube, CVA/FVA and
 /// their published first sensitivities. The engine retains prepared code between
 /// calls, while each run generates its paths and results again.
-pub struct XvaPricingFixture {
+pub struct XVAPricingFixture {
     context: PricingContext,
-    engine: XvaEngine,
+    engine: XVAEngine,
     netting_sets: HashMap<String, NettingSet>,
 }
 
-impl XvaPricingFixture {
+impl XVAPricingFixture {
     /// Constructs the fixed-seed, monthly, five-year pricing workload.
     ///
     /// Preparation is explicit so a benchmark can exclude it from repeated-run
@@ -34,14 +34,14 @@ impl XvaPricingFixture {
         }
         let context = pricing_context()?;
         let claims = portfolio_claims(context.evaluation_date())?;
-        let mut config: XvaEngineConfig =
+        let mut config: XVAEngineConfig =
             serde_json::from_str(include_str!("../data/xva/xva_config.json"))
                 .map_err(|error| QSError::InvalidValueErr(format!("XVA configuration: {error}")))?;
-        config.n_paths = paths;
-        let mut csa: CsaTerms = serde_json::from_str(include_str!("../data/xva/csa_terms.json"))
-            .map_err(|error| QSError::InvalidValueErr(format!("CSA terms: {error}")))?;
-        csa.variation_margin = variation_margin;
-        let engine = XvaEngine::new(&context, config)?;
+        config = config.with_n_paths(paths);
+        let csa = serde_json::from_str::<CSATerms>(include_str!("../data/xva/csa_terms.json"))
+            .map_err(|error| QSError::InvalidValueErr(format!("CSA terms: {error}")))?
+            .with_variation_margin(variation_margin);
+        let engine = XVAEngine::new(&context, config)?;
         Ok(Self {
             context,
             engine,
@@ -82,7 +82,7 @@ impl XvaPricingFixture {
                 "The FX multiplier must be finite and positive".into(),
             ));
         }
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(
             Currency::CLP,
             Currency::USD,
@@ -113,7 +113,7 @@ fn pricing_context() -> Result<PricingContext> {
         .collect();
     let credit_specs = load_credit_curve_specs(&data.join("credit_curve_specs.json"))?;
     let (surfaces, cubes) = load_vol_specs(&data.join("vol_specs.json"))?.into_configurations();
-    let mut fx = FxStore::new();
+    let mut fx = FXStore::new();
     fx.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(1.0 / 900.0));
     let mut context = PricingContext::new()
         .with_quote_store(quote_store)
@@ -194,12 +194,12 @@ mod tests {
     fn assert_pricing_matches(left: &ExposureResult, right: &ExposureResult) {
         let cubes = |result: &ExposureResult| {
             result
-                .cubes
+                .cubes()
                 .iter()
                 .map(|cube| {
                     (
-                        cube.trade_id.clone(),
-                        (cube.dates.clone(), cube.npvs.clone()),
+                        cube.trade_id().to_owned(),
+                        (cube.dates().to_vec(), cube.npvs().to_vec()),
                     )
                 })
                 .collect::<BTreeMap<_, _>>()
@@ -222,14 +222,13 @@ mod tests {
         }
         let values = |result: &ExposureResult| {
             result
-                .xva_values
-                .as_ref()
+                .xva_values()
                 .unwrap()
                 .iter()
                 .map(|value| {
                     (
-                        (value.netting_set.clone(), value.measure.clone()),
-                        value.value,
+                        (value.netting_set().to_owned(), value.measure().to_owned()),
+                        value.value(),
                     )
                 })
                 .collect::<BTreeMap<_, _>>()
@@ -244,8 +243,7 @@ mod tests {
         }
         let risk = |result: &ExposureResult| {
             result
-                .sensitivities
-                .as_ref()
+                .sensitivities()
                 .unwrap()
                 .iter()
                 .cloned()
@@ -265,28 +263,27 @@ mod tests {
     #[test]
     fn refreshed_pricing_matches_a_fresh_engine_and_reuses_code() -> Result<()> {
         for margin in [false, true] {
-            let mut fixture = XvaPricingFixture::new(16, margin)?;
+            let mut fixture = XVAPricingFixture::new(16, margin)?;
             fixture.prepare()?;
             let initial = fixture.run()?;
             assert_eq!(fixture.netting_sets["portfolio"].claims().len(), 58);
-            assert_eq!(initial.cubes.len(), 1);
-            assert_eq!(initial.cubes[0].trade_id, "portfolio");
-            assert!(initial.cubes.iter().all(|cube| cube.npvs.len() == 16));
-            assert_eq!(initial.xva_values.as_ref().unwrap().len(), 2);
+            assert_eq!(initial.cubes().len(), 1);
+            assert_eq!(initial.cubes()[0].trade_id(), "portfolio");
+            assert!(initial.cubes().iter().all(|cube| cube.npvs().len() == 16));
+            assert_eq!(initial.xva_values().unwrap().len(), 2);
             assert!(initial
-                .sensitivities
-                .as_ref()
+                .sensitivities()
                 .unwrap()
                 .iter()
                 .any(|(_, value)| value.abs() > 0.0));
             let updated = fixture.reprice_fx(1.01)?;
             assert!(fixture.preparation_reused_code());
             assert!(initial
-                .cubes
+                .cubes()
                 .iter()
-                .zip(&updated.cubes)
-                .any(|(old, new)| old.npvs != new.npvs));
-            let mut fresh = XvaPricingFixture::new(16, margin)?;
+                .zip(updated.cubes())
+                .any(|(old, new)| old.npvs() != new.npvs()));
+            let mut fresh = XVAPricingFixture::new(16, margin)?;
             let expected = fresh.reprice_fx(1.01)?;
             assert_pricing_matches(&updated, &expected);
             assert_pricing_matches(&updated, &fixture.run()?);

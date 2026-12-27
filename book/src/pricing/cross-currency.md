@@ -15,6 +15,12 @@ For example, for a USD/CLP swap collateralized in USD:
 - ICP projects the CLP coupons;
 - a separate USD-collateralized CLP curve discounts the CLP payments.
 
+The [Índice de Cámara Promedio (ICP)](https://cbf.cl/wp-content/uploads/2023/04/CBF17029s_w-Calculation-Methodology.pdf#page=9)
+uses the `Chile(Banking)` calendar for overnight observations. If Monday is
+the next banking day after Friday, Friday's rate accrues for three calendar
+days on an ACT/360 basis. The coupon needs only Friday's observation for that
+interval.
+
 ## Swaps and collateral curves
 
 The fixed–floating and floating–floating cross-currency builders create two
@@ -60,22 +66,29 @@ dependency.
 
 ## FX forwards: the implemented convention
 
-`MakeFxForward` creates a future currency exchange. It can optionally be set up
+`MakeFXForward` creates a future currency exchange. It can optionally be set up
 as a non-deliverable forward (NDF).
 
-`FxForwardPricer` needs an explicit discount policy. It supports value, fair
+`FXForwardPricer` needs an explicit discount policy. It supports value, fair
 rate, and sensitivities. When the contract has a forward price \\(K\\), it
 computes
 
 \\[
-F_{\rm impl}=S\frac{P_{\rm quote}(0,T)}{P_{\rm base}(0,T)},\qquad
-V=N\\,s\\,(F_{\rm impl}-K)P_{\rm quote}(0,T)
+F=S\frac{P_{\rm base}(0,T)}{P_{\rm quote}(0,T)},\qquad
+V=N\\,s\\,(F-K)P_{\rm quote}(0,T)
 \\]
 
-**Caveat:** with spot quoted as quote currency per base currency, this formula
-uses the reciprocal of the usual covered-interest-parity discount ratio. The
-FX option pricer uses the usual base/quote ratio. Keep this in mind when you
-compare the two pricers, reproduce forward values, or test put–call parity.
+Spot and strike are quoted in quote-currency units per unit of base.
+The formula gives the deliverable forward's value in quote currency.
+For value and risk, supply the outright strike agreed at inception. A points
+quote alone supports calibration and fair-rate queries. Reconstruct the
+contractual strike from the original spot and points in matching units
+before pricing.
+
+The NDF pricer uses a projected fixing before the fixing date and the
+historical fixing afterwards. Conversion to exposure claims returns an
+error for an NDF until the claim engine supports a net settlement in the
+agreed currency. Deliverable forwards produce two currency payments.
 
 Forwards can be calibrated from outright rates or from forward points:
 

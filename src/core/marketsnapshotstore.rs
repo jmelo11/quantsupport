@@ -25,12 +25,6 @@ pub struct MarketSnapshotStore {
 }
 
 impl MarketSnapshotStore {
-    /// Creates an empty archive.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Adds a snapshot without overwriting an existing observation instant.
     ///
     /// # Errors
@@ -103,7 +97,7 @@ impl TryFrom<Vec<MarketSnapshot>> for MarketSnapshotStore {
     type Error = QSError;
 
     fn try_from(snapshots: Vec<MarketSnapshot>) -> Result<Self> {
-        let mut store = Self::new();
+        let mut store = Self::default();
         for snapshot in snapshots {
             store.insert(snapshot)?;
         }
@@ -144,7 +138,7 @@ mod tests {
         ));
         let context = PricingContext::new()
             .with_quote_store(quotes)
-            .with_fx_store(FxStore::from_records([FxRateRecord::new(
+            .with_fx_store(FXStore::from_records([FXRateRecord::new(
                 Currency::EUR,
                 Currency::USD,
                 1.1,
@@ -157,7 +151,7 @@ mod tests {
 
     #[test]
     fn archive_roundtrip_selection_and_curve_sides() -> TestResult {
-        let mut store = MarketSnapshotStore::new();
+        let mut store = MarketSnapshotStore::default();
         store.insert(snapshot(15, 10, 0.04)?)?;
         store.insert(snapshot(15, 14, 0.06)?)?;
         store.insert(snapshot(16, 10, 0.08)?)?;
@@ -222,7 +216,7 @@ mod tests {
 
     #[test]
     fn empty_and_duplicate_serialized_archives_fail() -> TestResult {
-        assert!(MarketSnapshotStore::new()
+        assert!(MarketSnapshotStore::default()
             .select(&SnapshotSelector::new(instant(15, 10)))
             .is_err());
         let snapshot = snapshot(15, 10, 0.04)?;

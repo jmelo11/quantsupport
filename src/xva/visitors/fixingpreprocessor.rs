@@ -21,7 +21,9 @@ use super::claimpreprocessor::ClaimPreprocessor;
 ///     and stored as a `partial_fixing` so only the remaining period
 ///     needs simulation.
 ///
-/// Resolution is best-effort: missing term fixings leave the claim unchanged.
+/// Each run recomputes fixings derived from historical observations.
+/// Caller-supplied fixings take precedence.
+/// Missing term fixings leave the rate unresolved.
 /// Overnight compounding uses only stored observations in `[start, end)`;
 /// absent dates are not validated or filled, and an empty range on an existing
 /// index yields an accrual factor of one. Today's fixing is not resolved here.
@@ -61,6 +63,7 @@ impl FixingPreprocessor {
 
 impl ClaimPreprocessor for FixingPreprocessor {
     fn process(&self, claim: &mut ContingentClaim) {
+        claim.reset_preparation();
         let is_rate_claim = matches!(
             claim.evaluation_strategy(),
             ClaimEvaluationStrategy::LinearRate { .. }
@@ -92,7 +95,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
         if !in_arrears {
             // Term rate: single historical fixing at fixing_date.
             if let Ok(rate) = self.fixing_store.fixing(&market_index, fixing_date) {
-                claim.set_realized_fixing(rate);
+                claim.apply_historical_rate(rate);
             }
         } else if accrual_end <= self.ref_date {
             // In-arrears, fully realized: compound daily fixings.
@@ -102,7 +105,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
                 let tau = self.day_counter.year_fraction(accrual_start, accrual_end);
                 if tau.abs() > 1e-14 {
                     let rate = (factor - 1.0) / tau;
-                    claim.set_realized_fixing(rate);
+                    claim.apply_historical_rate(rate);
                 }
             }
         } else if accrual_start < self.ref_date {
@@ -110,7 +113,7 @@ impl ClaimPreprocessor for FixingPreprocessor {
             if let Some(realized_factor) =
                 self.compound_daily_fixings(&market_index, accrual_start, self.ref_date)
             {
-                claim.set_partial_fixing(realized_factor, accrual_start, self.ref_date);
+                claim.apply_historical_accrual(realized_factor, accrual_start, self.ref_date);
             }
         }
     }
@@ -121,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compounding_uses_sparse_observations_and_clips_the_final_period() {
+    fn compounding_uses_sparse_observations_and_clips_the_final_period() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 1, 7);
         let mut store = FixingStore::default();
@@ -136,13 +139,13 @@ mod tests {
         let preprocessor = FixingPreprocessor::new(end, DayCounter::Actual360, store);
         let factor = preprocessor
             .compound_daily_fixings(&MarketIndex::SOFR, start, end)
-            .unwrap();
+            .ok_or("missing compounded fixing")?;
         let expected = (1.0 + 0.04 * 3.0 / 360.0) * (1.0 + 0.05 * 2.0 / 360.0);
         assert!((factor - expected).abs() < 1e-14);
 
         let single = preprocessor
             .compound_daily_fixings(&MarketIndex::SOFR, start + 3, end)
-            .unwrap();
+            .ok_or("missing compounded fixing")?;
         assert!((single - (1.0 + 0.05 * 2.0 / 360.0)).abs() < 1e-14);
         assert_eq!(
             preprocessor.compound_daily_fixings(&MarketIndex::SOFR, start + 1, start + 2),
@@ -156,5 +159,6 @@ mod tests {
             preprocessor.compound_daily_fixings(&MarketIndex::ESTR, start, end),
             None
         );
+        Ok(())
     }
 }

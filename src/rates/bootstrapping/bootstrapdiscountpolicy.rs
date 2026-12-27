@@ -57,7 +57,7 @@ impl BootstrapDiscountPolicy {
     pub fn discount_index(&self, leg: &Leg<f64>) -> Result<MarketIndex> {
         match leg.asset_class() {
             AssetClass::FixedIncome => self.fixed_income_discount_policy.accept(leg),
-            AssetClass::InterestRate | AssetClass::Fx => self.csa_discount_policy.accept(leg),
+            AssetClass::InterestRate | AssetClass::FX => self.csa_discount_policy.accept(leg),
             _ => Err(QSError::InvalidValueErr(format!(
                 "Unsupported asset class for discounting: {:?}",
                 leg.asset_class()
@@ -88,7 +88,7 @@ struct CurrencyDiscountable {
 
 impl Discountable for CurrencyDiscountable {
     fn asset_class(&self) -> AssetClass {
-        AssetClass::Fx
+        AssetClass::FX
     }
 
     fn currency(&self) -> Currency {

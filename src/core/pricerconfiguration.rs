@@ -1,17 +1,14 @@
-//! Typed pricing-engine configuration.
+//! Selecting a pricing method for each instrument family.
 //!
-//! A [`PricerConfiguration`](crate::core::pricerconfiguration::PricerConfiguration)
-//! selects one implementation for an
-//! [`InstrumentType`](crate::core::pricerconfiguration::InstrumentType) and
-//! carries the stochastic models required by that implementation.
+//! A [pricing configuration](crate::core::pricerconfiguration::PricerConfiguration) associates an
+//! [instrument type](crate::core::pricerconfiguration::InstrumentType) with the pricer that will value it.
 //! [`PricingContext`](crate::core::pricingcontext::PricingContext) stores these
-//! configurations by instrument family.
+//! choices by instrument family.
 //!
-//! Models are represented by
-//! [`ModelConfiguration`](crate::models::modelconfiguration::ModelConfiguration)
-//! values assigned to a typed
-//! [`MarketIndex`](crate::indices::marketindex::MarketIndex). Pricers resolve
-//! model inputs using their selected market indices.
+//! Each [model definition](crate::models::modelconfiguration::ModelConfiguration) names the
+//! [market index](crate::indices::marketindex::MarketIndex) it describes. The callable bond below uses a
+//! Hull–White model for SOFR with constant short-rate volatility of 100 basis points
+//! per square-root year (`sigma = 0.01`).
 //!
 //! # Callable-bond JSON example
 //!
@@ -103,9 +100,11 @@ pub enum InstrumentType {
     /// Fixed-versus-floating cross-currency swap.
     FixFloatCrossCurrencySwap,
     /// Foreign-exchange forward.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// European foreign-exchange option.
-    FxEuropeanOption,
+    #[serde(rename = "FxEuropeanOption", alias = "FXEuropeanOption")]
+    FXEuropeanOption,
     /// European equity option.
     EquityEuropeanOption,
     /// Credit default swap.
@@ -334,7 +333,8 @@ pub enum PricerImplementation {
     /// Closed-form Hull-White option valuation.
     HullWhiteClosedForm,
     /// Dedicated FX-forward valuation.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// Dedicated credit-default-swap valuation.
     CreditDefaultSwap,
     /// Dedicated short-rate-futures valuation.
@@ -420,10 +420,10 @@ impl PricerConfiguration {
             | InstrumentType::FixFloatCrossCurrencySwap => {
                 matches!(self.pricer, PricerImplementation::DiscountedCashflow)
             }
-            InstrumentType::FxForward => {
-                matches!(self.pricer, PricerImplementation::FxForward)
+            InstrumentType::FXForward => {
+                matches!(self.pricer, PricerImplementation::FXForward)
             }
-            InstrumentType::FxEuropeanOption
+            InstrumentType::FXEuropeanOption
             | InstrumentType::EquityEuropeanOption
             | InstrumentType::CapFloor
             | InstrumentType::CapletFloorlet => matches!(
@@ -465,7 +465,7 @@ impl PricerConfiguration {
             | PricerImplementation::BlackClosedForm
             | PricerImplementation::BlackMonteCarlo
             | PricerImplementation::HullWhiteClosedForm
-            | PricerImplementation::FxForward
+            | PricerImplementation::FXForward
             | PricerImplementation::CreditDefaultSwap
             | PricerImplementation::RateFutures => {}
         }
@@ -488,9 +488,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loan_configuration_defaults_roundtrips_and_rejects_incompatible_pricers() {
+    fn loan_configuration_defaults_roundtrips_and_rejects_incompatible_pricers() -> crate::TestResult
+    {
         let configuration: PricerConfiguration =
-            serde_json::from_str(r#"{"instrument_type":"Loan","pricer":{"Loan":{}}}"#).unwrap();
+            serde_json::from_str(r#"{"instrument_type":"Loan","pricer":{"Loan":{}}}"#)?;
         assert!(configuration.validate().is_ok());
         assert!(matches!(
             configuration.pricer(),
@@ -499,8 +500,8 @@ mod tests {
                 rebuild_amortization_for_fair_rate: false,
             }
         ));
-        let serialized = serde_json::to_string(&configuration).unwrap();
-        let restored: PricerConfiguration = serde_json::from_str(&serialized).unwrap();
+        let serialized = serde_json::to_string(&configuration)?;
+        let restored: PricerConfiguration = serde_json::from_str(&serialized)?;
         assert_eq!(restored.instrument_type(), InstrumentType::Loan);
         assert!(restored.validate().is_ok());
         assert!(PricerConfiguration::new(
@@ -521,22 +522,20 @@ mod tests {
             r#"{"instrument_type":"Loan","pricer":{"Loan":{"unknown_setting":true}}}"#,
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_uses_distinct_discounted_cashflow_configuration() {
+    fn ois_uses_distinct_discounted_cashflow_configuration() -> crate::TestResult {
         let json = r#"{
             "instrument_type": "OIS",
             "pricer": "DiscountedCashflow"
         }"#;
-        let configuration: PricerConfiguration = serde_json::from_str(json).unwrap();
+        let configuration: PricerConfiguration = serde_json::from_str(json)?;
         assert_eq!(configuration.instrument_type(), InstrumentType::OIS);
         assert_ne!(configuration.instrument_type(), InstrumentType::Swap);
         assert!(configuration.validate().is_ok());
-        assert_eq!(
-            serde_json::to_string(&InstrumentType::OIS).unwrap(),
-            "\"OIS\""
-        );
+        assert_eq!(serde_json::to_string(&InstrumentType::OIS)?, "\"OIS\"");
         let incompatible = PricerConfiguration::new(
             InstrumentType::OIS,
             PricerImplementation::TreeBased {
@@ -545,6 +544,7 @@ mod tests {
             Vec::new(),
         );
         assert!(incompatible.validate().is_err());
+        Ok(())
     }
 
     #[test]

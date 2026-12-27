@@ -1,5 +1,5 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{Recorded, Recording, RecordingScope},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -19,12 +19,48 @@ use crate::{
         trade::Trade,
     },
     indices::marketindex::MarketIndex,
-    instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
-    rates::interestrate::InterestRate,
+    instruments::cashflows::{
+        cashflow::Cashflow, cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon,
+        leg::Leg,
+    },
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::{collections::HashSet, marker::PhantomData};
+use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
+
+/// Copy legs with floating coupons so each valuation can set its own observed
+/// or projected rates without changing the trade shared by other valuations.
+fn valuation_legs<'a>(
+    legs: &'a [Leg<Recorded>],
+    evaluation_date: Date,
+    requests: &[Request],
+) -> Cow<'a, [Leg<Recorded>]> {
+    if legs
+        .iter()
+        .flat_map(Leg::cashflows)
+        .any(|flow| matches!(flow, CashflowType::FloatingRateCoupon(_)))
+    {
+        let mut selected = legs.to_vec();
+        // Filter before asking for observations or calculating amounts. Only
+        // a full report or a historical accrual can require settled coupons.
+        for leg in &mut selected {
+            leg.retain_floating_coupons(|coupon| {
+                requests.iter().any(|request| match request {
+                    Request::Cashflows(false) => true,
+                    Request::AccruedAmount(start, end) => {
+                        start != end
+                            && *end > coupon.accrual_start_date()
+                            && *start < coupon.accrual_end_date()
+                    }
+                    _ => coupon.payment_date() >= evaluation_date,
+                })
+            });
+        }
+        Cow::Owned(selected)
+    } else {
+        Cow::Borrowed(legs)
+    }
+}
 
 /// State for cashflow discounting, holding market data and intermediate values.
 struct DCFState<'a> {
@@ -50,16 +86,19 @@ impl PricerState for DCFState<'_> {
 
 /// Discounts resolved linear cashflows with each leg's direction.
 ///
-/// Supports fixed and floating coupons, redemptions, and disbursements; embedded
-/// options and other nonlinear cashflows are rejected. Historical observations
-/// resolve started coupons, while future coupons use their forwarding curves.
+/// Supports fixed and floating coupons, constant amounts and principal exchanges.
+/// Embedded options and other nonlinear cashflows are rejected. Floating
+/// coupons can combine historical fixings with rates projected for the
+/// remaining accrual period. Request cashflows to inspect the rates used.
 /// A discount policy can select separate collateral curves. Cross-currency
 /// collateral discounting converts leg amounts at spot into collateral currency.
 /// The context supplies the base currency for monetary values and sensitivities,
 /// including spot FX risk.
 ///
 /// Valuation excludes payments strictly before the evaluation date and includes
-/// same-day payments. Contractual accrual dates are retained, including for
+/// same-day payments. Settled coupons need historical fixings only for full
+/// cashflow reports or an overlapping accrual request. Contractual accrual
+/// dates are retained, including for
 /// deposits whose initial advance has settled. Default cashflow reports are
 /// undiscounted and apply the same leg and disbursement signs used in NPV;
 /// their requested reporting window does not change valuation payment selection.
@@ -147,68 +186,27 @@ where
         let mut all_exposures = Vec::new();
         let mut seen_indices = HashSet::new();
 
-        // Forward / leg curves
-        for leg in trade.legs() {
-            if let Some(market_index) = leg.forward_index() {
-                if seen_indices.insert(market_index.clone()) {
-                    let element = state.get_discount_curve_element(market_index)?;
-
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
+        let mut collect_curve = |index: &MarketIndex| -> Result<()> {
+            if seen_indices.insert(index.clone()) {
+                let curve = state.get_discount_curve_element(index)?.curve();
+                for (label, pillar) in curve.pillars().unwrap_or_default() {
+                    all_ids.push(label);
+                    all_exposures.push(pillar.derivative()?.value());
                 }
             }
-
-            // Discount index (from Discountable trait) - captures curves used
-            // for discounting that are not already covered by forward_index
-            if let Some(disc_index) = leg.discount_index() {
-                if seen_indices.insert(disc_index.clone()) {
-                    let element = state.get_discount_curve_element(&disc_index)?;
-
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
-                }
+            Ok(())
+        };
+        for leg in state.legs {
+            if let Some(index) = leg.forward_index() {
+                collect_curve(index)?;
+            }
+            if let Some(index) = leg.discount_index() {
+                collect_curve(&index)?;
             }
         }
-
-        // CSA collateral curves (one per leg currency)
         if let Some(policy) = &self.discount_policy {
-            for leg in trade.legs() {
-                let csa_index = policy.accept(leg)?;
-                if seen_indices.insert(csa_index.clone()) {
-                    let element = state.get_discount_curve_element(&csa_index)?;
-                    let (ids, exposures): (Vec<_>, Vec<_>) = element
-                        .curve()
-                        .pillars()
-                        .into_iter()
-                        .flat_map(std::iter::IntoIterator::into_iter)
-                        .map(|(label, value)| (label, value.derivative().ok()))
-                        .unzip();
-
-                    all_ids.extend(ids);
-                    let exposures: Vec<f64> =
-                        exposures.into_iter().flatten().map(|v| v.value()).collect();
-                    all_exposures.extend(exposures);
-                }
+            for leg in state.legs {
+                collect_curve(&policy.accept(leg)?)?;
             }
         }
 
@@ -217,11 +215,10 @@ where
             all_exposures.push(exposure);
         }
 
-        let sensitivities = SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&all_ids)
             .with_exposure(&all_exposures)
-            .aggregate();
-        Ok(sensitivities)
+            .aggregate()
     }
 }
 
@@ -328,22 +325,14 @@ where
 {
     /// Collects historical observations for the coupons needed by this evaluation.
     fn fixing_requests(
-        trade: &T,
+        legs: &[Leg<Recorded>],
         evaluation_date: Date,
         anchor_fixings: bool,
-        window: Option<(Date, Date)>,
     ) -> Result<Vec<FixingRequest>> {
         let mut fixing_requests = Vec::new();
-        for leg in trade.legs() {
+        for leg in legs {
             for cashflow in leg.cashflows() {
                 if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
-                    if window.is_some_and(|(start, end)| {
-                        end <= coupon.accrual_start_date()
-                            || start >= coupon.accrual_end_date()
-                            || start == end
-                    }) {
-                        continue;
-                    }
                     if !anchor_fixings {
                         continue;
                     }
@@ -366,16 +355,13 @@ where
     }
 
     /// Resolve observations independently of discounting principal advances.
-    fn resolve_coupons(
-        trade: &T,
-        state: &DCFState<'_>,
-        window: Option<(Date, Date)>,
-    ) -> Result<()> {
-        for leg in trade.legs() {
+    fn resolve_coupons(state: &DCFState<'_>) -> Result<()> {
+        for leg in state.legs {
             if !leg.is_linear() {
-                return Err(QSError::InvalidValueErr(
-                    "DiscountedCashflowPricer only supports linear payoffs".into(),
-                ));
+                return Err(QSError::NotImplementedErr(format!(
+                    "Nonlinear payoff in leg {}",
+                    leg.id()
+                )));
             }
             for cashflow in leg.cashflows() {
                 if !matches!(
@@ -383,84 +369,73 @@ where
                     CashflowType::FixedRateCoupon(_)
                         | CashflowType::FloatingRateCoupon(_)
                         | CashflowType::Redemption(_)
+                        | CashflowType::ConstantAmount(_)
                         | CashflowType::Disbursement(_)
                 ) {
-                    return Err(QSError::InvalidValueErr(
-                        "Unsupported cashflow for DiscountedCashflowPricer".into(),
-                    ));
+                    return Err(QSError::NotImplementedErr(format!(
+                        "Option-embedded cashflow in leg {}",
+                        leg.id()
+                    )));
                 }
                 let CashflowType::FloatingRateCoupon(coupon) = cashflow else {
                     continue;
                 };
-                if window.is_some_and(|(start, end)| {
-                    end <= coupon.accrual_start_date()
-                        || start >= coupon.accrual_end_date()
-                        || start == end
-                }) {
-                    continue;
-                }
                 let forward_index = leg.forward_index().ok_or_else(|| {
                     QSError::NotFoundErr(
                         "A market index must be set to price floating rate coupons.".to_string(),
                     )
                 })?;
 
-                // If the fixing date (accrual start) is before the
-                // evaluation date, use the historical fixing from the
-                // store. Otherwise project the forward rate from the
-                // curve.
-                if coupon.overnight_conventions().is_some() {
-                    let curve = state.get_discount_curve_element(forward_index)?.curve();
-                    let response = state.get_market_data_reponse().ok_or_else(|| {
-                        QSError::NotFoundErr("MarketDataResponse not available".into())
-                    })?;
-                    let rate = coupon.overnight_rate_with_fixing_policy(
-                        state.eval_date,
-                        response.anchor_fixings(),
-                        |date| curve.discount_factor(date),
-                        |date| {
-                            Ok(response.fixings().get(forward_index).and_then(|values| {
-                                (date < state.eval_date)
-                                    .then(|| values.get(&date).copied())
-                                    .flatten()
-                            }))
-                        },
-                    )?;
-                    coupon.set_fixing(rate);
-                } else if state
-                    .get_market_data_reponse()
-                    .is_none_or(MarketData::anchor_fixings)
-                    && coupon.fixing_date() < state.eval_date
-                {
-                    let realized = state
-                        .get_fixing(forward_index, coupon.fixing_date())
-                        .map(Recorded::new)?;
-                    coupon.set_fixing(realized);
-                } else {
-                    let fwd_curve = state.get_discount_curve_element(forward_index)?.curve();
-                    let rd = coupon
-                        .market_index()
-                        .rate_index_details()?
-                        .rate_definition();
-                    let growth: Recorded = fwd_curve
-                        .discount_factor(coupon.accrual_start_date())?
-                        / fwd_curve.discount_factor(coupon.accrual_end_date())?;
-                    let time = rd
-                        .day_counter()
-                        .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
-                    let fwd = InterestRate::<Recorded>::implied_rate(
-                        growth,
-                        rd.day_counter(),
-                        rd.compounding(),
-                        rd.frequency(),
-                        time,
-                    )?
-                    .rate();
-                    coupon.set_fixing(fwd);
-                }
+                coupon.set_fixing(Self::coupon_rate(coupon, forward_index, state)?);
             }
         }
         Ok(())
+    }
+
+    fn coupon_rate(
+        coupon: &FloatingRateCoupon<Recorded>,
+        forward_index: &MarketIndex,
+        state: &DCFState<'_>,
+    ) -> Result<Recorded> {
+        if coupon.overnight_conventions().is_some() {
+            let curve = state.get_discount_curve_element(forward_index)?.curve();
+            let response = state
+                .get_market_data_reponse()
+                .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available".into()))?;
+            return coupon.overnight_rate_with_fixing_policy(
+                state.eval_date,
+                response.anchor_fixings(),
+                |date| curve.discount_factor(date),
+                |date| {
+                    Ok(response.fixings().get(forward_index).and_then(|values| {
+                        (date < state.eval_date)
+                            .then(|| values.get(&date).copied())
+                            .flatten()
+                    }))
+                },
+            );
+        }
+        if state
+            .get_market_data_reponse()
+            .is_none_or(MarketData::anchor_fixings)
+            && coupon.fixing_date() < state.eval_date
+        {
+            return state
+                .get_fixing(forward_index, coupon.fixing_date())
+                .map(Recorded::new);
+        }
+
+        let forward_curve = state.get_discount_curve_element(forward_index)?.curve();
+        let convention = coupon
+            .market_index()
+            .rate_index_details()?
+            .rate_definition();
+        let growth: Recorded = forward_curve.discount_factor(coupon.accrual_start_date())?
+            / forward_curve.discount_factor(coupon.accrual_end_date())?;
+        let accrual = convention
+            .day_counter()
+            .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
+        convention.rate_from_factor(growth, accrual)
     }
 }
 
@@ -470,13 +445,12 @@ where
 {
     fn handle_accrued_amount(
         &self,
-        trade: &T,
+        _trade: &T,
         state: &mut DCFState<'_>,
         start: Date,
         end: Date,
     ) -> Result<f64> {
-        Self::resolve_coupons(trade, state, Some((start, end)))?;
-        let legs: Vec<Leg<f64>> = trade.legs().iter().cloned().map(Into::into).collect();
+        let legs: Vec<Leg<f64>> = state.legs.iter().cloned().map(Into::into).collect();
         accrued_amount(&legs, state.get_market_data_reponse(), start, end)
     }
 }
@@ -487,17 +461,7 @@ where
     T: LegsProvider<Recorded> + Trade<I>,
 {
     #[allow(clippy::too_many_lines)]
-    fn handle_value(&self, trade: &T, state: &mut DCFState<'_>) -> Result<f64> {
-        // Check that all legs are linear
-        for leg in trade.legs() {
-            if !leg.is_linear() {
-                return Err(QSError::InvalidValueErr(format!(
-                    "Leg {} is not linear. DiscountedCashflowPricer only supports linear payoffs",
-                    leg.id()
-                )));
-            }
-        }
-
+    fn handle_value(&self, _trade: &T, state: &mut DCFState<'_>) -> Result<f64> {
         Recording::start();
         Recording::checkpoint();
 
@@ -505,10 +469,10 @@ where
 
         // Put pillars on capture for sensitivity calculation
         state.register_pillars()?;
-        Self::resolve_coupons(trade, state, None)?;
+        Self::resolve_coupons(state)?;
 
         // Iterate through all legs
-        for leg in trade.legs() {
+        for leg in state.legs {
             let leg_discount_index = self.select_discount_index(leg, state)?;
 
             let side = leg.side().sign();
@@ -524,23 +488,16 @@ where
                     CashflowType::FloatingRateCoupon(coupon) => {
                         (coupon.amount()?, coupon.payment_date())
                     }
-                    CashflowType::OptionEmbeddedCoupon(_) => {
-                        return Err(QSError::InvalidValueErr(format!(
-                            "Option-embedded coupon found in leg {}. DiscountedCashflowPricer does not support non-linear payoffs",
-                            leg.id()
-                        )));
+                    CashflowType::Redemption(payment) | CashflowType::ConstantAmount(payment) => {
+                        (Recorded::from(payment.amount()?), payment.payment_date())
                     }
-                    CashflowType::Redemption(cf) => {
-                        // Redemption is the return of principal at maturity,
-                        // opposite in sign to the initial disbursement.
-                        (Recorded::from(cf.amount()?), cf.payment_date())
+                    CashflowType::Disbursement(payment) => {
+                        (Recorded::from(-payment.amount()?), payment.payment_date())
                     }
-                    CashflowType::Disbursement(cf) => {
-                        (Recorded::from(-cf.amount()?), cf.payment_date())
-                    }
-                    _ => {
-                        return Err(QSError::InvalidValueErr(format!(
-                            "Unsupported cashflow type in leg {}. DiscountedCashflowPricer only supports FixedRateCoupon, FloatingRateCoupon, Redemption and Disbursement cashflows.",
+                    CashflowType::OptionEmbeddedCoupon(_)
+                    | CashflowType::OptionEmbeddedCashflow(_) => {
+                        return Err(QSError::NotImplementedErr(format!(
+                            "Option-embedded cashflow in leg {}",
                             leg.id()
                         )));
                     }
@@ -575,10 +532,10 @@ where
     T: LegsProvider<Recorded> + Trade<I>,
 {
     fn handle_fair_rate(&self, trade: &T, state: &mut DCFState<'_>, target: usize) -> Result<f64> {
-        let leg = trade.legs().get(target).ok_or_else(|| {
+        let leg = state.legs.get(target).ok_or_else(|| {
             QSError::InvalidValueErr(format!(
                 "Fair-rate leg {target} is out of range for {} legs (zero-based)",
-                trade.legs().len()
+                state.legs.len()
             ))
         })?;
         let value = match state.value {
@@ -664,8 +621,8 @@ where
         requests: &[Request],
         ctx: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        let supported: Vec<Request> = requests
-            .iter()
+        let _capture = RecordingScope::new();
+        let supported: Vec<Request> = Request::distinct(requests)
             .copied()
             .filter(|request| {
                 matches!(
@@ -688,18 +645,12 @@ where
         }
         let eval_date = ctx.evaluation_date();
         let identifier = trade.instrument().identifier();
-        let accrual_only = if let [Request::AccruedAmount(start, end)] = requests {
-            Some((*start, *end))
-        } else {
-            None
-        };
-
+        let legs = valuation_legs(trade.legs(), eval_date, requests);
         let mut md_request = self
             .market_data_request(trade)
             .ok_or_else(|| QSError::InvalidValueErr("Missing market data request".into()))?;
 
-        let fixing_requests =
-            Self::fixing_requests(trade, eval_date, ctx.anchor_fixings(), accrual_only)?;
+        let fixing_requests = Self::fixing_requests(&legs, eval_date, ctx.anchor_fixings())?;
 
         if !fixing_requests.is_empty() {
             md_request = md_request.with_fixings_request(fixing_requests);
@@ -712,7 +663,7 @@ where
                 ctx.handle_request(&md_request)?
                     .with_anchor_fixings(ctx.anchor_fixings()),
             ),
-            legs: trade.legs(),
+            legs: &legs,
             eval_date,
         };
 
@@ -730,10 +681,9 @@ where
             if wants_price {
                 results = results.with_price(price);
             }
-        }
-
-        if !needs_value && requests.iter().any(|r| matches!(r, Request::Cashflows(_))) {
-            Self::resolve_coupons(trade, &state, None)?;
+        } else {
+            // Reporting-only requests still need the same valuation-local observations.
+            Self::resolve_coupons(&state)?;
         }
         for request in requests {
             match request {
@@ -790,16 +740,16 @@ where
 
         // When a CSA discount policy is set, also request:
         //  1. The collateral currency's OIS discount curve(s) per leg
-        //  2. Exchange rates (via FxRequest) for forward FX computation
+        //  2. Exchange rates (via FXRequest) for forward FX computation
         let mut fx_requests: Vec<_> = legs
             .iter()
-            .map(|leg| FxRequest::single(leg.currency()))
+            .map(|leg| FXRequest::single(leg.currency()))
             .collect();
         if let Some(policy) = &self.discount_policy {
             for leg in legs {
                 if let Ok(csa_index) = policy.accept(leg) {
                     if let MarketIndex::Collateral(_, coll_ccy) = &csa_index {
-                        fx_requests.push(FxRequest::pair(leg.currency(), *coll_ccy));
+                        fx_requests.push(FXRequest::pair(leg.currency(), *coll_ccy));
                     }
                     if seen_indices.insert(csa_index.clone()) {
                         constructed_elements.push(ConstructedElementRequest::DiscountCurve {
@@ -860,131 +810,96 @@ mod tests {
             },
         },
         prelude::CashflowKind,
-        quotes::fxstore::FxStore,
+        quotes::fxstore::FXStore,
         rates::{
-            compounding::Compounding, interestrate::RateDefinition,
+            interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
         time::{date::Date, daycounter::DayCounter, enums::Frequency},
     };
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+    struct FlatMarket {
+        today: Date,
+        data: MarketData,
+    }
+
+    impl MarketDataProvider for FlatMarket {
+        fn handle_request(&self, _: &MarketDataRequest) -> Result<MarketData> {
+            Ok(self.data.clone())
+        }
+
+        fn evaluation_date(&self) -> Date {
+            self.today
+        }
+    }
+
+    // All curves in these examples quote simple ACT/360 rates.
+    fn flat_market(
+        curves: &[(MarketIndex, &str, f64)],
+        spot: Option<(Currency, Currency, f64)>,
+    ) -> FlatMarket {
+        let today = Date::new(2024, 1, 1);
+        let mut elements = ConstructedElementStore::default();
+        for (index, label, rate) in curves {
+            let curve = FlatForwardTermStructure::new(
+                today,
+                Recorded::from(*rate),
+                RateDefinition::default(),
+            )
+            .with_pillar_label((*label).to_owned());
+            elements.discount_curves_mut().insert(
+                index.clone(),
+                DiscountCurveElement::new(index.clone(), Rc::new(RefCell::new(curve))),
+            );
+        }
+        let mut data = MarketData::new(HashMap::new(), elements);
+        if let Some((base, quote, rate)) = spot {
+            let mut store = FXStore::new();
+            store.add_fx_rate(base, quote, Recorded::from(rate));
+            data = data.with_fx_store(store);
+        }
+        FlatMarket { today, data }
+    }
+
     #[test]
-    fn test_fixed_rate_deposit_pricing_with_discounting_pricer() {
-        struct TestMarketDataProvider {
-            evaluation_date: Date,
-            market_data: MarketData,
-        }
-
-        impl MarketDataProvider for TestMarketDataProvider {
-            /// Returns the prepared market data used by this test provider.
-            fn handle_request(
-                &self,
-                _request: &MarketDataRequest,
-            ) -> crate::utils::errors::Result<MarketData> {
-                Ok(MarketData::new(
-                    self.market_data.fixings().clone(),
-                    self.market_data.constructed_elements().clone(),
-                ))
-            }
-
-            /// Returns the reference date of the test market.
-            fn evaluation_date(&self) -> Date {
-                self.evaluation_date
-            }
-        }
-
-        // --- Parameters ---
-        let trade_date = Date::new(2024, 1, 1);
-        let maturity_date = Date::new(2024, 7, 1);
-        let notional = 100_000.0;
-        let deposit_rate = 0.05;
-        let discount_rate = 0.03;
-
-        let rate_definition = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
-        );
-
-        // --- 1. Build the deposit trade ---
+    fn deposit_discounts_interest_and_principal_but_funds_at_par_today() -> crate::TestResult {
+        let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.03)], None);
+        let principal = 100_000.0;
         let deposit = MakeFixedRateDeposit::<Recorded>::default()
-            .with_identifier("TEST_DEPOSIT".to_string())
-            .with_start_date(trade_date)
-            .with_maturity_date(maturity_date)
-            .with_notional(notional)
-            .with_rate(deposit_rate)
-            .with_rate_definition(rate_definition)
+            .with_identifier("USD-6M".into())
+            .with_start_date(market.today)
+            .with_maturity_date(Date::new(2024, 7, 1))
+            .with_notional(principal)
+            .with_rate(0.05)
+            .with_rate_definition(RateDefinition::default())
             .with_currency(Currency::USD)
             .with_side(Side::LongReceive)
             .with_discount_index(Some(MarketIndex::SOFR))
-            .build()
-            .expect("Failed to build deposit");
-        let trade = FixedRateDepositTrade::new(deposit, trade_date, notional, Side::LongReceive);
-
-        // --- 2. Set up market data: flat 3% discount curve ---
-        let discount_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(discount_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("SOFR_flat".to_string());
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::SOFR,
-            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve))),
-        );
-        let market_data = MarketData::new(HashMap::new(), constructed_elements);
-
-        let provider = TestMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        // --- 3. Price using the Pricer trait ---
+            .build()?;
+        let trade = FixedRateDepositTrade::new(deposit, market.today, principal, Side::LongReceive);
         let pricer = DiscountedCashflowPricer::<
             FixedRateDeposit<Recorded>,
             FixedRateDepositTrade<Recorded>,
         >::new();
-        let results = pricer
-            .evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)
-            .expect("Pricing failed");
+        let results =
+            pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &market)?;
 
-        // --- 4. Verify PV ---
-        // The deposit leg has:
-        //   - Disbursement(100k) at start_date (initial funding)
-        //   - FixedRateCoupon at maturity (interest accrued)
-        //   - Redemption(100k) at maturity (principal repayment)
-        // All cashflows are discounted and summed.
-        let pv = results.price().expect("Missing price in results");
-        assert!(pv > 0.0, "PV should be positive, got {pv}");
-        println!("Deposit PV = {pv:.4}");
-
-        // --- 5. Verify sensitivities ---
-        let sensitivities = results
-            .sensitivities()
-            .expect("Missing sensitivities in results");
-
-        let keys = sensitivities.instrument_keys();
-        let exposures = sensitivities.exposure();
-
-        // With a flat curve, there should be exactly one pillar
-        assert!(!keys.is_empty(), "Sensitivities should have pillar keys");
-        assert_eq!(keys.len(), 1, "Expected 1 pillar, got {}", keys.len());
-        assert_eq!(keys[0], "SOFR_flat", "Pillar label should be SOFR_flat");
-
-        // Exposure should be negative (higher rate -> lower PV)
-        assert!(
-            exposures[0] < 0.0,
-            "dPV/dr should be negative, got {}",
-            exposures[0]
-        );
-        println!("Sensitivity to {}: {:.4}", keys[0], exposures[0]);
+        // The advance today has no discount risk. Only the July cashflow moves.
+        let years = 182.0 / 360.0;
+        let repayment = principal * 0.05f64.mul_add(years, 1.0);
+        let discount = 1.0 / 0.03f64.mul_add(years, 1.0);
+        let expected_price = f64::mul_add(repayment, discount, -principal);
+        let expected_risk = -repayment * years * discount * discount;
+        assert!((results.price().ok_or("deposit price")? - expected_price).abs() < 1e-8);
+        let risk = results.sensitivities().ok_or("SOFR risk")?;
+        assert_eq!(risk.instrument_keys(), ["SOFR_flat"]);
+        assert!((risk.exposure()[0] - expected_risk).abs() < 1e-8);
+        Ok(())
     }
 
     #[test]
-    fn ois_context_prices_historical_and_future_observations() {
+    fn ois_context_prices_historical_and_future_observations() -> crate::TestResult {
         use crate::prelude::{
             CurveConfiguration, FixingStore, Interpolator, MakeOvernightIndexSwap,
             OvernightIndexSwap, OvernightIndexSwapTrade, Period, PricingContext, Quote,
@@ -995,9 +910,9 @@ mod tests {
         let mut store = QuoteStore::new(reference);
         let maturity = reference + Period::new(1, TimeUnit::Years);
         let deposit_rate =
-            (0.04_f64.exp() - 1.0) / DayCounter::Actual360.year_fraction(reference, maturity);
+            0.04_f64.exp_m1() / DayCounter::Actual360.year_fraction(reference, maturity);
         store.add_quote(Quote::new(
-            "FixedRateDeposit_USD_SOFR_1Y".parse().unwrap(),
+            "FixedRateDeposit_USD_SOFR_1Y".parse()?,
             QuoteLevels::with_mid(deposit_rate),
         ));
         let config = CurveConfiguration::new(
@@ -1013,7 +928,7 @@ mod tests {
             .with_quote_store(store)
             .with_curve_configurations(vec![config])
             .with_fixing_store(fixings);
-        context.initialize().unwrap();
+        context.initialize()?;
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 1, 7);
         let instrument = MakeOvernightIndexSwap::<Recorded>::new(
@@ -1024,726 +939,265 @@ mod tests {
         )
         .with_start_date(start)
         .with_maturity_date(end)
-        .build()
-        .unwrap();
+        .build()?;
         let payment = instrument.floating_leg().last_payment_date();
         let trade = OvernightIndexSwapTrade::new(instrument, reference, 1.0, Side::LongReceive);
         let pricer = DiscountedCashflowPricer::<
             OvernightIndexSwap<Recorded>,
             OvernightIndexSwapTrade<Recorded>,
         >::new();
-        let results = pricer
-            .evaluate(&trade, &[Request::Value, Request::FairRate(0)], &context)
-            .unwrap();
+        let results = pricer.evaluate(&trade, &[Request::Value, Request::FairRate(0)], &context)?;
         let discount = |date| (-0.04 * DayCounter::Actual365.year_fraction(reference, date)).exp();
+        // The Friday fixing covers the weekend. Project only Monday to Wednesday.
         let growth = (1.0 + 0.03 * 3.0 / 360.0) / discount(end) - 1.0;
-        assert!((results.price().unwrap() + growth * discount(payment)).abs() < 1e-12);
-        assert!((results.fair_rate().unwrap() - growth / (5.0 / 360.0)).abs() < 1e-12);
+        let floating_pv = growth * discount(payment);
+        assert!((results.price().ok_or("OIS value")? + floating_pv).abs() < 1e-12);
+        assert!((results.fair_rate().ok_or("par coupon")? - growth / (5.0 / 360.0)).abs() < 1e-12);
+        Ok(())
+    }
+
+    // Receive semiannual fixed coupons and pay the local floating index.
+    fn receive_fixed(
+        currency: Currency,
+        maturity: Date,
+        coupon: f64,
+    ) -> Result<SwapTrade<Recorded>> {
+        let (index, notional, floating_frequency) = match currency {
+            Currency::USD => (MarketIndex::SOFR, 1_000_000.0, Frequency::Quarterly),
+            Currency::CLP => (MarketIndex::ICP, 1_000_000_000.0, Frequency::Semiannual),
+            _ => unreachable!("these examples use USD and CLP"),
+        };
+        let start = Date::new(2024, 1, 1);
+        let swap = MakeSwap::<Recorded>::default()
+            .with_identifier(format!("{currency}-IRS"))
+            .with_start_date(start)
+            .with_maturity_date(maturity)
+            .with_fixed_rate(coupon)
+            .with_notional(notional)
+            .with_rate_definition(RateDefinition::default())
+            .with_currency(currency)
+            .with_market_index(index)
+            .with_side(Side::LongReceive)
+            .with_fixed_leg_frequency(Frequency::Semiannual)
+            .with_floating_leg_frequency(floating_frequency)
+            .build()?;
+        Ok(SwapTrade::new(swap, start, notional, Side::LongReceive))
     }
 
     #[test]
-    fn test_vanilla_swap_cashflows() -> Result<()> {
-        let start_date = Date::new(2024, 1, 1);
-        let maturity_date = Date::new(2025, 1, 1);
-        let notional = 1_000_000.0;
-
-        let rate_definition = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
-        );
-
+    fn seasoned_swap_requires_only_unsettled_fixings_unless_history_is_requested(
+    ) -> crate::TestResult {
+        let mut market = flat_market(&[(MarketIndex::TermSOFR3m, "term", 0.04)], None);
+        let start = Date::new(2023, 5, 15);
+        let last_reset = Date::new(2023, 11, 15);
+        let maturity = Date::new(2024, 2, 15);
         let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("VANILLA_SWAP_CF_TEST".to_string())
-            .with_start_date(start_date)
-            .with_maturity_date(maturity_date)
-            .with_fixed_rate(0.03)
-            .with_notional(notional)
-            .with_rate_definition(rate_definition)
+            .with_identifier("seasoned".into())
+            .with_start_date(start)
+            .with_maturity_date(maturity)
+            .with_fixed_rate(0.04)
+            .with_notional(1_000_000.0)
+            .with_rate_definition(RateDefinition::default())
             .with_currency(Currency::USD)
-            .with_market_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
+            .with_market_index(MarketIndex::TermSOFR3m)
+            .with_fixed_leg_frequency(Frequency::Quarterly)
             .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()
-            .expect("Failed to build vanilla swap");
-
-        let trade = SwapTrade::new(swap, start_date, notional, Side::LongReceive);
-
-        struct VanillaSwapMarketDataProvider {
-            evaluation_date: Date,
-            market_data: MarketData,
-        }
-
-        impl MarketDataProvider for VanillaSwapMarketDataProvider {
-            /// Returns the prepared market data used by this test provider.
-            fn handle_request(&self, _request: &MarketDataRequest) -> Result<MarketData> {
-                Ok(MarketData::new(
-                    self.market_data.fixings().clone(),
-                    self.market_data.constructed_elements().clone(),
-                ))
-            }
-
-            /// Returns the reference date of the test market.
-            fn evaluation_date(&self) -> Date {
-                self.evaluation_date
-            }
-        }
-
-        let discount_curve = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(0.031),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("SOFR_flat".to_string());
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::SOFR,
-            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve))),
-        );
-        let market_data = MarketData::new(HashMap::new(), constructed_elements);
-        let provider = VanillaSwapMarketDataProvider {
-            evaluation_date: start_date,
-            market_data,
-        };
-
+            .build()?;
+        let trade = SwapTrade::new(swap, start, 1_000_000.0, Side::LongReceive);
         let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
-        let results = pricer.evaluate(
-            &trade,
-            &[Request::Cashflows(true), Request::Value],
-            &provider,
-        )?;
-
-        let cashflows = results
-            .cashflows()
-            .expect("Missing cashflows in evaluation results");
-
-        let payment_dates = cashflows.payment_dates();
-        let cashflow_types = cashflows.cashflow_types();
-        let amounts = cashflows.amounts();
-        let fixings = cashflows.fixing();
-        let accrual_periods = cashflows.accrual_periods();
-        let currencies = cashflows.currencies();
-        let floorlet_strikes = cashflows.floorlet_strikes();
-        let caplet_strikes = cashflows.caplet_strikes();
-
-        let curve = provider
-            .market_data
-            .constructed_elements()
-            .discount_curve(&MarketIndex::SOFR)
-            .ok_or_else(|| QSError::NotFoundErr("Missing discount curve".into()))?
-            .curve();
-        let mut reported_pv = 0.0;
-        for i in 0..amounts.len() {
-            let receipt = (cashflows.leg_indices()[i] == 0)
-                != (matches!(cashflow_types[i], CashflowKind::Disbursement));
-            assert_eq!(amounts[i] > 0.0, receipt);
-            reported_pv = amounts[i].mul_add(
-                curve.discount_factor(payment_dates[i])?.value(),
-                reported_pv,
-            );
-        }
-        let price = results
-            .price()
-            .ok_or_else(|| QSError::ValueNotSetErr("Missing PV".into()))?;
-        assert!((reported_pv - price).abs() < 1e-8);
-
-        println!("Vanilla swap cashflows table (from EvaluationResults.cashflows):");
-        println!(
-            "| {:<4} | {:<20} | {:<10} | {:<14} | {:<12} | {:<12} | {:<10} | {:<14} |",
-            "row", "type", "payment", "amount", "fixing", "accrual", "currency", "floor/cap"
+        let requests = [
+            Request::Value,
+            Request::Cashflows(true),
+            Request::Sensitivities,
+            Request::FairRate(0),
+        ];
+        let missing = pricer
+            .evaluate(&trade, &requests, &market)
+            .err()
+            .ok_or("expected an error")?;
+        assert!(missing.to_string().contains("2023-11-15"), "{missing}");
+        market.data = MarketData::new(
+            HashMap::from([(MarketIndex::TermSOFR3m, [(last_reset, 0.041)].into())]),
+            market.data.constructed_elements().clone(),
         );
-        println!("{}", "-".repeat(118));
-
-        let mut fixed_coupon_count = 0usize;
-        let mut floating_coupon_count = 0usize;
-        let mut option_embedded_count = 0usize;
-        let mut missing_floating_fixing_count = 0usize;
-
-        for i in 0..payment_dates.len() {
-            let ctype = &cashflow_types[i];
-            if matches!(ctype, CashflowKind::FixedRateCoupon) {
-                fixed_coupon_count += 1;
-            } else if matches!(ctype, CashflowKind::FloatingRateCoupon) {
-                floating_coupon_count += 1;
-                if fixings[i].is_none() {
-                    missing_floating_fixing_count += 1;
-                }
-            } else if matches!(ctype, CashflowKind::OptionEmbeddedCoupon) {
-                option_embedded_count += 1;
-            }
-
-            let fixing_str = fixings[i]
-                .map(|v| format!("{v:.8}"))
-                .unwrap_or_else(|| "-".to_string());
-            let floor_cap = format!(
-                "{}/{}",
-                floorlet_strikes[i]
-                    .map(|v| format!("{v:.6}"))
-                    .unwrap_or_else(|| "-".to_string()),
-                caplet_strikes[i]
-                    .map(|v| format!("{v:.6}"))
-                    .unwrap_or_else(|| "-".to_string())
-            );
-
-            println!(
-                "| {:<4} | {:<20} | {:<10} | {:<14.8} | {:<12} | {:<12.8} | {:<10} | {:<14} |",
-                i,
-                ctype,
-                payment_dates[i],
-                amounts[i],
-                fixing_str,
-                accrual_periods[i],
-                currencies[i],
-                floor_cap
-            );
-        }
-
-        assert!(
-            fixed_coupon_count > 0,
-            "Expected fixed coupons in cashflows table"
-        );
-        assert!(
-            floating_coupon_count > 0,
-            "Expected floating coupons in cashflows table"
-        );
-        assert_eq!(
-            missing_floating_fixing_count, 0,
-            "Floating coupon fixings should be resolved by pricer before building cashflows table"
-        );
-        assert_eq!(
-            option_embedded_count, 0,
-            "Vanilla swap should not contain option-embedded coupons"
-        );
+        let value = pricer.evaluate(&trade, &requests, &market)?;
+        let discount = 1.0 / (1.0 + 0.04 * 45.0 / 360.0);
+        let expected = 1_000_000.0 * (0.04 - 0.041) * 92.0 / 360.0 * discount;
+        assert!((value.price().ok_or("missing price")? - expected).abs() < 1e-8);
+        assert!((value.fair_rate().ok_or("missing fair rate")? - 0.041).abs() < 1e-12);
+        assert!(pricer
+            .evaluate(&trade, &[Request::Cashflows(false)], &market)
+            .is_err());
+        assert!(pricer
+            .evaluate(
+                &trade,
+                &[Request::Value, Request::AccruedAmount(start, last_reset)],
+                &market
+            )
+            .is_err());
         Ok(())
     }
 
     #[test]
-    fn test_csa_discounting_with_fx_conversion() {
-        // Cross-currency swap (EUR fixed vs USD floating) with EUR CSA collateral.
-        //
-        // Under CSA:
-        //   - EUR leg (collateral currency): discounted with DF_ESTR directly
-        //   - USD leg (foreign currency):
-        //       FX_fwd(t) = FX_spot × DF_SOFR(t) / DF_ESTR(t)
-        //       PV_EUR    = CF_USD(t) × FX_fwd(t) × DF_ESTR(t)
-        //                 = CF_USD(t) × FX_spot × DF_SOFR(t)
-        //
-        // Sensitivities: ESTR (from EUR leg), SOFR (from USD leg), FX spot (from USD leg).
-
-        struct CsaMarketDataProvider {
-            evaluation_date: Date,
-            market_data: MarketData,
-        }
-
-        impl MarketDataProvider for CsaMarketDataProvider {
-            /// Returns the prepared market data used by this test provider.
-            fn handle_request(&self, _request: &MarketDataRequest) -> Result<MarketData> {
-                let mut md = MarketData::new(
-                    self.market_data.fixings().clone(),
-                    self.market_data.constructed_elements().clone(),
-                );
-                if let Some(store) = self.market_data.fx_store() {
-                    md = md.with_fx_store(store.clone());
-                }
-                Ok(md)
-            }
-
-            /// Returns the reference date of the test market.
-            fn evaluation_date(&self) -> Date {
-                self.evaluation_date
-            }
-        }
-
-        // --- Parameters ---
-        let trade_date = Date::new(2024, 1, 1);
-        let maturity_date = Date::new(2025, 1, 1); // 1Y swap
-        let eur_notional = 100_000.0;
-        let usd_notional = 108_700.0; // ~1/0.92
-        let fixed_rate = 0.025; // 2.5% EUR fixed
-        let sofr_rate = 0.03; // SOFR (USD leg curve)
-        let estr_rate = 0.02; // ESTR (CSA collateral / EUR OIS)
-        let fx_usd_eur = 0.92; // 1 USD = 0.92 EUR
-
-        let estr_index = MarketIndex::Other("ESTR".to_string());
-
-        let rate_definition = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
-        );
-
-        // --- 1. Build the cross-currency swap ---
-        // Domestic = EUR (fixed, receive), Foreign = USD (floating SOFR, pay)
-        let xccy_swap = MakeFixFloatCrossCurrencySwap::<Recorded>::default()
-            .with_identifier("XCCY_EUR_USD".to_string())
-            .with_start_date(trade_date)
-            .with_maturity_date(maturity_date)
-            .with_domestic_notional(eur_notional)
-            .with_foreign_notional(usd_notional)
-            .with_fixed_rate(fixed_rate)
-            .with_spread(0.01) // 100 bps spread breaks par on USD floating leg
-            .with_rate_definition(rate_definition)
-            .with_domestic_currency(Currency::EUR)
-            .with_foreign_currency(Currency::USD)
-            .with_floating_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive) // receive EUR fixed, pay USD floating
-            .with_domestic_leg_frequency(Frequency::Semiannual)
-            .with_foreign_leg_frequency(Frequency::Quarterly)
-            .build()
-            .expect("Failed to build cross-currency swap");
-
-        let trade = FixFloatCrossCurrencySwapTrade::new(
-            xccy_swap,
-            trade_date,
-            eur_notional,
-            usd_notional,
-            Side::LongReceive,
-        );
-
-        // --- 2. Set up market data ---
-        // SOFR curve (USD floating leg projection + forward FX)
-        let sofr_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(sofr_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("SOFR_flat".to_string());
-
-        // ESTR curve (EUR leg discount + CSA collateral OIS)
-        let estr_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(estr_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("ESTR_flat".to_string());
-
-        // Collateral curve for USD cashflows under EUR CSA (same underlying rate as ESTR)
-        let collateral_usd_eur_curve = FlatForwardTermStructure::new(
-            trade_date,
-            Recorded::from(estr_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("ESTR_flat".to_string());
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::SOFR,
-            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(sofr_curve))),
-        );
-        constructed_elements.discount_curves_mut().insert(
-            estr_index.clone(),
-            DiscountCurveElement::new(estr_index.clone(), Rc::new(RefCell::new(estr_curve))),
-        );
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::Collateral(Currency::USD, Currency::EUR),
-            DiscountCurveElement::new(
-                MarketIndex::Collateral(Currency::USD, Currency::EUR),
-                Rc::new(RefCell::new(collateral_usd_eur_curve)),
-            ),
-        );
-
-        // FX spot rate
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::USD, Currency::EUR, Recorded::from(fx_usd_eur));
-
-        let market_data =
-            MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store);
-
-        let provider = CsaMarketDataProvider {
-            evaluation_date: trade_date,
-            market_data,
-        };
-
-        // --- 3. Price with CSA ---
-        let mut pricer = DiscountedCashflowPricer::<
-            FixFloatCrossCurrencySwap<Recorded>,
-            FixFloatCrossCurrencySwapTrade<Recorded>,
-        >::new();
-        pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
-            estr_index.clone(),
-            Currency::EUR,
-        )));
-        let results = pricer
-            .evaluate(&trade, &[Request::Value, Request::Sensitivities], &provider)
-            .expect("Pricing with CSA failed");
-        let pv = results.price().expect("Missing CSA price");
-        println!("PV with CSA = {pv:.4}");
-
-        // --- 4. Verify sensitivities ---
-        let sensitivities = results
-            .sensitivities()
-            .expect("Missing sensitivities in CSA results");
-        let keys = sensitivities.instrument_keys();
-        let exposures = sensitivities.exposure();
-        println!("Sensitivities: {:?}", sensitivities);
-
-        // ESTR: non-zero (EUR leg is discounted directly with ESTR)
-        assert!(
-            keys.iter().any(|k| k == "ESTR_flat"),
-            "Should have ESTR sensitivity, got {keys:?}"
-        );
-        let estr_idx = keys.iter().position(|k| k == "ESTR_flat").unwrap();
-        assert!(
-            exposures[estr_idx].abs() > 1e-6,
-            "ESTR sensitivity must be non-zero (EUR leg), got {}",
-            exposures[estr_idx]
-        );
-
-        // SOFR: non-zero (USD leg forward projection + forward FX)
-        assert!(
-            keys.iter().any(|k| k == "SOFR_flat"),
-            "Should have SOFR sensitivity, got {keys:?}"
-        );
-        let sofr_idx = keys.iter().position(|k| k == "SOFR_flat").unwrap();
-        assert!(
-            exposures[sofr_idx].abs() > 1e-6,
-            "SOFR sensitivity must be non-zero (USD leg), got {}",
-            exposures[sofr_idx]
-        );
-
-        // FX spot: non-zero (USD leg FX conversion)
-        assert!(
-            keys.iter().any(|k| k == "USD/EUR"),
-            "Should have FX USD/EUR sensitivity, got {keys:?}"
-        );
-        let fx_idx = keys.iter().position(|k| k == "USD/EUR").unwrap();
-        assert!(
-            exposures[fx_idx].abs() > 1e-6,
-            "FX sensitivity must be non-zero (USD leg), got {}",
-            exposures[fx_idx]
-        );
-    }
-
-    #[test]
-    fn test_fair_rate_vanilla_swap() {
-        // The fair rate of a vanilla swap on a flat curve should approximately
-        // equal the flat forward rate (small day-count mismatch is expected).
-        // Re-pricing the swap at the fair rate should give ~zero NPV.
-
-        struct FairRateMarketDataProvider {
-            evaluation_date: Date,
-            market_data: MarketData,
-        }
-
-        impl MarketDataProvider for FairRateMarketDataProvider {
-            /// Returns the prepared market data used by this test provider.
-            fn handle_request(&self, _request: &MarketDataRequest) -> Result<MarketData> {
-                Ok(MarketData::new(
-                    self.market_data.fixings().clone(),
-                    self.market_data.constructed_elements().clone(),
-                ))
-            }
-
-            /// Returns the reference date of the test market.
-            fn evaluation_date(&self) -> Date {
-                self.evaluation_date
-            }
-        }
-
-        let start_date = Date::new(2024, 1, 1);
-        let maturity_date = Date::new(2026, 1, 1); // 2Y swap
-        let notional = 1_000_000.0;
-        let flat_rate = 0.04;
-
-        let rate_definition = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
-        );
-
-        // Build swap with an arbitrary fixed rate (not at par).
-        let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("FAIR_RATE_TEST".to_string())
-            .with_start_date(start_date)
-            .with_maturity_date(maturity_date)
-            .with_fixed_rate(0.03) // intentionally off-market
-            .with_notional(notional)
-            .with_rate_definition(rate_definition)
-            .with_currency(Currency::USD)
-            .with_market_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()
-            .expect("Failed to build swap");
-
-        let trade = SwapTrade::new(swap, start_date, notional, Side::LongReceive);
-
-        // Flat 4% SOFR curve.
-        let discount_curve = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(flat_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("SOFR_flat".to_string());
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::SOFR,
-            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve))),
-        );
-        let market_data = MarketData::new(HashMap::new(), constructed_elements);
-        let provider = FairRateMarketDataProvider {
-            evaluation_date: start_date,
-            market_data,
-        };
-
-        // Evaluate fair rate.
+    fn swap_price_equals_the_discounted_signed_cashflow_report() -> crate::TestResult {
+        let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.031)], None);
+        let trade = receive_fixed(Currency::USD, Date::new(2025, 1, 1), 0.03)?;
         let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
-        let results = pricer
-            .evaluate(&trade, &[Request::FairRate(0)], &provider)
-            .expect("Fair rate evaluation failed");
-
-        let fair_rate = results.fair_rate().expect("Missing fair rate in results");
-
-        // Fair rate should be close to the flat forward rate.
-        assert!(
-            (fair_rate - flat_rate).abs() < 0.005,
-            "Fair rate {fair_rate:.6} should be near flat rate {flat_rate}"
-        );
-        println!("Fair rate = {fair_rate:.8}, flat rate = {flat_rate}");
-
-        // Re-price the swap at the fair rate: NPV should be ~0.
-        let swap_at_par = MakeSwap::<Recorded>::default()
-            .with_identifier("FAIR_RATE_REPRICE".to_string())
-            .with_start_date(start_date)
-            .with_maturity_date(maturity_date)
-            .with_fixed_rate(fair_rate)
-            .with_notional(notional)
-            .with_rate_definition(rate_definition)
-            .with_currency(Currency::USD)
-            .with_market_index(MarketIndex::SOFR)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Quarterly)
-            .build()
-            .expect("Failed to build par swap");
-
-        let par_trade = SwapTrade::new(swap_at_par, start_date, notional, Side::LongReceive);
-
-        // Rebuild market data (capture state is consumed by previous eval).
-        let discount_curve2 = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(flat_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("SOFR_flat".to_string());
-
-        let mut constructed_elements2 = ConstructedElementStore::default();
-        constructed_elements2.discount_curves_mut().insert(
-            MarketIndex::SOFR,
-            DiscountCurveElement::new(MarketIndex::SOFR, Rc::new(RefCell::new(discount_curve2))),
-        );
-        let market_data2 = MarketData::new(HashMap::new(), constructed_elements2);
-        let provider2 = FairRateMarketDataProvider {
-            evaluation_date: start_date,
-            market_data: market_data2,
-        };
-
-        let results2 = pricer
-            .evaluate(&par_trade, &[Request::Value], &provider2)
-            .expect("Re-pricing at fair rate failed");
-
-        let pv_at_par = results2.price().expect("Missing price");
-        assert!(
-            pv_at_par.abs() < 1.0,
-            "PV at fair rate should be near zero, got {pv_at_par:.4}"
-        );
-        println!("PV at fair rate = {pv_at_par:.8}");
+        let results =
+            pricer.evaluate(&trade, &[Request::Cashflows(true), Request::Value], &market)?;
+        let mut reported_price = 0.0;
+        let mut fixed_coupons = 0;
+        let mut floating_coupons = 0;
+        for row in results.cashflows().ok_or("swap cashflows")?.rows() {
+            assert_eq!(row.currency(), Currency::USD);
+            assert!(row.floorlet_strike().is_none() && row.caplet_strike().is_none());
+            match row.kind() {
+                CashflowKind::FixedRateCoupon => fixed_coupons += 1,
+                CashflowKind::FloatingRateCoupon => {
+                    floating_coupons += 1;
+                    assert!(row.fixing().ok_or("projected SOFR")?.is_finite());
+                }
+                CashflowKind::Redemption | CashflowKind::Disbursement => {}
+                unexpected => panic!("unexpected swap cashflow {unexpected:?}"),
+            }
+            let is_receipt = (row.leg_index() == 0) != (*row.kind() == CashflowKind::Disbursement);
+            assert_eq!(row.amount() > 0.0, is_receipt);
+            let years = DayCounter::Actual360.year_fraction(market.today, row.payment_date());
+            reported_price += row.amount() / 0.031f64.mul_add(years, 1.0);
+        }
+        assert_eq!((fixed_coupons, floating_coupons), (2, 4));
+        assert!((reported_price - results.price().ok_or("swap price")?).abs() < 1e-8);
+        Ok(())
     }
 
     #[test]
-    fn test_fair_rate_clp_swap_with_usd_csa() {
-        // CLP ICP swap with USD CSA collateral.
-        // The fixed leg (CLP) is discounted via Collateral(CLP, USD), and
-        // floating leg forwards are projected from ICP.  The fair rate
-        // should still be close to the flat ICP rate and re-pricing at par
-        // should produce ~zero NPV.
+    fn sofr_swap_reprices_at_par_with_the_solved_fixed_coupon() -> crate::TestResult {
+        let market = flat_market(&[(MarketIndex::SOFR, "SOFR_flat", 0.04)], None);
+        let maturity = Date::new(2026, 1, 1);
+        let pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
+        let original = receive_fixed(Currency::USD, maturity, 0.03)?;
+        let quote = pricer.evaluate(&original, &[Request::FairRate(0)], &market)?;
+        let par_coupon = quote.fair_rate().ok_or("par fixed rate")?;
+        assert!((par_coupon - 0.04).abs() < 0.005);
+        let at_par = receive_fixed(Currency::USD, maturity, par_coupon)?;
+        let result = pricer.evaluate(&at_par, &[Request::Value], &market)?;
+        assert!(result.price().ok_or("USD value")?.abs() < 1e-6);
+        Ok(())
+    }
 
-        struct CsaFairRateProvider {
-            evaluation_date: Date,
-            market_data: MarketData,
-        }
-
-        impl MarketDataProvider for CsaFairRateProvider {
-            /// Returns the prepared market data used by this test provider.
-            fn handle_request(&self, _request: &MarketDataRequest) -> Result<MarketData> {
-                let mut md = MarketData::new(
-                    self.market_data.fixings().clone(),
-                    self.market_data.constructed_elements().clone(),
-                );
-                if let Some(store) = self.market_data.fx_store() {
-                    md = md.with_fx_store(store.clone());
-                }
-                Ok(md)
-            }
-
-            /// Returns the reference date of the test market.
-            fn evaluation_date(&self) -> Date {
-                self.evaluation_date
-            }
-        }
-
-        let start_date = Date::new(2024, 1, 1);
-        let maturity_date = Date::new(2026, 1, 1); // 2Y
-        let notional = 1_000_000_000.0; // 1bn CLP
-        let icp_rate = 0.06;
-        let collateral_rate = 0.05; // USD-collateralised CLP discount
-        let fx_clp_usd = 0.001; // 1 CLP = 0.001 USD (i.e. 1000 CLP/USD)
-
-        let rate_definition = RateDefinition::new(
-            DayCounter::Actual360,
-            Compounding::Simple,
-            Frequency::Annual,
+    #[test]
+    fn clp_swap_reprices_at_par_under_usd_collateral() -> crate::TestResult {
+        let market = flat_market(
+            &[
+                (MarketIndex::ICP, "ICP_flat", 0.06),
+                (
+                    MarketIndex::Collateral(Currency::CLP, Currency::USD),
+                    "CLP_USD",
+                    0.05,
+                ),
+            ],
+            Some((Currency::CLP, Currency::USD, 0.001)),
         );
-
-        // Build CLP ICP swap with an off-market fixed rate.
-        let swap = MakeSwap::<Recorded>::default()
-            .with_identifier("CLP_ICP_FAIR_RATE".to_string())
-            .with_start_date(start_date)
-            .with_maturity_date(maturity_date)
-            .with_fixed_rate(0.04) // intentionally off-market
-            .with_notional(notional)
-            .with_rate_definition(rate_definition)
-            .with_currency(Currency::CLP)
-            .with_market_index(MarketIndex::ICP)
-            .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Semiannual)
-            .build()
-            .expect("Failed to build CLP swap");
-
-        let trade = SwapTrade::new(swap, start_date, notional, Side::LongReceive);
-
-        // ICP curve (CLP forward projection).
-        let icp_curve = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(icp_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("ICP_flat".to_string());
-
-        // Collateral(CLP, USD): CLP discount under USD CSA.
-        let collateral_curve = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(collateral_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("Collateral_CLP_USD_flat".to_string());
-
-        let mut constructed_elements = ConstructedElementStore::default();
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::ICP,
-            DiscountCurveElement::new(MarketIndex::ICP, Rc::new(RefCell::new(icp_curve))),
-        );
-        constructed_elements.discount_curves_mut().insert(
-            MarketIndex::Collateral(Currency::CLP, Currency::USD),
-            DiscountCurveElement::new(
-                MarketIndex::Collateral(Currency::CLP, Currency::USD),
-                Rc::new(RefCell::new(collateral_curve)),
-            ),
-        );
-
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(fx_clp_usd));
-
-        let market_data =
-            MarketData::new(HashMap::new(), constructed_elements).with_fx_store(fx_store);
-        let provider = CsaFairRateProvider {
-            evaluation_date: start_date,
-            market_data,
-        };
-
-        // Evaluate fair rate with USD CSA policy.
+        let maturity = Date::new(2026, 1, 1);
         let mut pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::SOFR,
             Currency::USD,
         )));
-        let results = pricer
-            .evaluate(&trade, &[Request::FairRate(0)], &provider)
-            .expect("CLP fair rate evaluation failed");
 
-        let fair_rate = results.fair_rate().expect("Missing fair rate");
-        println!(
-            "CLP fair rate (USD CSA) = {fair_rate:.8}, ICP flat = {icp_rate}, collateral flat = {collateral_rate}"
-        );
+        let original = receive_fixed(Currency::CLP, maturity, 0.04)?;
+        let quote = pricer.evaluate(&original, &[Request::FairRate(0)], &market)?;
+        let par_coupon = quote.fair_rate().ok_or("par CLP coupon")?;
+        assert!((0.0..0.15).contains(&par_coupon));
+        let at_par = receive_fixed(Currency::CLP, maturity, par_coupon)?;
+        let result = pricer.evaluate(&at_par, &[Request::Value], &market)?;
+        assert!(result.price().ok_or("USD value")?.abs() < 1e-6);
+        Ok(())
+    }
 
-        // Fair rate should differ from the ICP flat rate because discounting
-        // uses a different curve (collateral), but should still be reasonable.
-        assert!(
-            fair_rate > 0.0 && fair_rate < 0.15,
-            "Fair rate {fair_rate:.6} should be positive and reasonable"
-        );
-
-        // Re-price at the fair rate: NPV should be ~zero.
-        let swap_at_par = MakeSwap::<Recorded>::default()
-            .with_identifier("CLP_ICP_REPRICE".to_string())
-            .with_start_date(start_date)
-            .with_maturity_date(maturity_date)
-            .with_fixed_rate(fair_rate)
-            .with_notional(notional)
-            .with_rate_definition(rate_definition)
-            .with_currency(Currency::CLP)
-            .with_market_index(MarketIndex::ICP)
+    fn eur_usd_swap(today: Date) -> Result<FixFloatCrossCurrencySwapTrade<Recorded>> {
+        let eur_notional = 100_000.0;
+        let usd_notional = 108_700.0;
+        let swap = MakeFixFloatCrossCurrencySwap::<Recorded>::default()
+            .with_identifier("EUR-USD".into())
+            .with_start_date(today)
+            .with_maturity_date(Date::new(2025, 1, 1))
+            .with_domestic_notional(eur_notional)
+            .with_foreign_notional(usd_notional)
+            .with_fixed_rate(0.025)
+            .with_spread(0.01)
+            .with_rate_definition(RateDefinition::default())
+            .with_domestic_currency(Currency::EUR)
+            .with_foreign_currency(Currency::USD)
+            .with_floating_index(MarketIndex::SOFR)
             .with_side(Side::LongReceive)
-            .with_fixed_leg_frequency(Frequency::Semiannual)
-            .with_floating_leg_frequency(Frequency::Semiannual)
-            .build()
-            .expect("Failed to build CLP par swap");
+            .with_domestic_leg_frequency(Frequency::Semiannual)
+            .with_foreign_leg_frequency(Frequency::Quarterly)
+            .build()?;
+        Ok(FixFloatCrossCurrencySwapTrade::new(
+            swap,
+            today,
+            eur_notional,
+            usd_notional,
+            Side::LongReceive,
+        ))
+    }
 
-        let par_trade = SwapTrade::new(swap_at_par, start_date, notional, Side::LongReceive);
-
-        // Rebuild market data.
-        let icp_curve2 = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(icp_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("ICP_flat".to_string());
-
-        let collateral_curve2 = FlatForwardTermStructure::new(
-            start_date,
-            Recorded::from(collateral_rate),
-            RateDefinition::default(),
-        )
-        .with_pillar_label("Collateral_CLP_USD_flat".to_string());
-
-        let mut constructed_elements2 = ConstructedElementStore::default();
-        constructed_elements2.discount_curves_mut().insert(
-            MarketIndex::ICP,
-            DiscountCurveElement::new(MarketIndex::ICP, Rc::new(RefCell::new(icp_curve2))),
-        );
-        constructed_elements2.discount_curves_mut().insert(
-            MarketIndex::Collateral(Currency::CLP, Currency::USD),
-            DiscountCurveElement::new(
-                MarketIndex::Collateral(Currency::CLP, Currency::USD),
-                Rc::new(RefCell::new(collateral_curve2)),
-            ),
-        );
-
-        let mut fx_store2 = FxStore::new();
-        fx_store2.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(fx_clp_usd));
-
-        let market_data2 =
-            MarketData::new(HashMap::new(), constructed_elements2).with_fx_store(fx_store2);
-        let provider2 = CsaFairRateProvider {
-            evaluation_date: start_date,
-            market_data: market_data2,
+    #[test]
+    fn eur_collateral_keeps_projection_discount_and_spot_risk_separate() -> crate::TestResult {
+        let mut pricer = DiscountedCashflowPricer::<
+            FixFloatCrossCurrencySwap<Recorded>,
+            FixFloatCrossCurrencySwapTrade<Recorded>,
+        >::new();
+        pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
+            MarketIndex::ESTR,
+            Currency::EUR,
+        )));
+        let price = |[sofr, estr, usd_discount, eur_per_usd]: [f64; 4], requests: &[Request]| {
+            let market = flat_market(
+                &[
+                    (MarketIndex::SOFR, "SOFR", sofr),
+                    (MarketIndex::ESTR, "ESTR", estr),
+                    (
+                        MarketIndex::Collateral(Currency::USD, Currency::EUR),
+                        "USD_under_EUR",
+                        usd_discount,
+                    ),
+                ],
+                Some((Currency::USD, Currency::EUR, eur_per_usd)),
+            );
+            pricer.evaluate(&eur_usd_swap(market.today)?, requests, &market)
         };
-
-        let results2 = pricer
-            .evaluate(&par_trade, &[Request::Value], &provider2)
-            .expect("Re-pricing CLP swap at fair rate failed");
-
-        let pv_at_par = results2.price().expect("Missing price");
-        assert!(
-            pv_at_par.abs() < 1.0,
-            "PV at fair rate should be near zero, got {pv_at_par:.4}"
-        );
-        println!("CLP PV at fair rate = {pv_at_par:.8}");
+        let inputs = [0.03, 0.02, 0.025, 0.92];
+        let result = price(inputs, &[Request::Value, Request::Sensitivities])?;
+        assert!(result.price().ok_or("EUR value")?.is_finite());
+        let risk = result.sensitivities().ok_or("market sensitivities")?;
+        for (index, label) in ["SOFR", "ESTR", "USD_under_EUR", "USD/EUR"]
+            .iter()
+            .enumerate()
+        {
+            let bump = 1e-6;
+            let shifted_value = |shift| -> Result<f64> {
+                let mut shifted = inputs;
+                shifted[index] += shift;
+                price(shifted, &[Request::Value])?
+                    .price()
+                    .ok_or_else(|| QSError::ValueNotSetErr(format!("Bumped value for {label}")))
+            };
+            let central = (shifted_value(bump)? - shifted_value(-bump)?) / (2.0 * bump);
+            let position = risk
+                .instrument_keys()
+                .iter()
+                .position(|key| key == label)
+                .ok_or_else(|| format!("Missing sensitivity to {label}"))?;
+            let derivative = risk.exposure()[position];
+            assert!(central.abs() > 1e-6, "missing response to {label}");
+            assert!(
+                (central - derivative).abs() < 1e-3,
+                "{label}: {central} vs {derivative}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1751,7 +1205,7 @@ mod tests {
 mod reporting_tests {
     use crate::{
         core::{
-            evaluator::Evaluator, marketdatahandling::fxrequest::FxRequest, pricer::ErasedPricer,
+            evaluator::Evaluator, marketdatahandling::fxrequest::FXRequest, pricer::ErasedPricer,
         },
         prelude::*,
         utils::errors::{QSError, Result},
@@ -1759,7 +1213,7 @@ mod reporting_tests {
     use std::{any::TypeId, cell::RefCell, collections::HashMap, rc::Rc};
 
     /// Builds an ESTR deposit market with the selected base currency and original FX observations.
-    fn context(base: Currency, fx: FxStore) -> PricingContext {
+    fn context(base: Currency, fx: FXStore) -> PricingContext {
         let date = Date::new(2026, 2, 24);
         let curve = FlatForwardTermStructure::new(
             date,
@@ -1838,8 +1292,76 @@ mod reporting_tests {
     }
 
     #[test]
+    fn fee_and_unsupported_payoff_have_consistent_value_and_report_semantics() -> crate::TestResult
+    {
+        use crate::instruments::cashflows::{
+            optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
+        };
+        let market = context(Currency::EUR, FXStore::new());
+        let today = market.evaluation_date();
+        let maturity = Date::new(2027, 2, 24);
+        let make_trade = |payment, linear| {
+            let leg = Leg::new(
+                0,
+                vec![payment],
+                Currency::EUR,
+                Some(MarketIndex::ESTR),
+                None,
+                None,
+                None,
+                Side::ShortPay,
+                linear,
+                AssetClass::FixedIncome,
+                today,
+                maturity,
+            );
+            let instrument = FixedRateDeposit::new(
+                "deposit-fee".into(),
+                1.0,
+                leg,
+                Some(MarketIndex::ESTR),
+                today,
+                maturity,
+                Currency::EUR,
+            );
+            FixedRateDepositTrade::new(instrument, today, 1.0, Side::ShortPay)
+        };
+        let fee = make_trade(
+            CashflowType::ConstantAmount(SimpleCashflow::new(25.0, maturity)),
+            true,
+        );
+        let requests = [
+            Request::Value,
+            Request::Cashflows(false),
+            Request::Sensitivities,
+        ];
+        let result = pricer().evaluate(&fee, &requests, &market)?;
+        let discounted_payment = 25.0 * (-0.03_f64).exp();
+        assert!((result.price().ok_or("missing price")? + discounted_payment).abs() < 1e-10);
+        let report = result.cashflows().ok_or("missing cashflows")?;
+        assert_eq!(report.cashflow_types(), &[CashflowKind::ConstantAmount]);
+        assert_eq!(report.amounts(), &[-25.0]);
+
+        let unsupported = make_trade(
+            CashflowType::OptionEmbeddedCashflow(OptionEmbeddedCashflow::new(
+                PayoffOps::Index,
+                MarketIndex::ESTR,
+                Recorded::from(1.0),
+            )),
+            false,
+        );
+        for request in requests {
+            assert!(matches!(
+                pricer().evaluate(&unsupported, &[request], &market),
+                Err(QSError::NotImplementedErr(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_deposit_sensitivity_requests_do_not_accumulate_adjoints() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let trade = trade()?;
         let pricer = pricer();
         let single = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
@@ -1884,13 +1406,13 @@ mod reporting_tests {
 
     #[test]
     fn seasoned_deposit_value_and_risk_exclude_the_settled_advance() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let start = Date::new(2020, 2, 24);
         let maturity = Date::new(2027, 2, 24);
         let remaining = DayCounter::Actual365.year_fraction(context.evaluation_date(), maturity);
         let accrual = DayCounter::Actual365.year_fraction(start, maturity);
-        let expected = 100_000.0 * (1.0 + 0.04 * accrual) * (-0.03 * remaining).exp();
-        for side in [Side::LongReceive, Side::PayShort] {
+        let expected = 100_000.0 * 0.04f64.mul_add(accrual, 1.0) * (-0.03 * remaining).exp();
+        for side in [Side::LongReceive, Side::ShortPay] {
             let trade = dated_trade(start, maturity, side)?;
             for future_only in [true, false] {
                 let result = pricer().evaluate(
@@ -1905,22 +1427,29 @@ mod reporting_tests {
                 let value = result
                     .price()
                     .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?;
-                assert!((value - side.sign() * expected).abs() < 1e-8);
-                assert!((sensitivity(&result, "ESTR_ZERO")? + remaining * value).abs() < 1e-6);
+                assert!(f64::mul_add(side.sign(), -expected, value).abs() < 1e-8);
+                assert!(
+                    remaining
+                        .mul_add(value, sensitivity(&result, "ESTR_ZERO")?)
+                        .abs()
+                        < 1e-6
+                );
                 let cashflows = result
                     .cashflows()
                     .ok_or_else(|| QSError::ValueNotSetErr("Cashflows".into()))?;
                 assert_eq!(
                     cashflows
                         .rows()
-                        .any(|row| *row.kind == CashflowKind::Disbursement),
+                        .any(|row| *row.kind() == CashflowKind::Disbursement),
                     !future_only
                 );
             }
             let risk_only = pricer().evaluate(&trade, &[Request::Sensitivities], &context)?;
             assert!(risk_only.price().is_none());
             assert!(
-                (sensitivity(&risk_only, "ESTR_ZERO")? + remaining * side.sign() * expected).abs()
+                (remaining * side.sign())
+                    .mul_add(expected, sensitivity(&risk_only, "ESTR_ZERO")?)
+                    .abs()
                     < 1e-6
             );
         }
@@ -1929,7 +1458,7 @@ mod reporting_tests {
 
     #[test]
     fn deposit_value_and_risk_retain_same_day_and_future_advances() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let evaluation = context.evaluation_date();
         let maturity = Date::new(2027, 2, 24);
         for start in [evaluation, Date::new(2026, 3, 24)] {
@@ -1940,9 +1469,9 @@ mod reporting_tests {
             let end_time = DayCounter::Actual365.year_fraction(evaluation, maturity);
             let accrual = DayCounter::Actual365.year_fraction(start, maturity);
             let advance = 100_000.0 * (-0.03 * start_time).exp();
-            let receipt = 100_000.0 * (1.0 + 0.04 * accrual) * (-0.03 * end_time).exp();
+            let receipt = 100_000.0 * 0.04f64.mul_add(accrual, 1.0) * (-0.03 * end_time).exp();
             let expected_value = receipt - advance;
-            let expected_risk = start_time * advance - end_time * receipt;
+            let expected_risk = end_time.mul_add(-receipt, start_time * advance);
             let actual_value = result
                 .price()
                 .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?;
@@ -1954,7 +1483,7 @@ mod reporting_tests {
 
     #[test]
     fn settled_deposit_has_zero_value_and_risk_but_same_day_receipts_remain() -> Result<()> {
-        let context = context(Currency::EUR, FxStore::new());
+        let context = context(Currency::EUR, FXStore::new());
         let start = Date::new(2020, 2, 24);
         for maturity in [Date::new(2026, 2, 23), context.evaluation_date()] {
             let trade = dated_trade(start, maturity, Side::LongReceive)?;
@@ -1963,7 +1492,8 @@ mod reporting_tests {
             let expected = if maturity < context.evaluation_date() {
                 0.0
             } else {
-                100_000.0 * (1.0 + 0.04 * DayCounter::Actual365.year_fraction(start, maturity))
+                100_000.0
+                    * 0.04f64.mul_add(DayCounter::Actual365.year_fraction(start, maturity), 1.0)
             };
             let value = result
                 .price()
@@ -1975,9 +1505,9 @@ mod reporting_tests {
     }
 
     #[test]
-    fn seasoned_deposit_accrual_and_cashflows_do_not_discount_the_historical_advance() -> Result<()>
-    {
-        let context = context(Currency::EUR, FxStore::new());
+    fn seasoned_deposit_accrual_and_cashflows_do_not_discount_the_historical_advance(
+    ) -> crate::TestResult {
+        let context = context(Currency::EUR, FXStore::new());
         let instrument = MakeFixedRateDeposit::<Recorded>::default()
             .with_identifier("SEASONED".into())
             .with_start_date(Date::new(2025, 12, 1))
@@ -2002,7 +1532,9 @@ mod reporting_tests {
         for requests in [vec![request], vec![Request::Cashflows(true), request]] {
             let result = pricer().evaluate(&trade, &requests, &context)?;
             let expected = 1_000.0 * 0.06 * 31.0 / 365.0;
-            assert!((result.accrued_amount().unwrap() - expected).abs() < 1e-12);
+            assert!(
+                (result.accrued_amount().ok_or("missing accrued amount")? - expected).abs() < 1e-12
+            );
             assert!(result.price().is_none());
             assert_eq!(result.cashflows().is_some(), requests.len() == 2);
         }
@@ -2010,10 +1542,11 @@ mod reporting_tests {
     }
 
     #[test]
-    fn floating_accrual_uses_the_index_day_count_instead_of_the_curve_day_count() -> Result<()> {
+    fn floating_accrual_uses_the_index_day_count_instead_of_the_curve_day_count(
+    ) -> crate::TestResult {
         let start = Date::new(2026, 3, 1);
         let mut context =
-            context(Currency::EUR, FxStore::new()).with_quote_store(QuoteStore::new(start));
+            context(Currency::EUR, FXStore::new()).with_quote_store(QuoteStore::new(start));
         let curve = FlatForwardTermStructure::new(
             start,
             Recorded::new(0.03),
@@ -2052,13 +1585,15 @@ mod reporting_tests {
         )?;
         let fixing = (0.03_f64 * 92.0 / 365.0).exp_m1() / (92.0 / 360.0);
         let expected = 1_000.0 * (fixing + 0.01) * 31.0 / 360.0;
-        assert!((result.accrued_amount().unwrap() - expected).abs() < 1e-10);
+        assert!(
+            (result.accrued_amount().ok_or("missing accrued amount")? - expected).abs() < 1e-10
+        );
         Ok(())
     }
 
     #[test]
-    fn context_controls_reporting_without_a_discount_policy() -> Result<()> {
-        let mut fx = FxStore::new();
+    fn context_controls_reporting_without_a_discount_policy() -> crate::TestResult {
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.1));
         let context = context(Currency::EUR, fx);
         let trade = trade()?;
@@ -2074,20 +1609,29 @@ mod reporting_tests {
         let local = pricer.evaluate(&trade, &requests, &context)?;
         let context = context.with_base_currency(Currency::USD);
         let converted = pricer.evaluate(&trade, &requests, &context)?;
-        let local_pv = local.price().unwrap();
-        assert!((converted.price().unwrap() - 1.1 * local_pv).abs() < 1e-8);
+        let local_pv = local.price().ok_or("missing price")?;
+        let expected_usd = 1.1 * local_pv;
+        assert!((converted.price().ok_or("missing price")? - expected_usd).abs() < 1e-8);
         assert!((sensitivity(&converted, "EUR/USD")? - local_pv).abs() < 1e-8);
         assert!(
-            (sensitivity(&converted, "ESTR_ZERO")? - 1.1 * sensitivity(&local, "ESTR_ZERO")?).abs()
+            1.1f64
+                .mul_add(
+                    -sensitivity(&local, "ESTR_ZERO")?,
+                    sensitivity(&converted, "ESTR_ZERO")?
+                )
+                .abs()
                 < 1e-8
         );
         assert_eq!(
-            converted.cashflows().unwrap().currencies(),
-            local.cashflows().unwrap().currencies()
+            converted
+                .cashflows()
+                .ok_or("missing cashflows")?
+                .currencies(),
+            local.cashflows().ok_or("missing cashflows")?.currencies()
         );
         assert_eq!(
-            converted.cashflows().unwrap().amounts(),
-            local.cashflows().unwrap().amounts()
+            converted.cashflows().ok_or("missing cashflows")?.amounts(),
+            local.cashflows().ok_or("missing cashflows")?.amounts()
         );
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::ESTR,
@@ -2101,7 +1645,7 @@ mod reporting_tests {
 
     #[test]
     fn direct_rust_pricer_and_evaluator_convert_pv_curve_risk_and_fx_risk() -> Result<()> {
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.1));
         let context = context(Currency::USD, fx);
         let trade = trade()?;
@@ -2112,18 +1656,27 @@ mod reporting_tests {
             Request::Cashflows(true),
         ];
         let result = pricer.evaluate(&trade, &requests, &context)?;
-        let local = -100_000.0 + 104_000.0 * (-0.03_f64).exp();
+        let local = 104_000.0f64.mul_add((-0.03_f64).exp(), -100_000.0);
         assert!(
-            (result
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    result
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
         assert!((sensitivity(&result, "EUR/USD")? - local).abs() < 1e-8);
         assert!(
-            (sensitivity(&result, "ESTR_ZERO")? + 1.1 * 104_000.0 * (-0.03_f64).exp()).abs() < 1e-7
+            f64::mul_add(
+                1.1 * 104_000.0,
+                (-0.03_f64).exp(),
+                sensitivity(&result, "ESTR_ZERO")?
+            )
+            .abs()
+                < 1e-7
         );
         assert!(result
             .cashflows()
@@ -2134,7 +1687,7 @@ mod reporting_tests {
         let risk_only = pricer.evaluate(&trade, &[Request::Sensitivities], &context)?;
         assert!(risk_only.price().is_none());
         assert!((sensitivity(&risk_only, "EUR/USD")? - local).abs() < 1e-8);
-        let domestic = self::context(Currency::EUR, FxStore::new());
+        let domestic = self::context(Currency::EUR, FXStore::new());
         let local_fair = self::pricer()
             .evaluate(&trade, &[Request::FairRate(0)], &domestic)?
             .fair_rate();
@@ -2152,10 +1705,13 @@ mod reporting_tests {
         let total =
             PortfolioPricer::new(self::pricer()).evaluate(&portfolio, &requests, &context)?;
         assert!(
-            (total
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 2.2 * local)
+            2.2f64
+                .mul_add(
+                    -local,
+                    total
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
@@ -2165,10 +1721,13 @@ mod reporting_tests {
         )]));
         let erased = evaluator.evaluate(&trade, &requests, &context)?;
         assert!(
-            (erased
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    erased
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
@@ -2179,8 +1738,8 @@ mod reporting_tests {
     fn native_conversion_uses_inverse_and_original_triangulated_spot_pillars() -> Result<()> {
         let trade = trade()?;
         let pricer = pricer();
-        let local = -100_000.0 + 104_000.0 * (-0.03_f64).exp();
-        let mut inverse = FxStore::new();
+        let local = 104_000.0f64.mul_add((-0.03_f64).exp(), -100_000.0);
+        let mut inverse = FXStore::new();
         inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(0.9));
         let result = pricer.evaluate(
             &trade,
@@ -2196,7 +1755,7 @@ mod reporting_tests {
                 < 1e-8
         );
         assert!((sensitivity(&result, "USD/EUR")? + local / 0.9_f64.powi(2)).abs() < 1e-8);
-        let mut triangulated = FxStore::new();
+        let mut triangulated = FXStore::new();
         triangulated.add_fx_rate(Currency::EUR, Currency::GBP, Recorded::new(0.8));
         triangulated.add_fx_rate(Currency::GBP, Currency::USD, Recorded::new(1.375));
         let result = pricer.evaluate(
@@ -2205,25 +1764,33 @@ mod reporting_tests {
             &context(Currency::USD, triangulated),
         )?;
         assert!(
-            (result
-                .price()
-                .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
-                - 1.1 * local)
+            1.1f64
+                .mul_add(
+                    -local,
+                    result
+                        .price()
+                        .ok_or_else(|| QSError::ValueNotSetErr("PV".into()))?
+                )
                 .abs()
                 < 1e-8
         );
-        assert!((sensitivity(&result, "EUR/GBP")? - local * 1.375).abs() < 1e-8);
-        assert!((sensitivity(&result, "GBP/USD")? - local * 0.8).abs() < 1e-8);
+        assert!(
+            local
+                .mul_add(-1.375, sensitivity(&result, "EUR/GBP")?)
+                .abs()
+                < 1e-8
+        );
+        assert!(local.mul_add(-0.8, sensitivity(&result, "GBP/USD")?).abs() < 1e-8);
         Ok(())
     }
 
     #[test]
     fn native_same_currency_needs_no_fx_and_missing_conversion_paths_fail() -> Result<()> {
         let trade = trade()?;
-        let domestic = context(Currency::EUR, FxStore::new());
+        let domestic = context(Currency::EUR, FXStore::new());
         let local = pricer().evaluate(&trade, &[Request::Value], &domestic)?;
         assert!(local.price().is_some());
-        let foreign = context(Currency::USD, FxStore::new());
+        let foreign = context(Currency::USD, FXStore::new());
         assert!(pricer()
             .evaluate(&trade, &[Request::Value], &foreign)
             .is_err());
@@ -2232,12 +1799,12 @@ mod reporting_tests {
 
     #[test]
     fn native_fx_requests_keep_original_spot_observation_labels() -> Result<()> {
-        let mut fx = FxStore::new();
+        let mut fx = FXStore::new();
         fx.add_fx_rate(Currency::EUR, Currency::GBP, Recorded::new(0.8));
         fx.add_fx_rate(Currency::GBP, Currency::USD, Recorded::new(1.375));
         let context = context(Currency::USD, fx);
         let data = context.handle_request(
-            &MarketDataRequest::default().with_fx_request(vec![FxRequest::single(Currency::EUR)]),
+            &MarketDataRequest::default().with_fx_request(vec![FXRequest::single(Currency::EUR)]),
         )?;
         assert_eq!(data.base_currency(), Some(Currency::USD));
         let fx = data
@@ -2261,12 +1828,8 @@ mod resolution_tests {
         prelude::*,
     };
 
-    #[test]
-    fn fixing_policy_applies_to_swap_cashflows_and_market_views() -> Result<()> {
+    fn swap_trade() -> Result<SwapTrade<Recorded>> {
         let start = reference();
-        let evaluation = Date::new(2026, 3, 10);
-        let base = market(start, 0.04, FixingStore::default())
-            .with_quote_store(QuoteStore::new(evaluation));
         let instrument = MakeSwap::<Recorded>::default()
             .with_identifier("swap".into())
             .with_start_date(start)
@@ -2278,7 +1841,105 @@ mod resolution_tests {
             .with_fixed_leg_frequency(Frequency::Annual)
             .with_floating_leg_frequency(Frequency::Annual)
             .build()?;
-        let trade = SwapTrade::new(instrument, start, 100_000.0, Side::LongReceive);
+        Ok(SwapTrade::new(
+            instrument,
+            start,
+            100_000.0,
+            Side::LongReceive,
+        ))
+    }
+
+    // The policy is queried during setup, then again between coupon resolution
+    // and reading the first amount. Synchronize only the latter phase.
+    struct SynchronizedDiscount(std::sync::Arc<std::sync::Barrier>);
+
+    impl DiscountPolicy for SynchronizedDiscount {
+        fn accept(&self, _leg: &dyn Discountable) -> Result<MarketIndex> {
+            if Recording::is_active() {
+                self.0.wait();
+            }
+            Ok(MarketIndex::ESTR)
+        }
+
+        fn discount_indices(&self) -> Vec<MarketIndex> {
+            vec![MarketIndex::ESTR]
+        }
+    }
+
+    fn price_swap(
+        trade: &SwapTrade<Recorded>,
+        projection_rate: f64,
+        barrier: std::sync::Arc<std::sync::Barrier>,
+    ) -> Result<EvaluationResults> {
+        let start = reference();
+        let context = market(start, projection_rate, FixingStore::default());
+        let mut pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
+        pricer.set_discount_policy(Box::new(SynchronizedDiscount(barrier)));
+        pricer.evaluate(
+            trade,
+            &[
+                Request::Value,
+                Request::Sensitivities,
+                Request::Cashflows(false),
+                Request::AccruedAmount(start, start + p("3M")?),
+            ],
+            &context,
+        )
+    }
+
+    #[test]
+    fn concurrent_swap_valuations_keep_projections_and_risk_local() -> crate::TestResult {
+        use std::sync::{Arc, Barrier};
+        let trade = swap_trade()?;
+        let rates = [0.02, 0.06];
+        let barrier = Arc::new(Barrier::new(2));
+        let concurrent = std::thread::scope(|scope| {
+            let workers = rates.map(|rate| {
+                let shared_trade = &trade;
+                let sync = Arc::clone(&barrier);
+                scope.spawn(move || price_swap(shared_trade, rate, sync))
+            });
+            workers.map(std::thread::ScopedJoinHandle::join)
+        });
+        let mut prices = Vec::new();
+        for (rate, actual) in rates.into_iter().zip(concurrent) {
+            let actual = actual.map_err(|_| "Swap valuation worker panicked")??;
+            let isolated = price_swap(&swap_trade()?, rate, Arc::new(Barrier::new(1)))?;
+            assert_eq!(actual.price(), isolated.price());
+            assert_eq!(actual.accrued_amount(), isolated.accrued_amount());
+            let actual_risk = actual.sensitivities().ok_or("risk")?;
+            let isolated_risk = isolated.sensitivities().ok_or("risk")?;
+            assert_ne!(actual_risk.exposure(), [0.0_f64; 0]);
+            assert_eq!(
+                actual_risk.instrument_keys(),
+                isolated_risk.instrument_keys()
+            );
+            assert_eq!(actual_risk.exposure(), isolated_risk.exposure());
+            assert_eq!(
+                actual.cashflows().ok_or("flows")?.fixing(),
+                isolated.cashflows().ok_or("flows")?.fixing()
+            );
+            prices.push(actual.price().ok_or("PV")?);
+        }
+        assert!((prices[0] - prices[1]).abs() > 1.0);
+        let mut floating_count = 0;
+        for flow in trade.legs().iter().flat_map(Leg::cashflows) {
+            if let CashflowType::FloatingRateCoupon(coupon) = flow {
+                floating_count += 1;
+                assert!(coupon.fixing().is_none());
+            }
+        }
+        assert!(floating_count > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fixing_policy_applies_to_swap_cashflows_and_market_views() -> Result<()> {
+        let start = reference();
+        let evaluation = Date::new(2026, 3, 10);
+        let base = market(start, 0.04, FixingStore::default())
+            .with_quote_store(QuoteStore::new(evaluation));
+        let trade = swap_trade()?;
         let mut pricer = DiscountedCashflowPricer::<Swap<Recorded>, SwapTrade<Recorded>>::new();
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
             MarketIndex::ESTR,

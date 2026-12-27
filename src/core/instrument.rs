@@ -7,8 +7,8 @@ pub enum AssetClass {
     InterestRate,
     /// Equity products (options, forwards, etc.).
     Equity,
-    /// Fx products (fx swaps, forwards, etc.).
-    Fx,
+    /// FX products (fx swaps, forwards, etc.).
+    FX,
     /// Credit derivatives (CDS, baskets, etc.).
     Credit,
     /// Other instruments not contained in the previous categories.

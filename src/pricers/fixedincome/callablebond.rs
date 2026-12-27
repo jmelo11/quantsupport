@@ -1,7 +1,6 @@
 //! Common model preparation for bond engines with issuer exercise.
-use super::bondevents::{bond_event_grid, BondEventGrid};
-use super::bondpricer::{contractual_market_request, BondValuation};
-use crate::instruments::fixedincome::bondterms::BondTerms;
+
+use super::bondpricer::BondState;
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{
@@ -12,12 +11,15 @@ use crate::{
         pricerconfiguration::{InstrumentType, PricerConfiguration, TimeGridConfiguration},
     },
     indices::marketindex::MarketIndex,
+    instruments::fixedincome::bondterms::BondTerms,
     models::hullwhite::parameters::HullWhiteParameters,
     utils::errors::{QSError, Result},
     volatility::modelcalibration::CalibrationSource,
 };
+
+/// Short-rate dynamics and time discretization for issuer exercise.
 pub struct CallableBondModel<T: Scalar> {
-    pub parameters: HullWhiteParameters<T>,
+    parameters: HullWhiteParameters<T>,
     time_grid: TimeGridConfiguration,
 }
 impl CallableBondModel<f64> {
@@ -30,18 +32,17 @@ impl CallableBondModel<f64> {
     }
 }
 impl<T: Scalar> CallableBondModel<T> {
-    /// Builds the cashflow and issuer-exercise grid used by the callable-bond engine.
-    pub fn events(&self, valuation: &BondValuation<'_, T>) -> Result<BondEventGrid<T>> {
-        bond_event_grid(
-            valuation.leg,
-            valuation.units,
-            valuation.calls,
-            valuation.cashflows,
-            valuation.reference_date,
-            self.time_grid,
-        )
+    /// Returns the mean reversion and calibrated volatility schedule.
+    pub const fn parameters(&self) -> &HullWhiteParameters<T> {
+        &self.parameters
+    }
+
+    /// Returns the time grid aligned to the model's calibration convention.
+    pub const fn time_grid(&self) -> TimeGridConfiguration {
+        self.time_grid
     }
 }
+
 /// Loads and validates the context pricer configuration for the bond family.
 pub fn pricer_configuration(
     instrument_type: InstrumentType,
@@ -74,7 +75,7 @@ pub fn prepare_callable_bond(
         QSError::NotFoundErr(format!("Bond pricing model not found for index {index}"))
     })?;
     let mut parameters = HullWhiteParameters::new(model)?;
-    let mut request = contractual_market_request(
+    let mut request = BondState::contractual_market_request(
         trade,
         Some(index),
         context.evaluation_date(),

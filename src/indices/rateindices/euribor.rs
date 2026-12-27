@@ -21,7 +21,7 @@ use super::macros::rate_index;
 
 rate_index! {
     /// Details for the EURIBOR 1-month rate index.
-    Euribor1mIndex {
+    EURIBOR1mIndex {
         market_index: EURIBOR1m,
         currency: EUR,
         calendar: Calendar::TARGET(TARGET::new()),
@@ -42,7 +42,7 @@ rate_index! {
 
 rate_index! {
     /// Details for the EURIBOR 3-month rate index.
-    Euribor3mIndex {
+    EURIBOR3mIndex {
         market_index: EURIBOR3m,
         currency: EUR,
         calendar: Calendar::TARGET(TARGET::new()),
@@ -63,7 +63,7 @@ rate_index! {
 
 rate_index! {
     /// Details for the EURIBOR 6-month rate index.
-    Euribor6mIndex {
+    EURIBOR6mIndex {
         market_index: EURIBOR6m,
         currency: EUR,
         calendar: Calendar::TARGET(TARGET::new()),
@@ -84,7 +84,7 @@ rate_index! {
 
 rate_index! {
     /// Details for the EURIBOR 12-month rate index.
-    Euribor12mIndex {
+    EURIBOR12mIndex {
         market_index: EURIBOR12m,
         currency: EUR,
         calendar: Calendar::TARGET(TARGET::new()),
@@ -105,7 +105,7 @@ rate_index! {
 
 rate_index! {
     /// Details for the EURIBOR 1-week rate index.
-    Euribor1wIndex {
+    EURIBOR1wIndex {
         market_index: EURIBOR1w,
         currency: EUR,
         calendar: Calendar::TARGET(TARGET::new()),

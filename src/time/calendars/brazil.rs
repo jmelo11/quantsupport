@@ -197,42 +197,13 @@ impl ImplCalendar for Brazil {
     }
 
     fn add_holiday(&mut self, date: Date) {
+        self.removed_holidays.remove(&date);
         self.added_holidays.insert(date);
     }
 
     fn remove_holiday(&mut self, date: Date) {
+        self.added_holidays.remove(&date);
         self.removed_holidays.insert(date);
-    }
-
-    fn holiday_list(&self, from: Date, to: Date, include_weekends: bool) -> Vec<Date> {
-        let mut holidays = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_business_day(d.base_date()) {
-                holidays.push(d);
-            }
-            d += 1;
-        }
-        if include_weekends {
-            holidays
-        } else {
-            holidays
-                .into_iter()
-                .filter(|d| !self.is_weekend(&d.weekday()))
-                .collect()
-        }
-    }
-
-    fn business_day_list(&self, from: Date, to: Date) -> Vec<Date> {
-        let mut business_days = vec![];
-        let mut d = from;
-        while d <= to {
-            if self.is_business_day(d.base_date()) {
-                business_days.push(d);
-            }
-            d += 1;
-        }
-        business_days
     }
 }
 
@@ -248,6 +219,24 @@ impl Default for Brazil {
 mod tests {
     use super::*;
     use crate::time::date::Date;
+
+    #[test]
+    fn new_year_closure_is_separate_from_weekend_and_business_days() {
+        let first = Date::new(2026, 1, 1);
+        let monday = Date::new(2026, 1, 5);
+        for market in [Market::Settlement, Market::Exchange] {
+            let calendar = Brazil::new(market);
+            assert_eq!(calendar.holiday_list(first, monday, false), [first]);
+            assert_eq!(
+                calendar.holiday_list(first, monday, true),
+                [first, first + 2, first + 3]
+            );
+            assert_eq!(
+                calendar.business_day_list(first, monday),
+                [first + 1, monday]
+            );
+        }
+    }
 
     #[test]
     fn test_brazil_settlement() {

@@ -270,7 +270,9 @@ impl NonLinearCoupon<Recorded> for OptionEmbeddedCoupon<Recorded> {
 }
 
 impl From<OptionEmbeddedCoupon<f64>> for OptionEmbeddedCoupon<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Records the optional fixing and the decimal spread added after
+    /// evaluating the payoff. The payoff, index, notional, accrual basis
+    /// and fixing, accrual and payment dates remain unchanged.
     fn from(value: OptionEmbeddedCoupon<f64>) -> Self {
         Self {
             notional: value.notional,
@@ -288,7 +290,9 @@ impl From<OptionEmbeddedCoupon<f64>> for OptionEmbeddedCoupon<Recorded> {
 }
 
 impl From<OptionEmbeddedCoupon<Recorded>> for OptionEmbeddedCoupon<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the optional fixing and spread without their derivatives.
+    /// The coupon still applies the payoff to the fixing before adding the
+    /// spread. The index, notional, day count and all contractual dates stay fixed.
     fn from(value: OptionEmbeddedCoupon<Recorded>) -> Self {
         Self {
             notional: value.notional,

@@ -14,7 +14,8 @@ use crate::{
         cashflowtype::{fixed_cashflow, floating_cashflow, CashflowType},
         leg::Leg,
     },
-    rates::{compounding::Compounding, interestrate::InterestRate},
+    instruments::fixedincome::loanrepaymentstructure::level_installment,
+    rates::interestrate::InterestRate,
     time::{
         calendar::Calendar,
         calendars::{nullcalendar::NullCalendar, traits::IsCalendar},
@@ -73,7 +74,7 @@ pub enum PaymentStructure {
 ///     .with_notional(100_000.0)
 ///     .with_rate(rate)
 ///     .with_rate_type(RateType::Fixed)
-///     .with_side(Side::PayShort)
+///     .with_side(Side::ShortPay)
 ///     .with_currency(Currency::USD)
 ///     .with_payment_frequency(Frequency::Semiannual)
 ///     .with_forward_index(MarketIndex::SOFR)
@@ -81,7 +82,8 @@ pub enum PaymentStructure {
 ///     .build()
 ///     .expect("failed to build leg");
 ///
-/// assert!(!leg.cashflows().is_empty());
+/// // Initial advance, two semiannual coupons and principal at maturity.
+/// assert_eq!(leg.cashflows().len(), 4);
 /// ```
 #[derive(Clone)]
 pub struct MakeLeg<T: Scalar> {
@@ -413,7 +415,9 @@ where
         self
     }
 
-    /// Sets the structure to equal payments.
+    /// Splits a fixed-rate leg into equal payments of principal plus interest.
+    /// Each coupon pays simple interest on the outstanding principal using
+    /// the rate's day-count convention. The final payment retires the balance.
     #[must_use]
     pub const fn equal_payments(mut self) -> Self {
         self.structure = Some(PaymentStructure::EqualPayments);
@@ -633,44 +637,30 @@ fn notionals_vector(n: usize, notional: f64, structure: PaymentStructure) -> Vec
     }
 }
 
-/// Closed-form solution for constant amortizing payment
-/// Payment = Notional / Annuity Factor where Annuity Factor = sum(1 / `compound_factor_i`) for each period
-fn calculate_equal_payment_redemptions<T>(
+/// Discounts each instalment back to the start of the leg, then splits
+/// the level payment into interest and principal on each payment date.
+fn calculate_equal_payment_redemptions<T: Scalar>(
     dates: &[Date],
     rate: InterestRate<T>,
     notional: f64,
-) -> Vec<f64>
-where
-    T: Scalar,
-{
-    let mut annuity_factor = 0.0;
-    for date_pair in dates.windows(2) {
-        let d1 = date_pair[0];
-        let d2 = date_pair[1];
-        let year_fraction = rate.day_counter().year_fraction(d1, d2);
-        let cf_f64 = compound_factor_from_yf_value(rate, year_fraction);
-        annuity_factor += 1.0 / cf_f64;
-    }
-
-    // Constant payment amount
-    let payment = notional / annuity_factor;
-
-    // Calculate principal redemptions for each period
-    let mut redemptions = Vec::new();
+) -> Result<Vec<f64>> {
+    // FixedRateCoupon pays simple interest on the outstanding balance.
+    // Use the same accrual fraction for both the payment and its interest component.
+    let coupon_rate = rate.rate().value();
+    let day_counter = rate.day_counter();
+    let period_rates = dates
+        .windows(2)
+        .map(|period| coupon_rate * day_counter.year_fraction(period[0], period[1]));
+    let payment = level_installment(notional, 0.0, period_rates.clone())?;
     let mut balance = notional;
-
-    for date_pair in dates.windows(2) {
-        let d1 = date_pair[0];
-        let d2 = date_pair[1];
-        let year_fraction = rate.day_counter().year_fraction(d1, d2);
-        let cf_f64 = compound_factor_from_yf_value(rate, year_fraction);
-        let interest = balance * (cf_f64 - 1.0);
+    let mut redemptions = Vec::with_capacity(period_rates.len());
+    for period_rate in period_rates {
+        let interest = balance * period_rate;
         let principal = payment - interest;
         balance -= principal;
         redemptions.push(principal);
     }
-
-    redemptions
+    Ok(redemptions)
 }
 
 impl<T: Scalar> MakeLeg<T> {
@@ -688,34 +678,6 @@ impl<T: Scalar> MakeLeg<T> {
         self.next_to_last_coupon_tenor = Some(tenor);
         self.next_to_last_coupon_date = None;
         self
-    }
-}
-
-/// Computes a numeric compound factor from a rate convention and supplied year fraction.
-fn compound_factor_from_yf_value<T>(rate: InterestRate<T>, year_fraction: f64) -> f64
-where
-    T: Scalar,
-{
-    let rate_value = rate.rate().value();
-    let f = f64::from(rate.frequency() as i32);
-    match rate.compounding() {
-        Compounding::Simple => rate_value.mul_add(year_fraction, 1.0),
-        Compounding::Compounded => (1.0 + rate_value / f).powf(f * year_fraction),
-        Compounding::Continuous => (rate_value * year_fraction).exp(),
-        Compounding::SimpleThenCompounded => {
-            if year_fraction <= 1.0 / f {
-                rate_value.mul_add(year_fraction, 1.0)
-            } else {
-                (1.0 + rate_value / f).powf(year_fraction * f)
-            }
-        }
-        Compounding::CompoundedThenSimple => {
-            if year_fraction > 1.0 / f {
-                rate_value.mul_add(year_fraction, 1.0)
-            } else {
-                (1.0 + rate_value / f).powf(year_fraction * f)
-            }
-        }
     }
 }
 
@@ -1075,7 +1037,7 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
                             .ok_or_else(|| QSError::ValueNotSetErr("Rate".into()))?;
 
                         let redemptions =
-                            calculate_equal_payment_redemptions(schedule.dates(), rate, notional);
+                            calculate_equal_payment_redemptions(schedule.dates(), rate, notional)?;
 
                         let mut notionals =
                             redemptions.iter().try_fold(vec![notional], |mut acc, x| {
@@ -1506,18 +1468,19 @@ mod tests {
             Some(0.01),
             Some(0.04),
         )?;
-        let shared = CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))
-            .for_period(
-                100.0,
-                start,
-                end,
-                end,
-                Some(RateDefinition::new(
-                    DayCounter::Actual365,
-                    Compounding::Simple,
-                    Frequency::Annual,
-                )),
-            )?;
+        let shared =
+            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))?
+                .for_period(
+                    100.0,
+                    start,
+                    end,
+                    end,
+                    Some(RateDefinition::new(
+                        DayCounter::Actual365,
+                        Compounding::Simple,
+                        Frequency::Annual,
+                    )),
+                )?;
         let (
             CashflowType::OptionEmbeddedCoupon(legacy),
             CashflowType::OptionEmbeddedCoupon(shared),
@@ -1543,9 +1506,10 @@ mod tests {
         Ok(())
     }
 
-    fn create_test_leg_builder() -> MakeLeg<Recorded> {
-        let start_date = Date::new(2024, 1, 1);
-        let end_date = Date::new(2025, 1, 1);
+    const PRINCIPAL_USD: f64 = 100_000.0;
+
+    /// A USD advance on 1 January 2024 at 5% simple interest, ACT/360.
+    fn fixed_leg() -> MakeLeg<Recorded> {
         let rate = InterestRate::from_rate_definition(
             Recorded::new(0.05),
             RateDefinition::new(
@@ -1554,119 +1518,188 @@ mod tests {
                 Frequency::Annual,
             ),
         );
-
         MakeLeg::<Recorded>::default()
-            .with_start_date(start_date)
-            .with_end_date(end_date)
-            .with_notional(100_000.0)
+            .with_start_date(Date::new(2024, 1, 1))
+            .with_end_date(Date::new(2025, 1, 1))
+            .with_notional(PRINCIPAL_USD)
             .with_rate(rate)
             .with_rate_type(RateType::Fixed)
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Annual)
-            .with_forward_index(MarketIndex::SOFR)
     }
 
-    #[test]
-    fn test_bullet_fixed_rate_leg() {
-        let leg_builder = create_test_leg_builder().bullet();
+    struct Payments {
+        interest: Vec<(Date, f64)>,
+        principal: Vec<(Date, f64)>,
+    }
 
-        let result = leg_builder.build();
-        if let Err(e) = &result {
-            panic!("Failed to build bullet leg: {}", e);
+    /// Check the initial advance separately from the borrower's repayments.
+    fn payments(leg: &Leg<Recorded>) -> Result<Payments> {
+        use crate::instruments::cashflows::cashflow::Cashflow;
+
+        let mut advances = Vec::new();
+        let mut interest = Vec::new();
+        let mut principal = Vec::new();
+        for cashflow in leg.cashflows() {
+            match cashflow {
+                CashflowType::Disbursement(advance) => {
+                    advances.push((advance.payment_date(), advance.amount()?));
+                }
+                CashflowType::Redemption(redemption) => {
+                    principal.push((redemption.payment_date(), redemption.amount()?));
+                }
+                CashflowType::FixedRateCoupon(coupon) => {
+                    interest.push((coupon.payment_date(), coupon.amount()?.value()));
+                }
+                _ => panic!("unexpected cashflow on a fixed-rate leg"),
+            }
         }
-
-        let leg = result.unwrap();
-        assert!(!leg.cashflows().is_empty(), "Leg should have cashflows");
+        assert_eq!(advances, [(Date::new(2024, 1, 1), PRINCIPAL_USD)]);
+        Ok(Payments {
+            interest,
+            principal,
+        })
     }
 
     #[test]
-    fn test_zero_coupon_leg() {
-        let leg_builder = create_test_leg_builder().zero();
-
-        let result = leg_builder.build();
-        assert!(result.is_ok(), "Failed to build zero coupon leg");
-
-        let leg = result.unwrap();
-        assert_eq!(
-            leg.cashflows().len(),
-            2,
-            "Zero coupon leg should have 2 cashflows (initial and final)"
-        );
+    fn fixed_bullet_pays_leap_year_interest_and_principal_at_maturity() -> Result<()> {
+        let leg = fixed_leg().bullet().build()?;
+        let flows = payments(&leg)?;
+        let maturity = Date::new(2025, 1, 1);
+        assert_eq!(flows.principal, [(maturity, PRINCIPAL_USD)]);
+        assert_eq!(flows.interest.len(), 1);
+        assert_eq!(flows.interest[0].0, maturity);
+        let expected = PRINCIPAL_USD * 0.05 * 366.0 / 360.0;
+        assert!((flows.interest[0].1 - expected).abs() < 1e-8);
+        Ok(())
     }
 
     #[test]
-    fn test_equal_redemptions_fixed_rate_leg() {
-        let leg_builder = create_test_leg_builder()
+    fn zero_coupon_returns_only_the_principal_at_maturity() -> Result<()> {
+        let leg = fixed_leg().zero().build()?;
+        let flows = payments(&leg)?;
+        assert_eq!(flows.interest, [] as [(Date, f64); 0]);
+        assert_eq!(flows.principal, [(Date::new(2025, 1, 1), PRINCIPAL_USD)]);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_redemptions_charge_interest_on_the_outstanding_balance() -> Result<()> {
+        let leg = fixed_leg()
             .equal_redemptions()
-            .with_payment_frequency(Frequency::Semiannual);
-
-        let result = leg_builder.build();
-        if let Err(e) = &result {
-            panic!("Failed to build equal redemptions leg: {}", e);
-        }
-
-        let leg = result.unwrap();
-        assert!(!leg.cashflows().is_empty(), "Leg should have cashflows");
+            .with_payment_frequency(Frequency::Semiannual)
+            .build()?;
+        let flows = payments(&leg)?;
+        let july = Date::new(2024, 7, 1);
+        let maturity = Date::new(2025, 1, 1);
+        assert_eq!(flows.principal, [(july, 50_000.0), (maturity, 50_000.0)]);
+        assert_eq!(flows.interest.len(), 2);
+        assert_eq!(flows.interest[0].0, july);
+        assert_eq!(flows.interest[1].0, maturity);
+        let first = PRINCIPAL_USD * 0.05 * 182.0 / 360.0;
+        let second = 50_000.0 * 0.05 * 184.0 / 360.0;
+        assert!((flows.interest[0].1 - first).abs() < 1e-8);
+        assert!((flows.interest[1].1 - second).abs() < 1e-8);
+        Ok(())
     }
 
     #[test]
-    fn test_equal_payments_fixed_rate_leg() {
-        let leg_builder = create_test_leg_builder()
+    fn equal_payments_amortize_the_full_principal_across_unequal_periods() -> Result<()> {
+        let leg = fixed_leg()
             .equal_payments()
-            .with_payment_frequency(Frequency::Annual);
-
-        let result = leg_builder.build();
-        if let Err(e) = &result {
-            panic!("Failed to build equal payments leg: {}", e);
-        }
-
-        let leg = result.unwrap();
-        assert!(!leg.cashflows().is_empty(), "Leg should have cashflows");
-    }
-
-    #[test]
-    fn test_missing_notional_error() {
-        let start_date = Date::new(2024, 1, 1);
-        let end_date = Date::new(2025, 1, 1);
-
-        let leg_builder = MakeLeg::<Recorded>::default()
-            .with_start_date(start_date)
-            .with_end_date(end_date)
-            .bullet()
-            .with_rate_type(RateType::Fixed)
-            .with_side(Side::PayShort)
-            .with_currency(Currency::USD)
-            .with_payment_frequency(Frequency::Annual);
-
-        let result = leg_builder.build();
-        assert!(result.is_err(), "Should fail when notional is not set");
-    }
-
-    #[test]
-    fn test_missing_rate_error_for_fixed_rate() {
-        let start_date = Date::new(2024, 1, 1);
-        let end_date = Date::new(2025, 1, 1);
-
-        let leg_builder = MakeLeg::<Recorded>::default()
-            .with_start_date(start_date)
-            .with_end_date(end_date)
-            .with_notional(100_000.0)
-            .bullet()
-            .with_rate_type(RateType::Fixed)
-            .with_side(Side::PayShort)
-            .with_currency(Currency::USD)
-            .with_payment_frequency(Frequency::Annual);
-
-        let result = leg_builder.build();
+            .with_payment_frequency(Frequency::Semiannual)
+            .build()?;
+        let flows = payments(&leg)?;
+        assert_eq!(flows.principal.len(), 2);
+        assert_eq!(flows.interest.len(), 2);
+        let repaid: f64 = flows.principal.iter().map(|(_, amount)| amount).sum();
         assert!(
-            result.is_err(),
-            "Should fail when rate is not set for fixed rate leg"
+            (repaid - PRINCIPAL_USD).abs() < 1e-8,
+            "principal repaid {repaid}"
         );
+
+        // With period rates r1 = 5% × 182/360 and r2 = 5% × 184/360,
+        // the two-period payment is principal × (1+r1) × (1+r2) / (2+r2).
+        // Each installment is USD 51,910.663132 before rounding to cents.
+        let expected = [
+            (Date::new(2024, 7, 1), 2_527.777_778, 49_382.885_354),
+            (Date::new(2025, 1, 1), 1_293.548_485, 50_617.114_646),
+        ];
+        for (index, (date, interest, principal)) in expected.into_iter().enumerate() {
+            let (coupon_date, coupon) = flows.interest[index];
+            let (repayment_date, repayment) = flows.principal[index];
+            assert_eq!(coupon_date, date);
+            assert_eq!(repayment_date, date);
+            assert!((coupon - interest).abs() < 1e-6);
+            assert!((repayment - principal).abs() < 1e-6);
+            assert!((coupon + repayment - 51_910.663_132).abs() < 1e-6);
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_other_structure_with_disbursements_and_redemptions() {
+    fn level_payments_use_the_same_simple_accrual_as_fixed_coupons() -> Result<()> {
+        // FixedRateCoupon pays the stated rate times the accrual fraction,
+        // even if the rate definition specifies compounding for discounting.
+        for compounding in [Compounding::Compounded, Compounding::Continuous] {
+            let rate = InterestRate::new(
+                Recorded::new(0.05),
+                compounding,
+                Frequency::Annual,
+                DayCounter::Actual365,
+            );
+            let leg = fixed_leg()
+                .with_rate(rate)
+                .equal_payments()
+                .with_payment_frequency(Frequency::Semiannual)
+                .build()?;
+            let flows = payments(&leg)?;
+            assert_eq!(flows.principal.len(), 2);
+            assert_eq!(flows.interest.len(), 2);
+            let first_payment = flows.interest[0].1 + flows.principal[0].1;
+            let last_payment = flows.interest[1].1 + flows.principal[1].1;
+            assert!(
+                (first_payment - last_payment).abs() < 1e-8,
+                "{compounding:?}: {first_payment} and {last_payment}"
+            );
+            assert!((flows.principal[0].1 + flows.principal[1].1 - PRINCIPAL_USD).abs() < 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_bullet_reports_the_specific_missing_input() -> Result<()> {
+        let builder = || {
+            MakeLeg::<Recorded>::default()
+                .with_start_date(Date::new(2024, 1, 1))
+                .with_end_date(Date::new(2025, 1, 1))
+                .bullet()
+                .with_rate_type(RateType::Fixed)
+                .with_side(Side::ShortPay)
+                .with_currency(Currency::USD)
+                .with_payment_frequency(Frequency::Annual)
+        };
+        let rate =
+            || InterestRate::from_rate_definition(Recorded::new(0.05), RateDefinition::default());
+
+        let missing_notional = builder().with_rate(rate()).build();
+        assert!(
+            matches!(missing_notional, Err(QSError::ValueNotSetErr(field)) if field == "Notional")
+        );
+        let missing_rate = builder().with_notional(100_000.0).build();
+        assert!(matches!(missing_rate, Err(QSError::ValueNotSetErr(field)) if field == "Rate"));
+
+        let leg = builder()
+            .with_notional(100_000.0)
+            .with_rate(rate())
+            .build()?;
+        assert_eq!(leg.cashflows().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_other_structure_with_disbursements_and_redemptions() -> crate::TestResult {
         let start_date = Date::new(2024, 1, 1);
         let end_date = Date::new(2025, 1, 1);
 
@@ -1681,18 +1714,19 @@ mod tests {
             .with_end_date(end_date)
             .with_notional(100_000.0)
             .other()
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_disbursements(disbursements)
             .with_redemptions(redemptions);
 
         let result = leg_builder.build();
         if let Err(e) = &result {
-            panic!("Failed to build other structure leg: {}", e);
+            panic!("Failed to build other structure leg: {e}");
         }
 
-        let leg = result.unwrap();
+        let leg = result?;
         assert!(!leg.cashflows().is_empty(), "Leg should have cashflows");
+        Ok(())
     }
 
     #[test]
@@ -1710,7 +1744,7 @@ mod tests {
             .with_start_date(start_date)
             .with_end_date(end_date)
             .other()
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_disbursements(disbursements)
             .with_redemptions(redemptions);

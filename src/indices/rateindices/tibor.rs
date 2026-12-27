@@ -21,7 +21,7 @@ use super::macros::rate_index;
 
 rate_index! {
     /// Details for the TIBOR 3-month rate index.
-    Tibor3mIndex {
+    TIBOR3mIndex {
         market_index: TIBOR3m,
         currency: JPY,
         calendar: Calendar::Japan(Japan::default()),
@@ -42,7 +42,7 @@ rate_index! {
 
 rate_index! {
     /// Details for the TIBOR 6-month rate index.
-    Tibor6mIndex {
+    TIBOR6mIndex {
         market_index: TIBOR6m,
         currency: JPY,
         calendar: Calendar::Japan(Japan::default()),

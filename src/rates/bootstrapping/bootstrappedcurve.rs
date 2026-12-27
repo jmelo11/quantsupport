@@ -6,7 +6,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     math::interpolation::interpolator::{Interpolate, Interpolator},
     rates::{
-        interestrate::{InterestRate, RateDefinition},
+        interestrate::RateDefinition,
         yieldtermstructure::{
             interestratestermstructure::InterestRatesTermStructure,
             zeroratetermstructure::ZeroRateTermStructure,
@@ -40,21 +40,28 @@ pub struct BootstrappedCurve {
 }
 
 impl BootstrappedCurve {
-    /// Borrows the exact interpolation of an independently cloned runtime curve.
-    pub(crate) fn from_runtime_curve(
+    /// Takes ownership of a read-only calibration curve and preserves its
+    /// interpolation. Only the reference date is stored in the local grid.
+    ///
+    /// # Errors
+    /// Returns an error when the calibration curve has no day-count convention.
+    pub fn from_runtime_curve(
         market_index: MarketIndex,
         curve: Box<dyn ADCurveElement>,
-    ) -> Self {
+    ) -> Result<Self> {
+        let day_counter = curve.day_counter().ok_or_else(|| {
+            QSError::ValueNotSetErr(format!("Day count for calibration curve {market_index}"))
+        })?;
         let mut result = Self::new(
             market_index,
             curve.reference_date(),
             vec![0.0],
             vec![1.0],
-            curve.day_counter().unwrap_or(DayCounter::Actual365),
+            day_counter,
             Interpolator::LogLinear,
         );
         result.source = Some(CurveSource::Runtime(Arc::from(curve)));
-        result
+        Ok(result)
     }
 
     /// Creates a new solved curve from raw data.
@@ -325,30 +332,21 @@ impl BootstrappedCurve {
             .ok_or_else(|| QSError::InvalidValueErr("Output discount factors not set".into()))
     }
 
-    /// Computes the forward rate between two dates.
+    /// Computes the forward rate using the contract's day count and compounding.
     ///
     /// # Errors
-    /// Returns an error if the discount factor for either date cannot be computed or if the year fraction between the dates is invalid for the given rate definition.    
+    /// Propagates discount factor errors and invalid rate conversion inputs.
     pub fn forward_rate(
         &self,
         start_date: Date,
         end_date: Date,
         rate_definition: RateDefinition,
     ) -> Result<f64> {
-        let discount_factor_to_start = self.discount_factor(start_date)?;
-        let discount_factor_to_end = self.discount_factor(end_date)?;
-        let comp_factor = discount_factor_to_start / discount_factor_to_end;
-        let day_counter = rate_definition.day_counter();
-        let tenor = day_counter.year_fraction(start_date, end_date);
-
-        Ok(InterestRate::<f64>::implied_rate(
-            comp_factor,
-            day_counter,
-            rate_definition.compounding(),
-            rate_definition.frequency(),
-            tenor,
-        )?
-        .rate())
+        let factor = self.discount_factor(start_date)? / self.discount_factor(end_date)?;
+        let years = rate_definition
+            .day_counter()
+            .year_fraction(start_date, end_date);
+        rate_definition.rate_from_factor(factor, years)
     }
 }
 
@@ -358,7 +356,7 @@ mod tests {
     use crate::{rates::compounding::Compounding, time::enums::Frequency};
 
     #[test]
-    fn forward_rate_uses_coupon_day_count() {
+    fn forward_rate_uses_coupon_day_count() -> crate::TestResult {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2027, 1, 2);
         for curve_day_counter in [DayCounter::Actual360, DayCounter::Actual365] {
@@ -375,9 +373,10 @@ mod tests {
                 Compounding::Simple,
                 Frequency::Annual,
             );
-            let rate = curve.forward_rate(start, end, definition).unwrap();
+            let rate = curve.forward_rate(start, end, definition)?;
             let growth = rate * definition.day_counter().year_fraction(start, end);
             assert!((growth - (1.0 / 0.95 - 1.0)).abs() < 1e-14);
         }
+        Ok(())
     }
 }

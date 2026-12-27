@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     indices::marketindex::MarketIndex,
     quotes::{quote::QuoteDetails, scenario::Scenario},
-    time::{date::Date, datetime::DateTime, period::Period},
+    time::{date::Date, datetime::DateTime, daycounter::DayCounter, period::Period},
     utils::errors::{QSError, Result},
 };
 
@@ -26,8 +26,9 @@ pub enum VolatilityRoll {
     #[default]
     ConstantTenor,
     /// Subtract elapsed total variance at the same smile coordinate.
-    /// This is a deterministic scenario convention, not a conditional smile model.
-    ForwardVariance,
+    /// The day count measures both option expiries and the remaining time
+    /// over which the forward volatility is annualized.
+    ForwardVariance(DayCounter),
 }
 
 /// Treatment of observations becoming historical before the horizon.
@@ -283,13 +284,51 @@ impl ForwardMarketConfiguration {
 /// Origin and assumptions of generated market observations.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketAdvancementDetails {
-    /// Evaluation date of the source market.
-    pub source_date: Date,
-    /// Source observation instant, when known; this is not a horizon observation.
-    pub source_timestamp: Option<DateTime>,
-    /// Source quote shocks, when advancement started from a market view.
+    source_date: Date,
+    source_timestamp: Option<DateTime>,
     #[serde(default)]
-    pub source_scenario: Option<Scenario>,
+    source_scenario: Option<Scenario>,
+    configuration: ForwardMarketConfiguration,
+}
+
+impl MarketAdvancementDetails {
+    /// Records the source market, any applied shocks and the assumptions used to project it.
+    #[must_use]
+    pub const fn new(
+        source_date: Date,
+        source_timestamp: Option<DateTime>,
+        source_scenario: Option<Scenario>,
+        configuration: ForwardMarketConfiguration,
+    ) -> Self {
+        Self {
+            source_date,
+            source_timestamp,
+            source_scenario,
+            configuration,
+        }
+    }
+
+    /// Evaluation date of the source market.
+    #[must_use]
+    pub const fn source_date(&self) -> Date {
+        self.source_date
+    }
+
+    /// Source observation instant, when known; this is not a horizon observation.
+    #[must_use]
+    pub const fn source_timestamp(&self) -> Option<DateTime> {
+        self.source_timestamp
+    }
+
+    /// Source quote shocks, when advancement started from a market view.
+    #[must_use]
+    pub const fn source_scenario(&self) -> Option<&Scenario> {
+        self.source_scenario.as_ref()
+    }
+
     /// Deterministic advancement assumptions.
-    pub configuration: ForwardMarketConfiguration,
+    #[must_use]
+    pub const fn configuration(&self) -> &ForwardMarketConfiguration {
+        &self.configuration
+    }
 }

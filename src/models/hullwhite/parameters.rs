@@ -33,14 +33,14 @@ fn hull_white_parameters(configuration: &ModelConfiguration) -> Result<(f64, Vec
             parameter_source: ParameterSource::Fixed(parameters),
         } => {
             parameters.validate()?;
-            Ok((*alpha, vec![(0.0, parameters.sigma)]))
+            Ok((*alpha, vec![(0.0, parameters.sigma())]))
         }
         ModelConfiguration::HullWhite {
             alpha,
             parameter_source: ParameterSource::Calibrated(_),
         } => Ok((*alpha, Vec::new())),
-        ModelConfiguration::Lgm { .. } => Err(QSError::InvalidValueErr(
-            "Callable-bond lattices currently support HullWhite; Lgm support is not yet implemented"
+        ModelConfiguration::LGM { .. } => Err(QSError::InvalidValueErr(
+            "Callable-bond lattices currently support HullWhite; LGM support is not yet implemented"
                 .into(),
         )),
         ModelConfiguration::BrownianMotion { .. } => Err(QSError::InvalidValueErr(
@@ -174,8 +174,8 @@ impl HullWhiteParameters {
                     "Missing calibrated Hull-White configuration".into(),
                 ));
             };
-            let mut sampled_vols = Vec::with_capacity(quality.records.len());
-            for record in &quality.records {
+            let mut sampled_vols = Vec::with_capacity(quality.records().len());
+            for record in quality.records() {
                 let volatility = match calibration.source() {
                     CalibrationSource::Surface { market_index } => market_data
                         .constructed_elements()
@@ -186,16 +186,16 @@ impl HullWhiteParameters {
                             ))
                         })?
                         .surface()
-                        .volatility_from_period(record.expiry, record.effective_strike)?,
+                        .volatility_from_period(record.expiry(), record.effective_strike())?,
                     CalibrationSource::Cube { market_index } => {
                         let tenor = record
-                            .identifier
+                            .identifier()
                             .parse::<QuoteDetails>()?
                             .tenor()
                             .ok_or_else(|| {
                                 QSError::NotFoundErr(format!(
                                     "Calibration tenor not found for {}",
-                                    record.identifier
+                                    record.identifier()
                                 ))
                             })?;
                         market_data
@@ -207,10 +207,14 @@ impl HullWhiteParameters {
                                 ))
                             })?
                             .cube()
-                            .volatility_from_period(record.expiry, tenor, record.effective_strike)?
+                            .volatility_from_period(
+                                record.expiry(),
+                                tenor,
+                                record.effective_strike(),
+                            )?
                     }
                 };
-                sampled_vols.push(volatility.sub_val(Recorded::scalar(record.market_vol)));
+                sampled_vols.push(volatility.sub_val(Recorded::scalar(record.market_vol())));
             }
             if sensitivities.len() != schedule.len()
                 || sensitivities

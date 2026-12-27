@@ -558,35 +558,19 @@ mod tests {
     }
 
     #[test]
-    fn test_assignment() {
-        let input = "x = 10;";
-        let expected_tokens = vec![
-            Token::Identifier("x".to_string()),
-            Token::Assign,
-            Token::Value(Some(10.0), None),
-            Token::Semicolon,
-        ];
-
-        let lexer = Lexer::new(input.to_string());
-        let tokens = lexer.tokenize().unwrap();
-
-        assert_eq!(tokens, expected_tokens);
-    }
-
-    #[test]
-    fn test_long_var_names() {
-        let input = "long_variable_name = 10;";
-        let expected_tokens = vec![
-            Token::Identifier("long_variable_name".to_string()),
-            Token::Assign,
-            Token::Value(Some(10.0), None),
-            Token::Semicolon,
-        ];
-
-        let lexer = Lexer::new(input.to_string());
-        let tokens = lexer.tokenize().unwrap();
-
-        assert_eq!(tokens, expected_tokens);
+    fn assignment_preserves_the_full_identifier() {
+        for name in ["x", "long_variable_name"] {
+            let tokens = Lexer::new(format!("{name} = 10;")).tokenize().unwrap();
+            assert_eq!(
+                tokens,
+                [
+                    Token::Identifier(name.to_owned()),
+                    Token::Assign,
+                    Token::Value(Some(10.0), None),
+                    Token::Semicolon,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -698,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn test_and_not_with_vars_2() {
+    fn boolean_assignments_with_and_and_or() {
         let input = "x = true;
             y = false;
             z = x and y;
@@ -737,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn test_skipt_coments() {
+    fn comments_are_skipped() {
         let input = " 1 #+ 2 ";
         let expected_tokens = vec![Token::Value(Some(1.0), None)];
 
@@ -830,30 +814,11 @@ mod tests {
     }
 
     #[test]
-    fn test_string_literals() {
-        let input = "\"hello\"";
-        let expected_tokens = vec![Token::String("hello".to_string())];
-        let lexer = Lexer::new(input.to_string());
-        let tokens = lexer.tokenize().unwrap();
-        assert_eq!(tokens, expected_tokens);
-    }
-
-    #[test]
-    fn test_string_literals_with_spaces() {
-        let input = "\"hello world\"";
-        let expected_tokens = vec![Token::String("hello world".to_string())];
-        let lexer = Lexer::new(input.to_string());
-        let tokens = lexer.tokenize().unwrap();
-        assert_eq!(tokens, expected_tokens);
-    }
-
-    #[test]
-    fn test_string_literals_with_special_chars() {
-        let input = "\"hello world!\"";
-        let expected_tokens = vec![Token::String("hello world!".to_string())];
-        let lexer = Lexer::new(input.to_string());
-        let tokens = lexer.tokenize().unwrap();
-        assert_eq!(tokens, expected_tokens);
+    fn string_literals_preserve_spaces_and_punctuation() {
+        for text in ["hello", "hello world", "hello world!"] {
+            let tokens = Lexer::new(format!("\"{text}\"")).tokenize().unwrap();
+            assert_eq!(tokens, [Token::String(text.to_owned())], "{text}");
+        }
     }
 
     #[test]

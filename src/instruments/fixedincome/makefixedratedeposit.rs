@@ -87,12 +87,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets the start date of the fixed rate deposit.
     #[must_use]
     pub const fn with_start_date(mut self, start_date: Date) -> Self {
@@ -290,7 +284,7 @@ mod tests {
         let deposit = MakeFixedRateDeposit::<f64>::default()
             .with_identifier("deposit".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_rate(0.04)
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)

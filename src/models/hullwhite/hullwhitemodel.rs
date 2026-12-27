@@ -6,13 +6,16 @@ use crate::{
             hullwhitecalibration::HullWhiteTimeDependentVolatility,
             hullwhitecalibrationquality::HullWhiteCalibrationQuality,
         },
-        montecarloengine::{PathGenerator, TimeDependentVolatility},
+        montecarloengine::PathGenerator,
     },
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
-    utils::errors::Result,
+    utils::errors::{QSError, Result},
 };
 
-/// One-factor Hull-White analytic helpers and short-rate path generator.
+// Width in model years used to estimate instantaneous forwards and their slope.
+const FORWARD_DIFFERENCE_STEP: f64 = 1.0 / 365.0;
+
+/// One-factor Hull–White model for bond and option prices and simulated short rates.
 ///
 /// `alpha` is mean reversion in inverse years. Method times are year fractions
 /// from the input curve's reference date; `sigma` is absolute short-rate
@@ -26,14 +29,13 @@ use crate::{
 /// zero limit. Bond-option formulas also require positive option time,
 /// volatility, and bond strike; zero-variance intrinsic-value limits are not
 /// handled here. The separate
-/// [`LgmRateModel`](crate::models::lgm::lgmcomponents::LgmRateModel) supports
+/// [`LGMRateModel`](crate::models::lgm::lgmcomponents::LGMRateModel) supports
 /// zero mean reversion.
 ///
-/// [`PathGenerator::generate`] uses Euler steps for the Gaussian state, not
-/// exact Ornstein-Uhlenbeck transitions. Its short-rate shift is the finite-
-/// difference initial forward plus half the recursively accumulated state
-/// variance. This path approximation must not be identified with the analytic
-/// bond-option formulas or the callable-bond engines' transition schemes.
+/// [`PathGenerator::generate`] uses exact Gaussian transitions, including
+/// the zero mean-reversion limit. The short rate is the Gaussian state plus
+/// the initial forward and the covariance of the state with its time integral.
+/// The forward is estimated over a 1/365-year interval on the input curve.
 pub struct HullWhite<'a, T: Scalar> {
     /// Mean-reversion speed.
     alpha: T,
@@ -126,7 +128,7 @@ impl HullWhite<'_, f64> {
         let p_0_t = curve.discount_factor_from_time(t)?;
         let p_0_T = curve.discount_factor_from_time(T)?;
 
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
         let p_0_t_h = curve.discount_factor_from_time(t + h)?;
         let f_0_t = -(p_0_t_h / p_0_t).ln() / h;
 
@@ -176,7 +178,7 @@ impl HullWhite<'_, f64> {
         curve: &dyn InterestRatesTermStructure<f64>,
     ) -> Result<f64> {
         let alpha = self.alpha;
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
 
         let df_t = curve.discount_factor_from_time(t)?;
         let df_plus = curve.discount_factor_from_time(t + h)?;
@@ -396,53 +398,122 @@ impl HullWhite<'_, f64> {
     /// Computes the instantaneous forward rate f(0,t) from the discount curve
     /// via finite differences.
     fn forward_rate_from_curve(&self, t: f64) -> Result<f64> {
-        let h = 1.0 / 365.0;
+        let h = FORWARD_DIFFERENCE_STEP;
         let df_t = self.curve.discount_factor_from_time(t)?;
         let df_plus = self.curve.discount_factor_from_time(t + h)?;
         Ok(-(df_plus / df_t).ln() / h)
     }
+
+    fn path_schedule(
+        &self,
+        times: &[f64],
+        draws: &[f64],
+    ) -> Result<&HullWhiteTimeDependentVolatility<f64>> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Hull-White path generation requires finite, nonnegative mean reversion".into(),
+            ));
+        }
+        if times.iter().any(|time| !time.is_finite() || *time < 0.0)
+            || !times.is_sorted()
+            || draws.iter().any(|draw| !draw.is_finite())
+        {
+            return Err(QSError::InvalidValueErr(
+                "Hull-White paths require finite draws and finite, nonnegative, ordered times"
+                    .into(),
+            ));
+        }
+        let schedule = self.vol_func().ok_or_else(|| {
+            QSError::InvalidValueErr("Hull-White volatility schedule is missing".into())
+        })?;
+        if !schedule.iter().is_sorted_by(|left, right| left.0 < right.0)
+            || schedule.iter().any(|&(time, vol)| {
+                !time.is_finite() || time < 0.0 || !vol.is_finite() || vol < 0.0
+            })
+        {
+            return Err(QSError::InvalidValueErr(
+                "Hull-White volatility times must increase, and times and volatilities must be finite and nonnegative".into(),
+            ));
+        }
+
+        Ok(schedule)
+    }
+}
+
+/// Unconditional moments of the Gaussian state x and its time integral.
+/// The covariance is the deterministic adjustment to the initial forward.
+#[derive(Default)]
+struct PathMoments {
+    state_variance: f64,
+    integral_covariance: f64,
+}
+
+impl PathMoments {
+    /// Advance over one constant-volatility segment. The innovation variance
+    /// starts at zero at each observation, while the two path moments persist.
+    fn advance(&mut self, alpha: f64, duration: f64, sigma: f64, innovation_variance: f64) -> f64 {
+        let exponent = -alpha * duration;
+        let decay = exponent.exp();
+        let loading = if alpha == 0.0 {
+            duration
+        } else {
+            -exponent.exp_m1() / alpha
+        };
+        // Integral of exp(-2 a u) from zero to duration, including the a=0 limit.
+        let noise_variance = sigma * sigma * loading * 0.5 * (1.0 + decay);
+        let squared_decay = decay * decay;
+
+        // The old state contributes B times itself to the integrated rate.
+        // The covariance of the two new noises is sigma² B² / 2.
+        let carried = loading.mul_add(self.state_variance, self.integral_covariance);
+        self.integral_covariance = decay.mul_add(carried, 0.5 * (sigma * loading).powi(2));
+        self.state_variance = squared_decay.mul_add(self.state_variance, noise_variance);
+        squared_decay.mul_add(innovation_variance, noise_variance)
+    }
 }
 
 impl PathGenerator<f64> for HullWhite<'_, f64> {
-    /// Generates Euler-discretized short rates at nondecreasing year fractions.
+    /// Simulates short rates at nondecreasing year fractions under the risk-neutral measure.
     ///
-    /// `draws[i]` is a standard-normal innovation and `scenario[i]` receives
-    /// the short rate at `times[i]`. Inputs must be finite, with nonnegative
-    /// times and positive mean reversion.
+    /// Each standard-normal draw drives the exact Gaussian transition since
+    /// the preceding observation. Volatility changes inside that interval
+    /// contribute to its conditional variance without requiring extra draws.
+    /// A draw at a repeated time has no effect. The forward rate uses the
+    /// curve through one day beyond the final observation.
     ///
     /// # Errors
-    /// Returns an error if no volatility schedule is installed or if a
-    /// volatility or forward-curve lookup fails.
-    ///
-    /// # Panics
-    /// Panics if `draws` or `scenario` is shorter than `times`. Unlike some
-    /// path generators, this implementation does not check buffer lengths.
+    /// Rejects inconsistent buffer lengths, invalid grids, nonfinite draws,
+    /// negative or nonfinite mean reversion and invalid volatility schedules.
+    /// Also propagates errors from the discount curve.
     fn generate(&self, times: &[f64], draws: &[f64], scenario: &mut [f64]) -> Result<()> {
-        let alpha = self.alpha;
-        let vol_func = self.vol_func.as_ref().ok_or_else(|| {
-            crate::utils::errors::QSError::InvalidValueErr(
-                "HullWhite: vol_func not set (calibrate first)".into(),
-            )
+        if times.len() != draws.len() || times.len() != scenario.len() {
+            return Err(QSError::InvalidValueErr(
+                "times, draws, and scenario must have the same length".into(),
+            ));
+        }
+        let schedule = self.path_schedule(times, draws)?;
+        let mut changes = schedule.iter().copied().peekable();
+        let (_, mut sigma) = changes.next().ok_or_else(|| {
+            QSError::InvalidValueErr("Hull-White volatility schedule is empty".into())
         })?;
-        let mut x_t = 0.0_f64;
-        let mut t_prev = 0.0;
-        let mut var_x = 0.0_f64;
-
-        for (i, &t) in times.iter().enumerate() {
-            let dt = t - t_prev;
-            let sigma_t = vol_func.vol(t)?;
-
-            let decay = (-2.0 * alpha * dt).exp();
-            var_x = var_x.mul_add(decay, sigma_t * sigma_t * (1.0 - decay) / (2.0 * alpha));
-
-            let dw = draws[i] * sigma_t * dt.sqrt();
-            x_t += (-alpha * x_t).mul_add(dt, dw);
-
-            let f_0_t = self.forward_rate_from_curve(t)?;
-            let phi_t = 0.5f64.mul_add(var_x, f_0_t);
-
-            scenario[i] = x_t + phi_t;
-            t_prev = t;
+        let mut moments = PathMoments::default();
+        let mut state = 0.0;
+        let mut previous = 0.0;
+        for ((&time, &draw), rate) in times.iter().zip(draws).zip(scenario) {
+            let mut start = previous;
+            let mut variance = 0.0;
+            // A knot at the observation closes the old interval. The next
+            // volatility applies only to time elapsed after that knot.
+            while let Some((knot, next_sigma)) = changes.next_if(|&(knot, _)| knot <= time) {
+                variance = moments.advance(self.alpha, knot - start, sigma, variance);
+                start = knot;
+                sigma = next_sigma;
+            }
+            variance = moments.advance(self.alpha, time - start, sigma, variance);
+            let decay = (-self.alpha * (time - previous)).exp();
+            state = decay.mul_add(state, draw * variance.sqrt());
+            *rate = self.forward_rate_from_curve(time)? + moments.integral_covariance + state;
+            previous = time;
         }
         Ok(())
     }
@@ -613,7 +684,7 @@ mod tests {
                 } else {
                     tau_i * strike
                 };
-                coupon_bond += c * curve.discount_factor_from_time(t_i)?;
+                coupon_bond = f64::mul_add(c, curve.discount_factor_from_time(t_i)?, coupon_bond);
             }
             let intrinsic = (curve.discount_factor_from_time(t_option)? - coupon_bond).max(0.0);
             let price = hw.swaption_price(strike, t_option, &schedule, 1e-8, &curve)?;
@@ -637,8 +708,58 @@ mod tests {
     }
 
     #[test]
-    fn analytic_factor_limits() {
-        let curve = flat_curve().expect("curve");
+    fn drift_reflects_the_forward_slope_and_gaussian_variance() -> Result<()> {
+        // Sample a linear instantaneous forward f(0,t) = RATE + slope*t
+        // at the three daily points used to approximate its slope at one year.
+        let today = Date::new(2025, 1, 2);
+        let slope = 0.003;
+        let dates = vec![today, today + 364, today + 365, today + 366];
+        let discounts = dates
+            .iter()
+            .map(|&date| {
+                let time = DayCounter::Actual365.year_fraction(today, date);
+                (-f64::mul_add(0.5 * slope, time, RATE) * time).exp()
+            })
+            .collect();
+        let curve = DiscountTermStructure::new(
+            dates,
+            discounts,
+            DayCounter::Actual365,
+            Interpolator::LogLinear,
+            false,
+        )?;
+        let model = HullWhite::new(ALPHA, &curve);
+        let expected = ALPHA.mul_add(RATE + slope, slope)
+            + SIGMA.powi(2) * (1.0 - (-2.0 * ALPHA).exp()) / (2.0 * ALPHA);
+        // The one-day forward averages over the next day, shifting the drift
+        // by alpha*slope/(2*365). Allow for rounding in the log differences.
+        let tolerance = ALPHA * slope / 730.0 + 1e-9;
+        assert!((model.theta(1.0, SIGMA, &curve)? - expected).abs() < tolerance);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_draw_shift_is_positive_and_quadratic_in_volatility() -> Result<()> {
+        // At fixed maturity the deterministic adjustment scales with sigma².
+        // This checks the scaling only. The level requires a separate curve-fit test.
+        let curve = flat_curve()?;
+        let zero_draw_rate = |volatility| -> Result<f64> {
+            let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(volatility);
+            let mut rate = [0.0];
+            model.generate(&[2.0], &[0.0], &mut rate)?;
+            Ok(rate[0])
+        };
+        let forward = zero_draw_rate(0.0)?;
+        let shift = zero_draw_rate(SIGMA)? - forward;
+        let doubled = zero_draw_rate(2.0 * SIGMA)? - forward;
+        assert!(shift > 0.0);
+        assert!(4.0f64.mul_add(-shift, doubled).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_factor_limits() -> crate::TestResult {
+        let curve = flat_curve()?;
         let hw = HullWhite::new(ALPHA, &curve);
         // B(t,t) = 0; B(t,inf) -> 1/alpha.
         assert!(hw.B(2.0, 2.0).abs() < 1e-15);
@@ -650,23 +771,197 @@ mod tests {
         // ZCB vol is zero at t=0 (no time for randomness) and for T=t.
         assert!(hw.zcb_price_volatility(SIGMA, 0.0, 5.0).abs() < 1e-15);
         assert!(hw.zcb_price_volatility(SIGMA, 2.0, 2.0).abs() < 1e-15);
+        Ok(())
     }
 
     #[test]
-    fn generate_requires_volatility() {
-        let curve = flat_curve().expect("curve");
+    fn all_generators_reject_misaligned_buffers_before_writing() -> Result<()> {
+        use crate::{
+            models::{brownianmotion::BrownianMotion, lgm::lgmcomponents::LGMRateModel},
+            volatility::volatilitysource::ConstantVolatility,
+        };
+        let curve = flat_curve()?;
+        let hull_white = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
+        let lgm = LGMRateModel::new(ALPHA, SIGMA, &curve);
+        let brownian =
+            BrownianMotion::new(100.0, 0.03, Box::new(ConstantVolatility::new(0.2)), None);
+        let models: [&dyn PathGenerator<f64>; 3] = [&hull_white, &lgm, &brownian];
+        for model in models {
+            for (draw_count, output_count) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
+                let mut output = vec![42.0; output_count];
+                assert!(matches!(
+                    model.generate(&[0.5, 1.0], &vec![0.0; draw_count], &mut output),
+                    Err(QSError::InvalidValueErr(_))
+                ));
+                assert_eq!(output, vec![42.0; output_count]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generate_requires_volatility() -> crate::TestResult {
+        let curve = flat_curve()?;
         let hw = HullWhite::new(ALPHA, &curve);
         let times = [1.0];
         let draws = [0.0];
         let mut scenario = [0.0];
         assert!(hw.generate(&times, &draws, &mut scenario).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_draw_mean_fits_the_initial_curve_on_every_grid() -> Result<()> {
+        let curve = flat_curve()?;
+        let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
+        let horizon = 5.0;
+        let loading = (1.0 - (-ALPHA * horizon).exp()) / ALPHA;
+        let expected = 0.5f64.mul_add((SIGMA * loading).powi(2), RATE);
+        for steps in [1, 20, 200, 2000] {
+            let times: Vec<_> = (1..=steps)
+                .map(|index| horizon * f64::from(index) / f64::from(steps))
+                .collect();
+            let mut path = vec![0.0; times.len()];
+            model.generate(&times, &vec![0.0; times.len()], &mut path)?;
+            let terminal = path[path.len() - 1];
+            assert!(
+                (terminal - expected).abs() < 1e-12,
+                "{steps} steps: {terminal} vs {expected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gaussian_discount_expectation_recovers_the_five_year_bond() -> Result<()> {
+        // The trapezoidal integral is affine in independent normal draws.
+        // Recover each coefficient with a unit shock to remove sampling noise.
+        let curve = flat_curve()?;
+        let model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
+        let step = 5.0 / 200.0;
+        let times: Vec<_> = (1..=200).map(|index| f64::from(index) * step).collect();
+        let mut path = vec![0.0; times.len()];
+        let mut integrated_rate = |draws: &[f64]| -> Result<f64> {
+            model.generate(&times, draws, &mut path)?;
+            let mut previous = RATE;
+            let mut integral = 0.0;
+            for &rate in &path {
+                integral = f64::midpoint(previous, rate).mul_add(step, integral);
+                previous = rate;
+            }
+            Ok(integral)
+        };
+
+        let mut draws = vec![0.0; times.len()];
+        let mean = integrated_rate(&draws)?;
+        let mut variance = 0.0;
+        for index in 0..draws.len() {
+            draws[index] = 1.0;
+            variance += (integrated_rate(&draws)? - mean).powi(2);
+            draws[index] = 0.0;
+        }
+        let discount = 0.5f64.mul_add(variance, -mean).exp();
+        let expected = curve.discount_factor_from_time(5.0)?;
+        // Allow one tenth of a dollar per million for grid integration.
+        assert!(
+            (discount - expected).abs() < 1e-7,
+            "{discount} vs {expected}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_integrates_elapsed_volatility_at_and_across_knots() -> Result<()> {
+        let curve = flat_curve()?;
+        let mut model = HullWhite::new(ALPHA, &curve);
+        model.vol_func = Some(HullWhiteTimeDependentVolatility::new(vec![
+            (0.0, 0.01),
+            (0.5, 0.02),
+            (1.0, 0.015),
+        ]));
+
+        // Independent integrals of the variance and shift kernels at maturity.
+        let loading = |tenor: f64| (1.0 - (-ALPHA * tenor).exp()) / ALPHA;
+        let weight = |tenor: f64| (1.0 - (-2.0 * ALPHA * tenor).exp()) / (2.0 * ALPHA);
+        let mut at_knot = [0.0];
+        model.generate(&[0.5], &[1.0], &mut at_knot)?;
+        let expected = 0.01f64.mul_add(
+            weight(0.5).sqrt(),
+            0.5f64.mul_add((0.01 * loading(0.5)).powi(2), RATE),
+        );
+        assert!((at_knot[0] - expected).abs() < 1e-12);
+
+        // The second draw covers three volatility intervals. The first draw
+        // has already entered the state and decays over the remaining year.
+        let mut mean = RATE;
+        let mut variance = 0.0;
+        for (start, end, sigma) in [
+            (0.0_f64, 0.5, 0.01_f64),
+            (0.5, 1.0, 0.02),
+            (1.0, 1.25, 0.015),
+        ] {
+            let upper = 1.25 - end;
+            mean = f64::mul_add(
+                0.5 * sigma.powi(2),
+                loading(1.25 - start).mul_add(loading(1.25 - start), -loading(upper).powi(2)),
+                mean,
+            );
+            variance = f64::mul_add(
+                sigma.powi(2),
+                weight(1.25 - start.max(0.25)) - weight(upper),
+                variance,
+            );
+        }
+        let carried = 0.01 * weight(0.25).sqrt() * (-ALPHA).exp();
+        for draw in [-1.0, 1.0] {
+            let mut path = [0.0; 2];
+            model.generate(&[0.25, 1.25], &[1.0, draw], &mut path)?;
+            let expected = f64::mul_add(draw, variance.sqrt(), mean + carried);
+            assert!((path[1] - expected).abs() < 1e-12, "{path:?} vs {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_handles_repeated_dates_and_zero_mean_reversion() -> Result<()> {
+        let curve = flat_curve()?;
+        for alpha in [0.0, 1e-15] {
+            let model = HullWhite::new(alpha, &curve).with_constant_volatility(SIGMA);
+            let mut rates = [0.0; 3];
+            model.generate(&[0.0, 2.0, 2.0], &[3.0, 1.0, -4.0], &mut rates)?;
+            let expected =
+                SIGMA.mul_add(2.0_f64.sqrt(), 0.5f64.mul_add((2.0 * SIGMA).powi(2), RATE));
+            assert!((rates[0] - RATE).abs() < 1e-12);
+            assert!((rates[1] - expected).abs() < 1e-12);
+            assert!((rates[2] - rates[1]).abs() < 1e-15);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_time_grids_and_volatility_schedules_return_errors() -> Result<()> {
+        let curve = flat_curve()?;
+        let mut model = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
+        for times in [[0.5, 0.25], [-0.5, 0.25], [0.0, f64::NAN]] {
+            let mut path = [42.0; 2];
+            assert!(model.generate(&times, &[0.0; 2], &mut path).is_err());
+            assert_eq!(path, [42.0; 2]);
+        }
+        for schedule in [
+            vec![],
+            vec![(0.0, -SIGMA)],
+            vec![(0.5, SIGMA), (0.25, SIGMA)],
+        ] {
+            model.vol_func = Some(HullWhiteTimeDependentVolatility::new(schedule));
+            assert!(model.generate(&[0.5], &[0.0], &mut [0.0]).is_err());
+        }
+        Ok(())
     }
 
     #[test]
     fn generated_paths_reproduce_curve_and_moments() -> Result<()> {
-        // Strong correctness test of the simulation drift (phi) and variance:
-        //   E[exp(-int r dt)] must reproduce P(0,T);
-        //   E[r_T] ~ f(0,T) + V(T)/2;  Var[r_T] ~ short_rate_variance(0,T).
+        // Check the discount factor, mean and variance against the continuous
+        // model. Only the time integral and Monte Carlo averages are estimates.
         let curve = flat_curve()?;
         let hw = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
 
@@ -689,20 +984,20 @@ mod tests {
             fill_std_normal(&mut rng, &mut draws);
             hw.generate(&times, &draws, &mut scenario)?;
             // Trapezoid integral of the short rate, starting from r(0) = f(0,0).
-            let mut integral = 0.5 * (RATE + scenario[0]) * dt;
+            let mut integral = f64::midpoint(RATE, scenario[0]) * dt;
             for w in scenario.windows(2) {
-                integral += 0.5 * (w[0] + w[1]) * dt;
+                integral = f64::mul_add(f64::midpoint(w[0], w[1]), dt, integral);
             }
             sum_df += (-integral).exp();
             let r_end = scenario[scenario.len() - 1];
             sum_r += r_end;
-            sum_r2 += r_end * r_end;
+            sum_r2 = r_end.mul_add(r_end, sum_r2);
             assert!(scenario.iter().all(|r| r.is_finite()));
         }
         let n = f64::from(n_paths);
         let mc_df = sum_df / n;
         let mean_r = sum_r / n;
-        let var_r = sum_r2 / n - mean_r * mean_r;
+        let var_r = f64::mul_add(mean_r, -mean_r, sum_r2 / n);
 
         let curve_df = curve.discount_factor_from_time(horizon)?;
         assert!(
@@ -711,7 +1006,8 @@ mod tests {
         );
 
         let theo_var = hw.short_rate_variance(0.0, horizon, SIGMA);
-        let theo_mean = RATE + 0.5 * theo_var;
+        let loading = (1.0 - (-ALPHA * horizon).exp()) / ALPHA;
+        let theo_mean = 0.5f64.mul_add((SIGMA * loading).powi(2), RATE);
         assert!(
             (mean_r - theo_mean).abs() < 5e-4,
             "mean short rate {mean_r} should be near {theo_mean}"

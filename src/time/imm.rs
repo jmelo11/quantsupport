@@ -222,6 +222,17 @@ mod tests {
     }
 
     #[test]
+    fn quarterly_imm_accepts_both_limits_of_the_third_wednesday_window() {
+        // In 2023, March began on Wednesday and June began on Thursday.
+        for (month, third_wednesday) in [(3, 15), (6, 21)] {
+            let expiry = Date::new(2023, month, third_wednesday);
+            assert!(!IMM::is_imm_date(expiry - 7, true));
+            assert!(IMM::is_imm_date(expiry, true));
+            assert!(!IMM::is_imm_date(expiry + 7, true));
+        }
+    }
+
+    #[test]
     fn test_is_imm_code() {
         let s = "F3".to_string();
         assert!(IMM::is_imm_code(&s, false));

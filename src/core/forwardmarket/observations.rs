@@ -9,14 +9,12 @@ use crate::{
         source::ForwardMarketSource,
     },
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
     quotes::{
         fixingstore::FixingStore,
-        fxstore::{FxRateRecord, FxStore},
+        fxstore::{FXRateRecord, FXStore},
     },
-    rates::{
-        bootstrapping::bootstrapdiscountpolicy::BootstrapDiscountPolicy, interestrate::InterestRate,
-    },
+    rates::bootstrapping::bootstrapdiscountpolicy::BootstrapDiscountPolicy,
     time::{calendars::traits::IsCalendar, date::Date, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
 };
@@ -56,7 +54,7 @@ impl ForwardMarketSource<'_> {
     }
 }
 
-impl AdvanceInTime for FxStore {
+impl AdvanceInTime for FXStore {
     type Output = Self;
     fn advance_in_time(
         &self,
@@ -71,7 +69,7 @@ impl AdvanceInTime for FxStore {
             .records()
             .into_iter()
             .map(|record| {
-                Ok(FxRateRecord::new(
+                Ok(FXRateRecord::new(
                     record.base(),
                     record.quote(),
                     source.fx_forward(record.base(), record.quote(), config.target_date())?,
@@ -144,14 +142,8 @@ impl FixingStore {
                     let end = calendar.advance(start, tenor, Some(convention), false)?;
                     let factor = curve.curve().discount_factor(start)?.value()
                         / curve.curve().discount_factor(end)?.value();
-                    let rate = InterestRate::<f64>::implied_rate(
-                        factor,
-                        definition.day_counter(),
-                        definition.compounding(),
-                        definition.frequency(),
-                        definition.day_counter().year_fraction(start, end),
-                    )?
-                    .rate();
+                    let years = definition.day_counter().year_fraction(start, end);
+                    let rate = definition.rate_from_factor(factor, years)?;
                     self.add_fixing(index, date, rate);
                 }
                 date += 1;
@@ -213,18 +205,18 @@ impl FixingStore {
             .fx_store()
             .records()
             .iter()
-            .map(|record| FxPair::new(record.base(), record.quote()))
+            .map(|record| FXPair::new(record.base(), record.quote()))
             .collect::<Result<HashSet<_>>>()?;
         pairs.extend(
             history
                 .observations()
                 .filter_map(|(index, _, _)| match index {
-                    MarketIndex::FxPair(pair) => Some(*pair),
+                    MarketIndex::FXPair(pair) => Some(*pair),
                     _ => None,
                 }),
         );
         for pair in pairs {
-            let index = MarketIndex::FxPair(pair);
+            let index = MarketIndex::FXPair(pair);
             let mut date = start;
             while date <= horizon {
                 self.add_fixing(

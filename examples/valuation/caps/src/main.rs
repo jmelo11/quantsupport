@@ -1,4 +1,4 @@
-//! Black cap and caplet valuation. Run: cargo run -p valuation-caps
+//! Black valuation of a quarterly interest rate cap and its first caplet.
 
 use quantsupport::prelude::*;
 
@@ -14,11 +14,10 @@ struct VolatilityFile {
     volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
 }
 
-/// Evaluates a SOFR caplet and cap using the example's curves and volatility surface.
-///
-/// # Errors
-/// Propagates input decoding, contract, market construction, and pricing errors.
-fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResults)> {
+const NOTIONAL: f64 = 1_000_000.0;
+const STRIKE: f64 = 0.045;
+
+fn load_market() -> ExampleResult<PricingContext> {
     // These illustrative inputs are also used by the Python caps walkthrough.
     let records: QuoteStoreRecords =
         serde_json::from_str(include_str!("../../../hullwhite/data/quotes.json"))?;
@@ -26,7 +25,6 @@ fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResu
         serde_json::from_str(include_str!("../../../hullwhite/data/curve_specs.json"))?;
     let volatilities: VolatilityFile =
         serde_json::from_str(include_str!("../../../hullwhite/data/vol_specs.json"))?;
-    let reference = records.reference_date;
     let mut context = PricingContext::new()
         .with_quote_store(records.try_into()?)
         .with_curve_configurations(curves.curve_specs)
@@ -35,33 +33,36 @@ fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResu
         .with_base_index(MarketIndex::SOFR);
     context.initialize()?;
 
+    Ok(context)
+}
+
+/// The two-year strip starts one year after the market date.
+fn quarterly_cap(reference: Date) -> Result<CapFloor> {
     let fixing = reference.advance(1, TimeUnit::Years)?;
-    let payment = fixing.advance(3, TimeUnit::Months)?;
-    let caplet = CapletFloorlet::new(
-        "USD-CAPLET-1Y".into(),
-        MarketIndex::SOFR,
-        Currency::USD,
-        fixing,
-        fixing,
-        payment,
-        payment,
-        CapletFloorletType::Caplet,
-        Strike::Absolute(0.045),
-    );
-    let cap = MakeCapFloor::default()
+    MakeCapFloor::default()
         .with_identifier("USD-CAP-1Y-3Y".into())
         .with_start_date(fixing)
         .with_maturity_date(reference.advance(3, TimeUnit::Years)?)
-        .with_strike(0.045)
-        .with_notional(1_000_000.0)
+        .with_strike(STRIKE)
         .with_currency(Currency::USD)
         .with_market_index(MarketIndex::SOFR)
         .with_cap_floor_type(CapFloorType::Cap)
         .with_frequency(Frequency::Quarterly)
-        .build()?;
+        .build()
+}
 
-    let caplet_trade = CapletFloorletTrade::new(caplet, reference, 1_000_000.0, Side::LongReceive);
-    let cap_trade = CapFloorTrade::new(cap, reference, 1_000_000.0, Side::LongReceive);
+/// Use the first contract in the strip to preserve its fixing, accrual and payment dates.
+fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResults)> {
+    let context = load_market()?;
+    let reference = context.evaluation_date();
+    let cap = quarterly_cap(reference)?;
+    let caplet = cap
+        .caplet_floorlets()
+        .first()
+        .ok_or_else(|| QSError::ValueNotSetErr("First caplet".into()))?
+        .clone();
+    let caplet_trade = CapletFloorletTrade::new(caplet, reference, NOTIONAL, Side::LongReceive);
+    let cap_trade = CapFloorTrade::new(cap, reference, NOTIONAL, Side::LongReceive);
     let requests = [Request::Value, Request::Sensitivities];
     let caplet_result =
         ClosedFormBlackCapletPricer::new().evaluate(&caplet_trade, &requests, &context)?;
@@ -69,37 +70,75 @@ fn evaluate_caplet_and_cap() -> ExampleResult<(EvaluationResults, EvaluationResu
     Ok((caplet_result, cap_result))
 }
 
-/// Displays prices and quote sensitivities for a SOFR caplet and cap.
-///
-/// # Errors
-/// Propagates market construction and pricing errors, or a missing price result.
+/// Show quote risk in USD for the shifts used in this market.
+fn report_value_and_risk(name: &str, result: &EvaluationResults) -> Result<()> {
+    let price = result
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} value")))?;
+    let risk = result
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
+    println!("\n{name} PV is USD {price:.2}");
+    println!("{:<65} {:>12} {:>16}", "Quote", "Move", "Est. P&L (USD)");
+    for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
+        if *derivative == 0.0 {
+            continue;
+        }
+        let (shift, unit) = if pillar.starts_with("CapletFloorlet_") {
+            (0.01, "+1 vol point")
+        } else {
+            // The other inputs are deposit and OIS rates in annual decimals.
+            (1e-4, "+1 bp")
+        };
+        println!("{pillar:<65} {unit:>12} {:>16.2}", derivative * shift);
+    }
+    Ok(())
+}
+
 fn main() -> ExampleResult<()> {
-    let (caplet_result, cap_result) = evaluate_caplet_and_cap()?;
-    let caplet_pv = caplet_result
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Caplet value".into()))?;
-    let cap_pv = cap_result
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Cap value".into()))?;
+    let (caplet, cap) = evaluate_caplet_and_cap()?;
     println!(
         "Illustrative SOFR market as of {}",
-        caplet_result.evaluation_date()
+        caplet.evaluation_date()
     );
-    println!("Single caplet PV: USD {caplet_pv:.4}");
-    println!("Quarterly cap PV: USD {cap_pv:.4}");
-    if let Some(risk) = caplet_result.sensitivities() {
-        println!("\nCaplet quote risk (derivative per unit quote):");
-        for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
-            println!("  {pillar:<70} {derivative:>12.4}");
-        }
-    }
-    println!("\nScale rate derivatives by 1e-4 for +1bp P&L; Black volatility derivatives by 0.01 for +1 vol point.");
+    report_value_and_risk("First caplet", &caplet)?;
+    report_value_and_risk("Quarterly cap", &cap)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eight separately valued caplets must reproduce the premium of the complete strip.
+    #[test]
+    fn quarterly_cap_equals_sum_of_component_premiums() -> ExampleResult<()> {
+        let context = load_market()?;
+        let reference = context.evaluation_date();
+        let cap = quarterly_cap(reference)?;
+        assert_eq!(cap.caplet_floorlets().len(), 8);
+        let mut sum = 0.0;
+        for caplet in cap.caplet_floorlets() {
+            let trade =
+                CapletFloorletTrade::new(caplet.clone(), reference, NOTIONAL, Side::LongReceive);
+            let result =
+                ClosedFormBlackCapletPricer::new().evaluate(&trade, &[Request::Value], &context)?;
+            sum += result
+                .price()
+                .ok_or_else(|| QSError::ValueNotSetErr("Caplet price".into()))?;
+        }
+        let trade = CapFloorTrade::new(cap, reference, NOTIONAL, Side::LongReceive);
+        let result =
+            ClosedFormBlackCapPricer::new().evaluate(&trade, &[Request::Value], &context)?;
+        let premium = result
+            .price()
+            .ok_or_else(|| QSError::ValueNotSetErr("Cap premium".into()))?;
+        assert!(
+            (premium - sum).abs() < 1e-6,
+            "cap {premium} USD, strip {sum} USD"
+        );
+        Ok(())
+    }
 
     /// Checks that the example's multi-period cap is worth more than its first caplet.
     #[test]

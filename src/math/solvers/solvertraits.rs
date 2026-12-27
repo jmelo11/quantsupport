@@ -19,14 +19,47 @@ pub enum SolutionStatus {
 /// Solution container returned by solvers.
 #[derive(Debug)]
 pub struct OptimizerSolution<X, F = f64> {
+    x: X,
+    f: F,
+    status: SolutionStatus,
+    jacobian: Option<Matrix<f64>>,
+}
+
+impl<X, F> OptimizerSolution<X, F> {
+    /// Records the trial parameters, residual, convergence status and optional Jacobian.
+    #[must_use]
+    pub const fn new(x: X, f: F, status: SolutionStatus, jacobian: Option<Matrix<f64>>) -> Self {
+        Self {
+            x,
+            f,
+            status,
+            jacobian,
+        }
+    }
+
     /// The solution value (e.g. the root or parameter vector).
-    pub x: X,
+    #[must_use]
+    pub const fn x(&self) -> &X {
+        &self.x
+    }
+
     /// Objective value at the solution (often residual / function value).
-    pub f: F,
+    #[must_use]
+    pub const fn f(&self) -> &F {
+        &self.f
+    }
+
     /// Solver status indicating convergence or not.
-    pub status: SolutionStatus,
+    #[must_use]
+    pub const fn status(&self) -> &SolutionStatus {
+        &self.status
+    }
+
     /// Optional Jacobian captured at the solution point.
-    pub jacobian: Option<Matrix<f64>>,
+    #[must_use]
+    pub const fn jacobian(&self) -> Option<&Matrix<f64>> {
+        self.jacobian.as_ref()
+    }
 }
 
 /// Trait for a continuous function (or objective) over `X`.
@@ -104,21 +137,21 @@ where
         for _ in 0..self.max_iter() {
             fval = f.call(&x)?;
             if fval.abs() < self.ftol() {
-                return Ok(OptimizerSolution {
+                return Ok(OptimizerSolution::new(
                     x,
-                    f: fval,
-                    status: SolutionStatus::Converged,
-                    jacobian: None,
-                });
+                    fval,
+                    SolutionStatus::Converged,
+                    None,
+                ));
             }
             x = x - self.step(&x, f, fval)?;
         }
-        Ok(OptimizerSolution {
+        Ok(OptimizerSolution::new(
             x,
-            f: fval,
-            status: SolutionStatus::NotConverged,
-            jacobian: None,
-        })
+            fval,
+            SolutionStatus::NotConverged,
+            None,
+        ))
     }
 }
 

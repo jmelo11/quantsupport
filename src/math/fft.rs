@@ -1,8 +1,9 @@
-//! Radix-2 Cooley–Tukey Fast Fourier Transform (forward DFT).
+//! Radix-2 Cooley–Tukey fast Fourier transform (forward DFT).
 //!
-//! Operates **in-place** on slices of [`Complex<T>`](num_complex::Complex) whose length
-//! is a power of two, with empty and singleton slices accepted as no-ops.
-//! The scalar `T` must implement [`Scalar`](crate::ad::scalar::Scalar).
+//! The transform updates the real and imaginary parts of each
+//! [complex sample](crate::math::fft::Complex) in place using the
+//! [scalar operations](crate::ad::scalar::Scalar) of `T`. The length must be a power of two.
+//! Empty and single-element slices remain unchanged.
 //!
 //! # Example
 //! ```
@@ -15,22 +16,36 @@
 //!     Complex::new(1.0, 0.0),
 //! ];
 //! fft(&mut data).unwrap();
-//! assert!((data[0].re - 4.0).abs() < 1e-12);
+//! assert!((data[0].re() - 4.0).abs() < 1e-12);
 //! ```
 
 use crate::ad::scalar::Scalar;
 use crate::utils::errors::{QSError, Result};
 
-/// Minimal complex number that only requires [`Scalar`].
+/// Real and imaginary components of a Fourier sample.
 ///
-/// Unlike `num_complex::Complex<T>`, this does not require `T: Num`, which
-/// makes it compatible with expression-template AD types like `Recorded`.
+/// Both components use the same [`Scalar`] type. Use `f64` for numerical
+/// values or `Recorded` to differentiate through the transform.
 #[derive(Clone, Copy, Debug)]
 pub struct Complex<T> {
     /// Real part.
-    pub re: T,
+    re: T,
     /// Imaginary part.
-    pub im: T,
+    im: T,
+}
+
+impl<T: Scalar> Complex<T> {
+    /// Real part.
+    #[must_use]
+    pub const fn re(&self) -> T {
+        self.re
+    }
+
+    /// Imaginary part.
+    #[must_use]
+    pub const fn im(&self) -> T {
+        self.im
+    }
 }
 
 impl<T: Scalar> Complex<T> {
@@ -187,28 +202,30 @@ mod tests {
 
     // FFT of all ones (DC signal) → [N, 0, 0, …, 0].
     #[test]
-    fn dc_signal() {
+    fn dc_signal() -> crate::TestResult {
         let n = 4;
         let mut data: Vec<Complex<f64>> = vec![Complex::new(1.0, 0.0); n];
-        fft(&mut data).expect("fft should succeed");
+        fft(&mut data)?;
         assert!(approx(data[0].re, 4.0));
         for item in data.iter().skip(1) {
             assert!(approx(item.re, 0.0));
             assert!(approx(item.im, 0.0));
         }
+        Ok(())
     }
 
     // FFT of delta: [1, 0, 0, …] → all ones.
     #[test]
-    fn delta_function() {
+    fn delta_function() -> crate::TestResult {
         let n = 8;
         let mut data: Vec<Complex<f64>> = vec![Complex::new(0.0, 0.0); n];
         data[0] = Complex::new(1.0, 0.0);
-        fft(&mut data).expect("fft");
+        fft(&mut data)?;
         for item in &data {
             assert!(approx(item.re, 1.0));
             assert!(approx(item.im, 0.0));
         }
+        Ok(())
     }
 
     // Non-power-of-two should error.
@@ -220,23 +237,30 @@ mod tests {
 
     // Parseval's theorem: sum |X[k]|² = N * sum |x[n]|².
     #[test]
-    fn parseval() {
+    fn parseval() -> crate::TestResult {
         let original: Vec<Complex<f64>> = vec![
             Complex::new(1.0, 0.0),
             Complex::new(2.0, 0.0),
             Complex::new(3.0, 0.0),
             Complex::new(4.0, 0.0),
         ];
-        let energy_time: f64 = original.iter().map(|z| z.re * z.re + z.im * z.im).sum();
+        let energy_time: f64 = original
+            .iter()
+            .map(|z| f64::mul_add(z.im, z.im, z.re * z.re))
+            .sum();
         let mut data = original;
-        fft(&mut data).expect("fft");
-        let energy_freq: f64 = data.iter().map(|z| z.re * z.re + z.im * z.im).sum();
+        fft(&mut data)?;
+        let energy_freq: f64 = data
+            .iter()
+            .map(|z| f64::mul_add(z.im, z.im, z.re * z.re))
+            .sum();
         assert!(approx(energy_freq, 4.0 * energy_time));
+        Ok(())
     }
 
     // FFT with Recorded scalars.
     #[test]
-    fn adreal_fft_derivative() {
+    fn adreal_fft_derivative() -> crate::TestResult {
         use crate::ad::Recorded;
         use crate::ad::Recording;
 
@@ -251,9 +275,10 @@ mod tests {
             Complex::new(c, z),
             Complex::new(c, z),
         ];
-        fft(&mut data).expect("fft");
+        fft(&mut data)?;
         // X[0] = sum of all inputs = x0 + 1 + 1 + 1 = x0 + 3
-        assert!(approx(data[0].re.value(), n as f64));
+        assert!(approx(data[0].re.value(), f64::from(n)));
         Recording::stop();
+        Ok(())
     }
 }

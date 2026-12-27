@@ -1,8 +1,5 @@
 use crate::{
-    core::{
-        makeinstrument::{resolve_date, MakeInstrument},
-        trade::Side,
-    },
+    core::makeinstrument::{resolve_date, MakeInstrument},
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::equity::futures::Futures,
@@ -41,7 +38,6 @@ pub struct MakeFutures {
     contract_size: Option<f64>,
     currency: Option<Currency>,
     day_counter: Option<DayCounter>,
-    side: Option<Side>,
 }
 
 impl MakeFutures {
@@ -101,13 +97,6 @@ impl MakeFutures {
     #[must_use]
     pub const fn with_day_counter(mut self, dc: DayCounter) -> Self {
         self.day_counter = Some(dc);
-        self
-    }
-
-    /// Sets the side (defaults to `LongReceive`).
-    #[must_use]
-    pub const fn with_side(mut self, side: Side) -> Self {
-        self.side = Some(side);
         self
     }
 }

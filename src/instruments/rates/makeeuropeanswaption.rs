@@ -417,15 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn test_build_swaption_success() {
+    fn test_build_swaption_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(result.is_ok(), "expected swaption build to succeed");
 
-        let swaption = result.unwrap();
+        let swaption = result?;
         assert_eq!(swaption.identifier(), "swaption_test");
         assert_eq!(swaption.currency(), Currency::USD);
         assert_eq!(swaption.market_index(), MarketIndex::SOFR);
         assert_eq!(swaption.strike(), 0.03);
+        Ok(())
     }
 
     #[test]

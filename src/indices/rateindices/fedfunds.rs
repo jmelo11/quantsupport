@@ -1,4 +1,4 @@
-//! FEDFUNDS conventions, checked against QuantLib 5f4811e7e03b.
+//! FEDFUNDS conventions.
 
 use serde::{Deserialize, Serialize};
 

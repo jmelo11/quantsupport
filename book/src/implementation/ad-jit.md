@@ -313,7 +313,7 @@ reproducible for a fixed thread-pool size. Callers apply their own
 normalization.
 
 Reusing code and refreshing market data are separate steps.
-`XvaEngine::update_market` refreshes the market data and calibration. The next
+`XVAEngine::update_market` refreshes the market data and calibration. The next
 `prepare` refreshes the coefficients and their risk map. Matching code is
 reused. A changed contract, model layout, or collateral agreement may need a
 new recording and compilation. See the

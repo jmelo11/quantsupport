@@ -91,7 +91,7 @@ pub mod test_support {
     /// # Errors
     /// Rejects malformed tenor strings.
     pub fn p(text: &str) -> Result<Period> {
-        Period::from_str(text)
+        text.parse()
     }
 
     /// Common market date used by resolution tests.
@@ -211,7 +211,7 @@ pub mod test_support {
     /// Defines a relative-date floating French loan without an initial rate override.
     ///
     /// # Errors
-    /// Propagates errors constructing the fixture's tenor inputs.
+    /// Propagates errors constructing tenors or resolving index conventions.
     pub fn loan() -> Result<MakeLoan<Recorded>> {
         Ok(MakeLoan::default()
             .with_identifier("loan".into())
@@ -224,7 +224,7 @@ pub mod test_support {
                 0.01,
                 None,
                 None,
-            )]))
+            )?]))
     }
 }
 
@@ -247,7 +247,7 @@ mod tests {
         let relative = MakeFixedRateDeposit::<f64>::default()
             .with_identifier("deposit".into())
             .with_start_tenor(Period::new(0, TimeUnit::Days))
-            .with_tenor(Period::new(1, TimeUnit::Years))
+            .with_maturity_tenor(Period::new(1, TimeUnit::Years))
             .with_currency(Currency::EUR)
             .with_notional(100.0)
             .with_rate(0.03)
@@ -382,7 +382,7 @@ mod tests {
             reference(),
             reference(),
             reference(),
-        );
+        )?;
         coupon.set_fixing(0.02);
         let fixed_observation =
             maker.with_coupons(vec![CashflowType::FloatingRateCoupon(coupon.into())]);

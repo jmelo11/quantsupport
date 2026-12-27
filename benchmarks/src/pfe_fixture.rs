@@ -37,7 +37,7 @@ fn create_swaps(n: usize, ref_date: Date) -> Vec<SwapTrade<f64>> {
         25_000_000.0,
         50_000_000.0,
     ];
-    let sides = [Side::LongReceive, Side::PayShort];
+    let sides = [Side::LongReceive, Side::ShortPay];
     let fixed_freqs = [
         Frequency::Semiannual,
         Frequency::Quarterly,
@@ -82,7 +82,7 @@ fn create_swaps(n: usize, ref_date: Date) -> Vec<SwapTrade<f64>> {
 }
 
 /// Fixed trades, discount curve and path count used by repeated full-pipeline evaluations.
-pub struct SwapPfeFixture {
+pub struct SwapPFEFixture {
     trades: Vec<SwapTrade<f64>>,
     curve: DiscountTermStructure<f64>,
     reference: Date,
@@ -90,7 +90,7 @@ pub struct SwapPfeFixture {
 }
 
 /// Cubes and cost boundaries from one complete inspection/simulation/evaluation.
-pub struct SwapPfeRun {
+pub struct SwapPFERun {
     result: ExposureResult,
     claims: usize,
     requests: usize,
@@ -98,7 +98,7 @@ pub struct SwapPfeRun {
     evaluation_ms: f64,
 }
 
-impl SwapPfeRun {
+impl SwapPFERun {
     /// Borrows all per-trade cubes without normalizing or aggregating them.
     #[must_use]
     pub const fn result(&self) -> &ExposureResult {
@@ -126,7 +126,7 @@ impl SwapPfeRun {
     }
 }
 
-impl SwapPfeFixture {
+impl SwapPFEFixture {
     /// Constructs the original mixed-maturity portfolio and fixed-seed path workload.
     #[must_use]
     pub fn new(trades: usize, paths: usize) -> Self {
@@ -146,7 +146,7 @@ impl SwapPfeFixture {
     ///
     /// # Errors
     /// Propagates path-generation and claim-evaluation failures.
-    pub fn run(&self, expire_requests: bool) -> Result<SwapPfeRun> {
+    pub fn run(&self, expire_requests: bool) -> Result<SwapPFERun> {
         let start = Instant::now();
         let dc = DayCounter::Actual365;
 
@@ -173,18 +173,18 @@ impl SwapPfeFixture {
         let mut netting_set = NettingSet::new(all_claims, Box::new(discount_policy));
 
         let mut inspector = PreprocessorExecutor::new();
-        inspector.visit(std::iter::once(&mut netting_set));
+        inspector.visit(std::iter::once(&mut netting_set))?;
         let mut requests = inspector.requests().to_vec();
         if !expire_requests {
             for request in &mut requests {
-                request.expiration_date = None;
+                request.set_expiration_date(None);
             }
         }
 
         // 3. Build LGM market model (single-currency USD)
-        let usd_rate = LgmRateModel::new(0.05, 0.005, &self.curve);
+        let usd_rate = LGMRateModel::new(0.05, 0.005, &self.curve);
 
-        let mut model = LgmMarketModel::new(Currency::USD, MarketIndex::SOFR, self.reference, dc)
+        let mut model = LGMMarketModel::new(Currency::USD, MarketIndex::SOFR, self.reference, dc)
             .with_n_paths(self.paths)
             .with_seed(42);
 
@@ -217,7 +217,7 @@ impl SwapPfeFixture {
         let setup_ms = start.elapsed().as_secs_f64() * 1e3;
         let evaluation = Instant::now();
         let result = evaluator.evaluate(&trades_map)?;
-        Ok(SwapPfeRun {
+        Ok(SwapPFERun {
             result,
             claims: claims.len(),
             requests: request_count,

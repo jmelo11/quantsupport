@@ -1,4 +1,4 @@
-//! Borrowed market inputs with independent constructed objects for a scenario.
+//! Revaluation under market shocks using the base market's quotes and fixings.
 
 use std::{
     cell::RefCell,
@@ -38,8 +38,25 @@ use crate::{
     },
 };
 
+/// Identifies the base market and sequence of shocks used to calibrate a scenario.
+/// A change to the base quotes or a fresh calibration invalidates the previous
+/// scenario curves, even when the shocks themselves stay the same.
+#[derive(Default)]
+enum CacheOwner {
+    #[default]
+    Unbound,
+    Base(Rc<()>),
+    Scenario {
+        inputs: Rc<()>,
+        shocks: Scenario,
+    },
+}
+
+/// Curves, volatility markets and simulations available for a valuation.
+/// The dependency maps identify which markets need recalibration after a shock.
 #[derive(Default)]
 struct CachedMarket {
+    owner: CacheOwner,
     elements: ConstructedElementStore,
     snapshots: HashMap<MarketIndex, Rc<BootstrappedCurve>>,
     affected_curves: HashMap<MarketIndex, bool>,
@@ -47,26 +64,74 @@ struct CachedMarket {
     affected_cubes: HashMap<MarketIndex, bool>,
 }
 
-/// Cache owned by one market view. Clones refer to the same constructed objects.
+/// Stores calibrated curves, volatility markets and simulations for reuse
+/// across valuations with the same market inputs.
 ///
-/// A cache must be discarded when its base inputs or shock definitions change.
+/// Clones share the stored markets. Before reusing a scenario calibration,
+/// the cache checks that both the base market and the order of the shocks match.
 #[derive(Clone, Default)]
 pub struct MarketCache(Rc<RefCell<CachedMarket>>);
 
 impl MarketCache {
-    /// Number of discount curves currently materialized in this owner-local cache.
-    /// This read does not request or construct any market dependencies.
+    /// Creates an empty cache reserved for the unshocked market of a pricing context.
+    /// Use [`Self::default`] for a cache shared by scenario views.
+    #[must_use]
+    pub fn for_context() -> Self {
+        Self(Rc::new(RefCell::new(CachedMarket {
+            owner: CacheOwner::Base(Rc::new(())),
+            ..CachedMarket::default()
+        })))
+    }
+
+    fn replacement_owner(&self) -> CacheOwner {
+        if matches!(self.0.borrow().owner, CacheOwner::Base(_)) {
+            CacheOwner::Base(Rc::new(()))
+        } else {
+            CacheOwner::Unbound
+        }
+    }
+
+    fn bind(&self, base: &Self, scenario: &Scenario) {
+        if Rc::ptr_eq(&self.0, &base.0) {
+            return;
+        }
+        let base = base.0.borrow();
+        let CacheOwner::Base(inputs) = &base.owner else {
+            unreachable!("PricingContext owns a base cache")
+        };
+        let mut cached = self.0.borrow_mut();
+        if let CacheOwner::Scenario {
+            inputs: previous,
+            shocks,
+        } = &cached.owner
+        {
+            if Rc::ptr_eq(previous, inputs) && shocks == scenario {
+                return;
+            }
+            *cached = CachedMarket::default();
+        }
+        cached.owner = CacheOwner::Scenario {
+            inputs: Rc::clone(inputs),
+            shocks: scenario.clone(),
+        };
+    }
+
+    /// Counts the discount curves available for pricing without further calibration.
     #[must_use]
     pub fn discount_curve_count(&self) -> usize {
         self.0.borrow().elements.discount_curves().len()
     }
 
-    /// Releases all constructed objects and calibration snapshots in this cache.
+    /// Discards calibrated curves, volatility surfaces and simulated paths before the next valuation.
     pub fn clear(&self) {
-        *self.0.borrow_mut() = CachedMarket::default();
+        let owner = self.replacement_owner();
+        *self.0.borrow_mut() = CachedMarket {
+            owner,
+            ..CachedMarket::default()
+        };
     }
 
-    /// Replaces the cache with constructed objects and curve calibration snapshots.
+    /// Stores the market and its curve calibrations for valuations on the same inputs.
     ///
     /// Supplied curves and volatility markets are marked as unaffected by shocks.
     /// The caller must ensure they match the view's base inputs and scenario.
@@ -90,7 +155,9 @@ impl MarketCache {
             .keys()
             .map(|index| (index.clone(), false))
             .collect();
+        let owner = self.replacement_owner();
         *self.0.borrow_mut() = CachedMarket {
+            owner,
             elements,
             snapshots: snapshots
                 .into_iter()
@@ -103,11 +170,11 @@ impl MarketCache {
     }
 }
 
-/// A market-data provider borrowing a base context and owning a scenario cache.
+/// Supplies the market data needed to reprice trades under a specified scenario.
 ///
-/// Quotes and historical fixings remain in the base context. Construction follows
-/// the pricer's market-data request and the dependencies of its requested objects.
-/// Unchanged curves reuse calibration results through independent AD wrappers.
+/// For example, a swap rate shock can require recalibrating the projection
+/// curve while leaving the discount curve unchanged. The view reuses unaffected
+/// calibrations and keeps scenario sensitivities separate from base-market risk.
 pub struct MarketView<'a> {
     base: &'a PricingContext,
     scenario: Scenario,
@@ -127,7 +194,7 @@ impl<'a> MarketView<'a> {
         self.base
     }
 
-    /// Creates a view with an empty construction cache.
+    /// Selects a market scenario and calibrates the required curves on the first pricing request.
     ///
     /// This constructor does not validate the scenario. Prefer
     /// [`Scenario::apply`] when shocks must be checked against the base inputs.
@@ -140,19 +207,30 @@ impl<'a> MarketView<'a> {
         }
     }
 
-    /// Reuses a cache belonging to the same base inputs and scenario definition.
+    /// Reuses the calibrated curves and volatility surfaces for the same base market and ordered shocks.
     ///
-    /// Bindings use this to retain requested objects across calls in a scope.
+    /// Switching inputs or shocks rebuilds on the next request. A context-owned
+    /// cache is only used for its own unshocked market. Other views stay independent.
     #[must_use]
     pub fn with_cache(mut self, cache: MarketCache) -> Self {
-        self.cache = cache;
+        let context_owned = matches!(cache.0.borrow().owner, CacheOwner::Base(_));
+        if !context_owned
+            || (self.scenario.shocks().is_empty()
+                && Rc::ptr_eq(&cache.0, &self.base.request_cache().0))
+        {
+            self.cache = cache;
+        }
         self
     }
 
-    /// Creates a lazy, unshocked view using the context's shared request cache.
+    /// Prices on the unshocked market, reusing curves calibrated by the context.
     #[must_use]
     pub fn base(context: &'a PricingContext) -> Self {
-        Self::new(context, Scenario::default()).with_cache(context.request_cache().clone())
+        Self {
+            base: context,
+            scenario: Scenario::default(),
+            cache: context.request_cache().clone(),
+        }
     }
 
     /// Checks whether the active scenario affects any of the supplied quote identifiers.
@@ -464,7 +542,7 @@ impl<'a> MarketView<'a> {
             ModelConfiguration::HullWhite {
                 parameter_source, ..
             }
-            | ModelConfiguration::Lgm {
+            | ModelConfiguration::LGM {
                 parameter_source, ..
             } => match parameter_source {
                 ParameterSource::Calibrated(configuration) => Some(configuration),
@@ -596,6 +674,8 @@ impl MarketDataProvider for MarketView<'_> {
     }
 
     fn handle_request(&self, request: &MarketDataRequest) -> Result<MarketData> {
+        // Two live views can take turns using clones of one cache.
+        self.cache.bind(self.base.request_cache(), &self.scenario);
         if let Some(elements) = request.constructed_elements_request() {
             for element in elements {
                 match element {
@@ -680,6 +760,82 @@ mod tests {
         ])
     }
 
+    fn one_year_discount(view: &MarketView<'_>) -> Result<f64> {
+        let market = view.handle_request(&request(MarketIndex::ESTR))?;
+        let curve = market
+            .constructed_elements()
+            .discount_curve(&MarketIndex::ESTR)
+            .ok_or_else(|| QSError::NotFoundErr("ESTR".into()))?;
+        let discount = curve.curve().discount_factor(Date::new(2027, 2, 24))?;
+        Ok(discount.value())
+    }
+
+    #[test]
+    fn interleaved_views_rebuild_only_for_changed_shocks() -> Result<()> {
+        let context = context()?;
+        let shared = MarketCache::default();
+        let absolute = Shock::exact("ZeroRate_EUR_ESTR_1Y", 0.0001, ScenarioType::Absolute);
+        let relative = Shock::new("ESTR", 0.10, ScenarioType::Relative);
+        let scenarios = [
+            Scenario::new(vec![absolute.clone()]),
+            Scenario::new(vec![Shock::exact(
+                "ZeroRate_EUR_ESTR_1Y",
+                -0.0001,
+                ScenarioType::Absolute,
+            )]),
+            Scenario::new(vec![absolute.clone(), relative.clone()]),
+            Scenario::new(vec![relative, absolute]),
+        ];
+        let views = scenarios
+            .iter()
+            .map(|scenario| Ok(scenario.apply(&context)?.with_cache(shared.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let values = scenarios
+            .iter()
+            .map(|scenario| one_year_discount(&scenario.apply(&context)?))
+            .collect::<Result<Vec<_>>>()?;
+        assert!((values[0] - values[1]).abs() > 1e-5);
+        assert!((values[2] - values[3]).abs() > 1e-6);
+        for index in [0, 1, 0, 2, 3, 0] {
+            assert!((one_year_discount(&views[index])? - values[index]).abs() < 1e-12);
+        }
+        let first = shared.0.borrow().snapshots[&MarketIndex::ESTR].clone();
+        let same = scenarios[0].apply(&context)?.with_cache(shared.clone());
+        assert!((one_year_discount(&same)? - values[0]).abs() < 1e-12);
+        assert!(Rc::ptr_eq(
+            &first,
+            &shared.0.borrow().snapshots[&MarketIndex::ESTR]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_cache_tracks_input_replacement_and_protects_base_objects() -> Result<()> {
+        let base = context()?;
+        let scenario = Scenario::new(vec![Shock::new("ESTR", 0.0001, ScenarioType::Absolute)]);
+        let shared = MarketCache::default();
+        let original = one_year_discount(&scenario.apply(&base)?.with_cache(shared.clone()))?;
+        let mut quotes = base.quote_store().clone();
+        quotes.add_quote(Quote::new(
+            "ZeroRate_EUR_ESTR_1Y".parse()?,
+            QuoteLevels::with_mid(0.06),
+        ));
+        let changed = base.clone().with_quote_store(quotes);
+        let expected = one_year_discount(&scenario.apply(&changed)?)?;
+        assert!((original - expected).abs() > 0.01);
+        let replacement = scenario.apply(&changed)?.with_cache(shared);
+        assert!((one_year_discount(&replacement)? - expected).abs() < 1e-12);
+
+        let base_value = one_year_discount(&MarketView::base(&base))?;
+        for cache in [base.request_cache(), changed.request_cache()] {
+            let shocked = scenario.apply(&base)?.with_cache(cache.clone());
+            assert!((one_year_discount(&shocked)? - original).abs() < 1e-12);
+            assert!((one_year_discount(&MarketView::base(&base))? - base_value).abs() < 1e-12);
+        }
+        assert_eq!(changed.request_cache().discount_curve_count(), 0);
+        Ok(())
+    }
+
     #[test]
     fn requested_dependencies_are_cached_without_constructing_unrelated_markets() -> Result<()> {
         let mut context = context()?;
@@ -712,7 +868,7 @@ mod tests {
         let first = view.handle_request(&request(index.clone()))?;
         let second = view.handle_request(&request(index.clone()))?;
         assert!(std::ptr::eq(
-            &*first
+            &raw const *first
                 .constructed_elements()
                 .discount_curve(&index)
                 .ok_or_else(|| QSError::NotFoundErr("funding".into()))?
@@ -736,25 +892,33 @@ mod tests {
         Ok(())
     }
 
+    /// Both copies must retain all zero-rate pillars, even when detached.
+    fn estr_pillars(element: &DiscountCurveElement) -> Result<Vec<Recorded>> {
+        let curve = element.curve();
+        let pillars = curve
+            .pillars()
+            .ok_or_else(|| QSError::NotFoundErr("ESTR zero-rate pillars".into()))?;
+        assert_eq!(pillars.len(), 3);
+        Ok(pillars.into_iter().map(|(_, value)| *value).collect())
+    }
+
     #[test]
     fn unchanged_curve_copies_detach_recorded_inputs_and_preserve_base_pillars() -> Result<()> {
         let mut context = context()?;
         context.initialize()?;
+        let _scope = crate::ad::RecordingScope::new();
         Recording::start();
-        let mut element = context
+        let mut base = context
             .constructed_elements()
             .discount_curve(&MarketIndex::ESTR)
             .ok_or_else(|| QSError::NotFoundErr("ESTR".into()))?
             .clone();
-        element.curve_mut().register_pillars();
-        let base_nodes: Vec<_> = element
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, value)| value.identity())
-            .collect();
-        assert!(base_nodes.iter().all(Option::is_some));
+        base.curve_mut().register_pillars();
+        let original = estr_pillars(&base)?;
+        assert!(original.iter().all(Recorded::is_recorded));
+
+        // This spread shock leaves the ESTR zero rates unchanged. Registering the copy
+        // must give it independent inputs without altering the original.
         let scenario = Scenario::new(vec![Shock::new(
             "OTHER:SPREAD",
             0.005,
@@ -762,48 +926,31 @@ mod tests {
         )]);
         let view = scenario.apply(&context)?;
         let mut market = view.handle_request(&request(MarketIndex::ESTR))?;
-        let curve = market
+        let copy = market
             .constructed_elements_mut()
             .discount_curves_mut()
             .get_mut(&MarketIndex::ESTR)
             .ok_or_else(|| QSError::NotFoundErr("ESTR view".into()))?;
-        assert!(curve
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .all(|(_, value)| value.identity().is_none()));
-        curve.curve_mut().register_pillars();
-        let view_nodes: Vec<_> = curve
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, value)| value.identity())
-            .collect();
-        assert!(view_nodes
-            .iter()
-            .zip(&base_nodes)
-            .all(|(view, base)| view != base));
-        assert_eq!(
-            element
-                .curve()
-                .pillars()
-                .unwrap_or_default()
-                .iter()
-                .map(|(_, value)| value.identity())
-                .collect::<Vec<_>>(),
-            base_nodes
-        );
-        let factor: Recorded = curve.curve().discount_factor(Date::new(2027, 2, 24))?;
+        assert!(estr_pillars(copy)?.iter().all(|value| !value.is_recorded()));
+        copy.curve_mut().register_pillars();
+        let registered = estr_pillars(copy)?;
+        for ((before, after), independent) in
+            original.iter().zip(estr_pillars(&base)?).zip(&registered)
+        {
+            assert_eq!(before.identity(), after.identity());
+            assert!(independent.is_recorded());
+            assert_ne!(before.identity(), independent.identity());
+            assert_eq!(before.value(), independent.value());
+        }
+
+        let factor = copy.curve().discount_factor(Date::new(2027, 2, 24))?;
         factor.differentiate()?;
-        assert!(element
-            .curve()
-            .pillars()
-            .unwrap_or_default()
-            .iter()
-            .all(|(_, value)| value.derivative().is_ok_and(|value| value.value() == 0.0)));
-        Recording::stop();
+        assert!(registered.iter().any(|value| value
+            .derivative()
+            .is_ok_and(|risk| risk.value().abs() > 0.0)));
+        for input in original {
+            assert_eq!(input.derivative()?.value(), 0.0);
+        }
         Ok(())
     }
 

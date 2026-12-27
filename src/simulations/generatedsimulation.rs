@@ -50,7 +50,7 @@ impl GeneratedMonteCarloSimulation {
 }
 
 impl MonteCarloSimulation<Recorded> for GeneratedMonteCarloSimulation {
-    /// Returns a materialized path with its original numerical risk boundary.
+    /// Returns the stored paths, detached from model and market derivatives.
     fn path(&self) -> &Vec<Vec<Recorded>> {
         &self.paths
     }
@@ -82,7 +82,7 @@ impl Pillars<Recorded> for GeneratedMonteCarloSimulation {
         None
     }
 
-    /// Registers current labelled market pillars as independent compiler inputs.
+    /// Stored simulations have no market inputs to register.
     fn register_pillars(&mut self) {}
 }
 

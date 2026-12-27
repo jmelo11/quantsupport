@@ -6,12 +6,12 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
     xva::{
-        aggregator::XvaAggregatorFactory,
+        aggregator::XVAAggregatorFactory,
         claimevaluationstrategy::ClaimEvaluationStrategy,
         contigentclaim::ContingentClaim,
         nettingset::NettingSet,
         visitors::exposureevaluator::{
-            ExposureResult, NpvCube, VariationMarginSimulation, XvaModelSetup, XvaValue,
+            ExposureResult, NPVCube, VariationMarginSimulation, XVAModelSetup, XVAValue,
         },
     },
 };
@@ -22,12 +22,12 @@ use std::{
     hash::BuildHasher,
 };
 
-/// Numerical execution owned and rebound by the existing `XvaEngine`.
+/// Numerical execution owned and rebound by the existing `XVAEngine`.
 ///
-/// Prepared state owns numeric coefficients, first-risk maps and native code.
+/// Prepared state owns the model coefficients, their Jacobian and the compiled code.
 /// The engine invalidates changed claim/CSA bindings and refreshes market
 /// coefficients before reusing compatible native code.
-pub struct XvaExecution {
+pub struct XVAExecution {
     program: CompiledProgram,
     market: MarketPathPlan<f64>,
     parameters: Vec<f64>,
@@ -45,7 +45,7 @@ struct Chunk {
     gradient: Vec<f64>,
 }
 
-impl XvaExecution {
+impl XVAExecution {
     /// Captures a supported market/claim/aggregation setup and compiles a reusable path program.
     ///
     /// # Errors
@@ -55,13 +55,13 @@ impl XvaExecution {
     pub fn prepare<S, H1, H2, H3>(
         dates: &[Date],
         trades: &HashMap<String, &[ContingentClaim], H1>,
-        factories: &HashMap<String, Vec<Box<dyn XvaAggregatorFactory>>, H2>,
+        factories: &HashMap<String, Vec<Box<dyn XVAAggregatorFactory>>, H2>,
         margins: &HashMap<String, VariationMarginSimulation, H3>,
         setup: &S,
         previous: Option<&Self>,
     ) -> Result<Self>
     where
-        S: XvaModelSetup,
+        S: XVAModelSetup,
         H1: BuildHasher,
         H2: BuildHasher,
         H3: BuildHasher,
@@ -96,8 +96,8 @@ impl XvaExecution {
             for (ns, name) in netting_sets.iter().enumerate() {
                 let mut plans = Vec::new();
                 for factory in factories.get(name).into_iter().flatten() {
-                    let bundle = factory.create_aggregator(dates[0], dates);
-                    let plan = bundle.aggregator.compiled_plan(dates).ok_or_else(|| {
+                    let bundle = factory.create_aggregator(dates[0], dates)?;
+                    let plan = bundle.aggregator().compiled_plan(dates).ok_or_else(|| {
                         QSError::NotImplementedErr(format!(
                             "aggregator {} has no compiled path plan",
                             factory.name()
@@ -107,9 +107,9 @@ impl XvaExecution {
                     parameters.extend(plan.coefficients());
                     plans.push((plan.numerical(), start..parameters.len()));
                     measures.push((ns, factory.name().to_owned()));
-                    for (label, leaf) in bundle.leaves {
+                    for (label, leaf) in bundle.leaves() {
                         labels.push(format!("{name}.{label}"));
-                        leaves.push(leaf);
+                        leaves.push(*leaf);
                     }
                 }
                 aggregations.push(plans);
@@ -233,7 +233,7 @@ impl XvaExecution {
         self.program.shares_code_with(&previous.program)
     }
 
-    /// Executes the native path kernel in parallel and returns cubes, adjustments and first risk.
+    /// Executes the native path kernel in parallel and returns cubes, adjustments and first derivatives.
     ///
     /// Each worker owns fixed input/output buffers. Random draws match the capture
     /// model's Sobol dimensions and antithetic pairing. Path normalization is
@@ -283,27 +283,22 @@ impl XvaExecution {
             .measures
             .iter()
             .zip(adjustments)
-            .map(|((ns, measure), value)| XvaValue {
-                netting_set: self.netting_sets[*ns].clone(),
-                measure: measure.clone(),
-                value,
+            .map(|((ns, measure), value)| {
+                XVAValue::new(self.netting_sets[*ns].clone(), measure.clone(), value)
             })
             .collect();
-        Ok(ExposureResult {
-            cubes: self
-                .netting_sets
-                .iter()
-                .cloned()
-                .zip(cubes)
-                .map(|(trade_id, npvs)| NpvCube {
-                    trade_id,
-                    dates: self.dates.clone(),
-                    npvs,
-                })
-                .collect(),
-            xva_values: Some(values),
-            sensitivities: Some(sensitivities.into_iter().collect()),
-        })
+        let cubes = self
+            .netting_sets
+            .iter()
+            .cloned()
+            .zip(cubes)
+            .map(|(trade_id, npvs)| NPVCube::new(trade_id, self.dates.clone(), npvs))
+            .collect();
+        Ok(ExposureResult::new(
+            cubes,
+            Some(values),
+            Some(sensitivities.into_iter().collect()),
+        ))
     }
 
     /// Evaluates a deterministic range of paths into private cube and gradient buffers.
@@ -438,8 +433,9 @@ fn claim_key(claim: &ContingentClaim) -> Option<String> {
             claim.realized_fixing().map(f64::to_bits)
         ),
         claim.partial_fixing().map(|partial| (
-            partial.realized_accrual_factor.to_bits(),
-            partial.original_accrual_start
+            partial.realized_accrual_factor().to_bits(),
+            partial.original_accrual_start(),
+            claim.forecast_start()
         ))
     ))
 }

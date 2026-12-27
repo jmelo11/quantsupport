@@ -6,7 +6,7 @@ each held in its own store:
 - `QuoteStore` holds the prices or rates used for calibration on a reference
   date.
 - `FixingStore` holds past index fixings.
-- `FxStore` holds spot exchange rates.
+- `FXStore` holds spot exchange rates.
 
 A pricing context combines these stores with the configuration that says how to
 build curves and other market objects.
@@ -136,7 +136,7 @@ gives the details.
 
 ## FX observations
 
-A rate stored in `FxStore` from a base currency to a quote currency is the
+A rate stored in `FXStore` from a base currency to a quote currency is the
 number of quote-currency units per one base unit. Storing USD→CLP at 935 means
 one USD buys 935 CLP.
 

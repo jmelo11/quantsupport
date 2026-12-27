@@ -27,6 +27,7 @@ impl<T: Scalar> TenorBasedZeroRateTermStructure<T> {
     ///
     /// # Errors
     /// Rejects empty, mismatched, unordered or non-finite curve data and negative tenors.
+    /// The interpolation and compounding rules are those of [`ZeroRateTermStructure::new`].
     pub fn new(
         reference_date: Date,
         tenors: Vec<Period>,
@@ -82,18 +83,7 @@ where
     /// Rolls the reference date while preserving the tenors and zero rates.
     ///
     /// # Errors
-    /// Returns an error for differentiate rolls or invalid shifted pillar dates.
-    pub fn advance_to_period(
-        &self,
-        period: Period,
-    ) -> Result<Rc<dyn InterestRatesTermStructure<T>>> {
-        self.advance_to_date(self.reference_date() + period)
-    }
-
-    /// Rolls the reference date while preserving the tenors and zero rates.
-    ///
-    /// # Errors
-    /// Returns an error for differentiate rolls or invalid shifted pillar dates.
+    /// Returns an error for a reference date before the curve origin or invalid shifted pillar dates.
     pub fn advance_to_date(&self, date: Date) -> Result<Rc<dyn InterestRatesTermStructure<T>>> {
         if date < self.reference_date() {
             return Err(QSError::InvalidValueErr(
@@ -188,6 +178,26 @@ mod tests {
     use crate::time::enums::TimeUnit;
 
     #[test]
+    fn tenor_curves_validate_rates_before_discounting() {
+        let make_curve = |interpolator, compounding| {
+            TenorBasedZeroRateTermStructure::new(
+                Date::new(2026, 1, 1),
+                vec![
+                    Period::new(0, TimeUnit::Days),
+                    Period::new(1, TimeUnit::Years),
+                ],
+                vec![0.0, 0.01],
+                RateDefinition::new(DayCounter::Actual365, compounding, Frequency::Once),
+                interpolator,
+                false,
+            )
+        };
+        assert!(make_curve(Interpolator::LogLinear, Compounding::Continuous).is_err());
+        assert!(make_curve(Interpolator::Linear, Compounding::Compounded).is_err());
+        assert!(make_curve(Interpolator::Linear, Compounding::Continuous).is_ok());
+    }
+
+    #[test]
     fn tenor_curve_ad_and_roll_match_finite_differences() -> Result<()> {
         let reference = Date::new(2026, 1, 1);
         let tenors = vec![
@@ -197,12 +207,8 @@ mod tests {
         ];
         let rates = vec![0.01, 0.02, 0.03];
         let labels = vec!["0D".into(), "1Y".into(), "2Y".into()];
-        let start = reference
-            .advance(6, TimeUnit::Months)
-            .expect("valid date advancement");
-        let end = reference
-            .advance(18, TimeUnit::Months)
-            .expect("valid date advancement");
+        let start = reference.advance(6, TimeUnit::Months)?;
+        let end = reference.advance(18, TimeUnit::Months)?;
         let make_curve = |rates| {
             TenorBasedZeroRateTermStructure::new(
                 reference,
@@ -252,11 +258,7 @@ mod tests {
             }
         }
         assert!(dual
-            .advance_to_date(
-                reference
-                    .advance(-1, TimeUnit::Days)
-                    .expect("valid date advancement")
-            )
+            .advance_to_date(reference.advance(-1, TimeUnit::Days)?)
             .is_err());
         assert_eq!(element.discount_factor(reference)?.value(), 1.0);
         assert_eq!(element.nodes().map(|nodes| nodes.len()), Some(rates.len()));
@@ -295,9 +297,7 @@ mod tests {
         );
         let rolled = curve.advance_to_date(start)?;
         assert_eq!(rolled.reference_date(), start);
-        assert!(curve
-            .advance_to_period(Period::new(-1, TimeUnit::Days))
-            .is_err());
+        assert!(curve.advance_to_date(reference - 1).is_err());
         assert!(TenorBasedZeroRateTermStructure::<f64>::new(
             reference,
             vec![],

@@ -7,7 +7,7 @@ use crate::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             fixingrequest::FixingRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -208,10 +208,10 @@ impl HandleSensitivities<EquityForwardTrade, EquityForwardState> for EquityForwa
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&ids)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -274,7 +274,7 @@ impl Pricer for EquityForwardPricer {
             market_data: Some(ctx.handle_request(&md_request)?),
         };
 
-        for request in requests {
+        for request in Request::distinct(requests) {
             match request {
                 Request::Value => {
                     let price = self.handle_value(trade, &mut state)?;
@@ -341,7 +341,7 @@ impl Pricer for EquityForwardPricer {
             .with_constructed_elements_request(elements)
             .with_fixings_request(fixings);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -443,7 +443,7 @@ mod tests {
         pricer
     }
     #[test]
-    fn prices_dividends_and_collateral_and_matches_finite_difference_risk() -> Result<()> {
+    fn prices_dividends_and_collateral_and_matches_finite_difference_risk() -> crate::TestResult {
         let spot = 100.0;
         let forward = 0.05;
         let dividend = 0.02;
@@ -456,9 +456,9 @@ mod tests {
         )?;
         let fair = spot * (forward - dividend).exp();
         let expected = 10.0 * (fair - 100.0) * (-payment).exp();
-        assert!((result.price().unwrap() - expected).abs() < 1e-10);
-        assert!((result.fair_rate().unwrap() - fair).abs() < 1e-10);
-        let risk = result.sensitivities().unwrap();
+        assert!((result.price().ok_or("missing price")? - expected).abs() < 1e-10);
+        assert!((result.fair_rate().ok_or("missing fair rate")? - fair).abs() < 1e-10);
+        let risk = result.sensitivities().ok_or("missing sensitivities")?;
         let bumps = [
             ("EQ:SPX", [1e-5, 0.0, 0.0, 0.0]),
             ("forward", [0.0, 1e-5, 0.0, 0.0]),
@@ -467,48 +467,52 @@ mod tests {
         ];
         for (label, bump) in bumps {
             let value = |sign: f64| -> Result<f64> {
-                Ok(pricer()
+                pricer()
                     .evaluate(
                         &position,
                         &[Request::Value],
                         &provider(
-                            spot + sign * bump[0],
-                            forward + sign * bump[1],
-                            Some(dividend + sign * bump[2]),
-                            payment + sign * bump[3],
+                            sign.mul_add(bump[0], spot),
+                            sign.mul_add(bump[1], forward),
+                            Some(sign.mul_add(bump[2], dividend)),
+                            sign.mul_add(bump[3], payment),
                         ),
                     )?
                     .price()
-                    .unwrap())
+                    .ok_or_else(|| QSError::ValueNotSetErr(format!("Bumped price for {label}")))
             };
             let numerical = (value(1.0)? - value(-1.0)?) / 2e-5;
             let index = risk
                 .instrument_keys()
                 .iter()
                 .position(|key| key == label)
-                .unwrap();
+                .ok_or("missing risk factor")?;
             assert!((risk.exposure()[index] - numerical).abs() < 1e-5, "{label}");
         }
         let short = pricer()
             .evaluate(
-                &trade(Side::PayShort)?,
+                &trade(Side::ShortPay)?,
                 &[Request::Value],
                 &provider(spot, forward, Some(dividend), payment),
             )?
             .price()
-            .unwrap();
+            .ok_or("missing price")?;
         assert!((short + expected).abs() < 1e-10);
         Ok(())
     }
     #[test]
-    fn missing_dividends_and_market_data_and_unsupported_requests() -> Result<()> {
+    fn missing_dividends_and_market_data_and_unsupported_requests() -> crate::TestResult {
         let position = trade(Side::LongReceive)?;
         let result = pricer().evaluate(
             &position,
             &[Request::FairRate(0)],
             &provider(100.0, 0.05, None, 0.03),
         )?;
-        assert!((result.fair_rate().unwrap() - 100.0 * 0.05_f64.exp()).abs() < 1e-10);
+        let forward_without_dividends = 100.0 * 0.05_f64.exp();
+        assert!(
+            (result.fair_rate().ok_or("missing fair rate")? - forward_without_dividends).abs()
+                < 1e-10
+        );
         let mut missing = provider(100.0, 0.05, None, 0.03);
         missing.data = MarketData::new(HashMap::new(), missing.data.constructed_elements().clone());
         assert!(pricer()

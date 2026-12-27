@@ -14,7 +14,6 @@ use crate::{
         date::Date,
         daycounter::DayCounter,
         enums::{Frequency, TimeUnit},
-        period::Period,
     },
     utils::errors::{QSError, Result},
 };
@@ -92,6 +91,8 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
     ///
     /// # Errors
     /// Rejects empty, mismatched, unordered or non-finite data and dates before the reference date.
+    /// Log-linear interpolation requires positive zero rates. Periodic or hybrid
+    /// compounding requires a frequency with a defined number of periods per year.
     pub fn new(
         reference_date: Date,
         dates: Vec<Date>,
@@ -113,6 +114,24 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
         if rates.iter().any(|rate| !rate.value().is_finite()) {
             return Err(QSError::InvalidValueErr(
                 "Zero curve rates must be finite".into(),
+            ));
+        }
+        if matches!(interpolator, Interpolator::LogLinear)
+            && rates.iter().any(|rate| rate.value() <= 0.0)
+        {
+            return Err(QSError::InvalidValueErr(
+                "Log-linear interpolation of zero rates requires strictly positive rates".into(),
+            ));
+        }
+        if !matches!(
+            rate_definition.compounding(),
+            Compounding::Simple | Compounding::Continuous
+        ) && matches!(
+            rate_definition.frequency(),
+            Frequency::NoFrequency | Frequency::Once | Frequency::OtherFrequency
+        ) {
+            return Err(QSError::InvalidValueErr(
+                "Periodic compounding requires a periodic frequency".into(),
             ));
         }
         let year_fractions = dates
@@ -214,7 +233,7 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
     /// Interpolates the zero rate at a year fraction from the reference date.
     ///
     /// # Errors
-    /// Returns an error for invalid times or disabled extrapolation.
+    /// Returns an error for invalid times, disabled extrapolation or non-finite rates.
     pub fn zero_rate_from_time(&self, time: f64) -> Result<T>
     where
         Interpolator: Interpolate<T>,
@@ -240,35 +259,29 @@ impl<T: Scalar> ZeroRateTermStructure<T> {
             .iter()
             .map(|value| T::scalar(*value))
             .collect::<Vec<_>>();
-        self.interpolator.interpolate(
+        let rate = self.interpolator.interpolate(
             T::scalar(time),
             &times,
             &self.rates,
             self.enable_extrapolation,
-        )
+        )?;
+        if !rate.value().is_finite() {
+            return Err(QSError::InterpolationErr(
+                "Interpolated zero rate must be finite".into(),
+            ));
+        }
+        Ok(rate)
     }
 }
 
-// InterestRate has scalar-specific compounding and implied-rate methods.
-// Share the curve behavior while selecting those methods for each scalar.
+// InterestRate uses scalar-specific compounding for plain and recorded rates.
 macro_rules! impl_zero_curve {
     ($scalar:ty) => {
         impl ZeroRateTermStructure<$scalar> {
-            /// Rolls the curve forward, preserving discount-factor ratios at shifted pillars.
-            ///
-            /// # Errors
-            /// Returns an error for differentiate rolls or unavailable shifted discount factors.
-            pub fn advance_to_period(
-                &self,
-                period: Period,
-            ) -> Result<Rc<dyn InterestRatesTermStructure<$scalar>>> {
-                self.advance_to_date(self.reference_date + period)
-            }
-
             /// Rolls the curve to a new reference date.
             ///
             /// # Errors
-            /// Returns an error for differentiate rolls or unavailable shifted discount factors.
+            /// Returns an error for a reference date before the curve origin or unavailable shifted discount factors.
             pub fn advance_to_date(
                 &self,
                 date: Date,
@@ -296,14 +309,8 @@ macro_rules! impl_zero_curve {
                         if time == 0.0 {
                             return self.zero_rate(date);
                         }
-                        Ok(InterestRate::<$scalar>::implied_rate(
-                            start_df.div_val(self.discount_factor(*pillar)?),
-                            self.rate_definition.day_counter(),
-                            self.rate_definition.compounding(),
-                            self.rate_definition.frequency(),
-                            time,
-                        )?
-                        .rate())
+                        let factor = start_df.div_val(self.discount_factor(*pillar)?);
+                        self.rate_definition.rate_from_factor(factor, time)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut curve = Self::new(
@@ -347,18 +354,9 @@ macro_rules! impl_zero_curve {
                 let compound = self
                     .discount_factor(start_date)?
                     .div_val(self.discount_factor(end_date)?);
-                let time = self
-                    .rate_definition
-                    .day_counter()
-                    .year_fraction(start_date, end_date);
-                Ok(InterestRate::<$scalar>::implied_rate(
-                    compound,
-                    self.rate_definition.day_counter(),
-                    comp,
-                    freq,
-                    time,
-                )?
-                .rate())
+                let day_counter = self.rate_definition.day_counter();
+                let time = day_counter.year_fraction(start_date, end_date);
+                RateDefinition::new(day_counter, comp, freq).rate_from_factor(compound, time)
             }
 
             fn nodes(&self) -> Option<Vec<(Date, $scalar)>> {
@@ -466,7 +464,7 @@ impl ADCurveElement for ZeroRateTermStructure<Recorded> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ad::Recording;
+    use crate::{ad::Recording, time::period::Period};
 
     fn curve_values<T: Scalar>(
         curve: &dyn InterestRatesTermStructure<T>,
@@ -484,19 +482,9 @@ mod tests {
     #[test]
     fn zero_curve_ad_matches_finite_differences() -> Result<()> {
         let reference = Date::new(2026, 1, 1);
-        let start = reference
-            .advance(6, TimeUnit::Months)
-            .expect("valid date advancement");
-        let end = reference
-            .advance(18, TimeUnit::Months)
-            .expect("valid date advancement");
-        let dates = vec![
-            reference,
-            reference
-                .advance(1, TimeUnit::Years)
-                .expect("valid date advancement"),
-            end,
-        ];
+        let start = reference.advance(6, TimeUnit::Months)?;
+        let end = reference.advance(18, TimeUnit::Months)?;
+        let dates = vec![reference, reference.advance(1, TimeUnit::Years)?, end];
         let rates = vec![0.01, 0.025, 0.03];
         let labels = vec!["0D".into(), "1Y".into(), "18M".into()];
         let bump = 1e-6;
@@ -579,20 +567,12 @@ mod tests {
         let reference = Date::new(2026, 1, 1);
         let dates = vec![
             reference,
-            reference
-                .advance(1, TimeUnit::Years)
-                .expect("valid date advancement"),
-            reference
-                .advance(2, TimeUnit::Years)
-                .expect("valid date advancement"),
+            reference.advance(1, TimeUnit::Years)?,
+            reference.advance(2, TimeUnit::Years)?,
         ];
         let rates = vec![0.01, 0.02, 0.03];
-        let roll = reference
-            .advance(6, TimeUnit::Months)
-            .expect("valid date advancement");
-        let payment = reference
-            .advance(3, TimeUnit::Years)
-            .expect("valid date advancement");
+        let roll = reference.advance(6, TimeUnit::Months)?;
+        let payment = reference.advance(3, TimeUnit::Years)?;
         let make_curve = |rates| {
             ZeroRateTermStructure::new(
                 reference,
@@ -689,7 +669,7 @@ mod tests {
             .map_err(|error| QSError::InvalidValueErr(error.to_string()))?;
         assert_eq!(restored.discount_factor(end)?, curve.discount_factor(end)?);
         assert_eq!(restored.labels(), curve.labels());
-        let rolled = curve.advance_to_period(Period::new(1, TimeUnit::Years))?;
+        let rolled = curve.advance_to_date(start)?;
         let shifted = end + Period::new(365, TimeUnit::Days);
         assert!(
             (rolled.discount_factor(shifted)?
@@ -705,20 +685,13 @@ mod tests {
         let reference = Date::new(2026, 1, 1);
         let curve = ZeroRateTermStructure::new(
             reference,
-            vec![
-                reference,
-                reference
-                    .advance(2, TimeUnit::Years)
-                    .expect("valid date advancement"),
-            ],
+            vec![reference, reference.advance(2, TimeUnit::Years)?],
             vec![0.002, 0.008],
             RateDefinition::default(),
             Interpolator::LogLinear,
             true,
         )?;
-        let date = reference
-            .advance(1, TimeUnit::Years)
-            .expect("valid date advancement");
+        let date = reference.advance(1, TimeUnit::Years)?;
         Recording::start();
         let mut dual = curve.to_dual();
         dual.register_pillars();
@@ -739,6 +712,67 @@ mod tests {
             true,
         )?;
         assert_eq!(single.zero_rate(date)?, 0.005);
+        Ok(())
+    }
+
+    #[test]
+    fn only_periodic_and_hybrid_zero_curves_require_a_periodic_frequency() -> Result<()> {
+        let start = Date::new(2026, 1, 1);
+        let end = Date::new(2027, 1, 1);
+        let curve = |compounding, frequency| {
+            ZeroRateTermStructure::new(
+                start,
+                vec![start, end],
+                vec![0.05, 0.05],
+                RateDefinition::new(DayCounter::Actual365, compounding, frequency),
+                Interpolator::Linear,
+                false,
+            )
+        };
+        for frequency in [
+            Frequency::NoFrequency,
+            Frequency::Once,
+            Frequency::OtherFrequency,
+        ] {
+            for compounding in [
+                Compounding::Compounded,
+                Compounding::SimpleThenCompounded,
+                Compounding::CompoundedThenSimple,
+            ] {
+                assert!(curve(compounding, frequency).is_err());
+            }
+            let simple = curve(Compounding::Simple, frequency)?;
+            let continuous = curve(Compounding::Continuous, frequency)?;
+            assert!((simple.discount_factor(end)? - 1.0 / 1.05).abs() < 1e-14);
+            assert!((continuous.discount_factor(end)? - (-0.05_f64).exp()).abs() < 1e-14);
+        }
+        let quarterly = curve(Compounding::Compounded, Frequency::Quarterly)?;
+        let discount = (1.0_f64 + 0.05 / 4.0).powi(-4);
+        assert!((quarterly.discount_factor(end)? - discount).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_rates_may_cross_zero_only_when_the_interpolation_permits_it() -> Result<()> {
+        let start = Date::new(2026, 1, 1);
+        let curve = |rates, interpolation| {
+            ZeroRateTermStructure::new(
+                start,
+                vec![start, start + 360],
+                rates,
+                RateDefinition::default(),
+                interpolation,
+                true,
+            )
+        };
+        for rates in [vec![0.0, 0.01], vec![-0.01, 0.01], vec![0.01, -0.01]] {
+            assert!(curve(rates, Interpolator::LogLinear).is_err());
+        }
+        let linear = curve(vec![-0.01, 0.01], Interpolator::Linear)?;
+        assert!(linear.zero_rate_from_time(0.5)?.abs() < 1e-14);
+        let logarithmic = curve(vec![0.01, 0.04], Interpolator::LogLinear)?;
+        assert!((logarithmic.zero_rate_from_time(0.5)? - 0.02).abs() < 1e-14);
+        assert!(logarithmic.zero_rate_from_time(1000.0).is_err());
         Ok(())
     }
 
@@ -771,9 +805,7 @@ mod tests {
         )?;
         assert!(curve.discount_factor_from_time(2.0).is_err());
         assert!(curve.discount_factor_from_time(-1.0).is_err());
-        assert!(curve
-            .advance_to_period(Period::new(-1, TimeUnit::Days))
-            .is_err());
+        assert!(curve.advance_to_date(reference - 1).is_err());
         Ok(())
     }
 }

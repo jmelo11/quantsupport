@@ -1,13 +1,9 @@
-//! Claim compression preprocessor.
+//! Combining deterministic cashflows before simulating exposure.
 //!
-//! [`ClaimCompressionPreprocessor`](crate::xva::visitors::claimcompressionpreprocessor::ClaimCompressionPreprocessor) merges claims with identical
-//! characteristics into single combined claims, reducing the number
-//! of evaluations in the Monte Carlo loop.
-//!
-//! Currently merges:
-//! - **Deterministic** claims sharing `(payment_date, currency,
-//!   foreign_currency)`: their effective amounts
-//!   `notional × side.sign() × amount` are summed into one claim.
+//! The [claim preprocessor](crate::xva::visitors::claimcompressionpreprocessor::ClaimCompressionPreprocessor) groups deterministic
+//! claims by payment date, payment currency and foreign currency. It sums
+//! `notional × side.sign() × amount` within each group so each path needs
+//! only one valuation per group.
 
 use std::collections::HashMap;
 

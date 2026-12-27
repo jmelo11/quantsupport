@@ -2,11 +2,10 @@ use crate::{
     ad::{scalar::Scalar, Recorded},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     rates::{
-        compounding::Compounding,
         interestrate::{InterestRate, RateDefinition},
         yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     },
-    time::{date::Date, daycounter::DayCounter, enums::Frequency},
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
 
@@ -111,21 +110,6 @@ impl InterestRatesTermStructure<f64> for FlatForwardTermStructure<f64> {
         }
         Ok(self.rate.discount_factor(self.reference_date(), date))
     }
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<f64> {
-        let comp_factor = self.discount_factor(start_date)? / self.discount_factor(end_date)?;
-        let t = self.rate.day_counter().year_fraction(start_date, end_date);
-        Ok(
-            InterestRate::<f64>::implied_rate(comp_factor, self.rate.day_counter(), comp, freq, t)?
-                .rate(),
-        )
-    }
-
     /// Returns the curve nodes in their interpolation order.
     fn nodes(&self) -> Option<Vec<(Date, f64)>> {
         None
@@ -173,25 +157,6 @@ impl InterestRatesTermStructure<Recorded> for FlatForwardTermStructure<Recorded>
         }
         Ok(self.rate.discount_factor(self.reference_date(), date))
     }
-    fn forward_rate(
-        &self,
-        start_date: Date,
-        end_date: Date,
-        comp: Compounding,
-        freq: Frequency,
-    ) -> Result<Recorded> {
-        let comp_factor = self.discount_factor(start_date)? / self.discount_factor(end_date)?;
-        let t = self.rate.day_counter().year_fraction(start_date, end_date);
-        Ok(InterestRate::<Recorded>::implied_rate(
-            comp_factor,
-            self.rate.day_counter(),
-            comp,
-            freq,
-            t,
-        )?
-        .rate())
-    }
-
     /// Returns the curve nodes in their interpolation order.
     fn nodes(&self) -> Option<Vec<(Date, Recorded)>> {
         None
@@ -236,8 +201,21 @@ impl ADCurveElement for FlatForwardTermStructure<Recorded> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::time::{daycounter::DayCounter, enums::TimeUnit, period::Period};
+    use super::FlatForwardTermStructure;
+    use crate::{
+        rates::{
+            compounding::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+            yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
+        },
+        time::{
+            date::Date,
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::Result,
+    };
 
     #[test]
     fn test_reference_date() {

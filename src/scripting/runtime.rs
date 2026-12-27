@@ -15,15 +15,16 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-//! Model-backed scripting runtime.
-use crate::utils::errors::{QSError, Result};
-use std::{collections::HashMap, ops::Range};
+//! Values scripted payments along simulated market paths and aggregates their discounted values and market sensitivities.
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Mutex, PoisonError},
+};
 
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::execution::{ScriptExecution, ScriptLayout};
-use std::sync::{Mutex, PoisonError};
-
 use crate::{
     ad::{CompileError, CompiledProgram, Recorded, Recording, RecordingScope},
     core::marketdatahandling::discountrequest::DiscountRequest,
@@ -43,6 +44,7 @@ use crate::{
         },
     },
     time::date::Date,
+    utils::errors::{QSError, Result},
     xva::visitors::{
         marketmodel::{MarketModel, PathScenario, SimulationResponse},
         preprocessorexecutor::SimulationRequest,
@@ -57,7 +59,7 @@ struct ResponseRange {
 
 #[derive(Clone, Copy)]
 struct EventResponseMap {
-    event_start: usize,
+    date_start: usize,
     discounts: ResponseRange,
     forwards: ResponseRange,
     forward_discounts: ResponseRange,
@@ -75,17 +77,17 @@ impl Drop for ScriptRecordingCheckpoint {
 }
 
 impl EventResponseMap {
-    /// Rebases response ranges when the model supplies compact per-event responses.
+    /// Compact rows contain every request on a date, including those from earlier events that day.
     fn for_layout(self, compact: bool) -> Self {
         if !compact {
             return self;
         }
         let local = |range: ResponseRange| ResponseRange {
-            start: range.start - self.event_start,
+            start: range.start - self.date_start,
             len: range.len,
         };
         Self {
-            event_start: 0,
+            date_start: 0,
             discounts: local(self.discounts),
             forwards: local(self.forwards),
             forward_discounts: local(self.forward_discounts),
@@ -143,34 +145,106 @@ pub trait ScriptModelSetup: Send + Sync {
 /// Values and first-order sensitivities produced by parallel script pricing.
 #[derive(Debug)]
 pub struct ParallelScriptEvaluation {
+    values: HashMap<String, f64>,
+    sensitivities: Vec<(String, f64)>,
+    cashflows: Vec<ExpectedCashflow>,
+}
+
+impl ParallelScriptEvaluation {
+    /// Combines payments in the same currency on the same date and orders
+    /// sensitivities by market input for the valuation report.
+    #[must_use]
+    pub fn from_path_averages(
+        values: HashMap<String, f64>,
+        risks: HashMap<String, f64>,
+        payments: impl IntoIterator<Item = ExpectedCashflow>,
+    ) -> Self {
+        let mut cashflows = Vec::new();
+        for payment in payments {
+            merge_cashflow(&mut cashflows, payment);
+        }
+        cashflows.sort_by_key(|cashflow| cashflow.date);
+        let mut sensitivities: Vec<_> = risks.into_iter().collect();
+        sensitivities.sort_by(|left, right| left.0.cmp(&right.0));
+        Self {
+            values,
+            sensitivities,
+            cashflows,
+        }
+    }
+
     /// Path-averaged numeric script variables.
-    pub values: HashMap<String, f64>,
+    #[must_use]
+    pub const fn values(&self) -> &HashMap<String, f64> {
+        &self.values
+    }
+
     /// First-order adjoints keyed by the labels supplied by
     /// [`ScriptModelSetup::with_model`].
-    pub sensitivities: Vec<(String, f64)>,
+    #[must_use]
+    pub fn sensitivities(&self) -> &[(String, f64)] {
+        &self.sensitivities
+    }
+
     /// Unadjusted path-averaged payments ordered by payment date.
     ///
     /// Their discounted sum estimates total emitted payments. The selected
     /// result variable may instead use control variates, so the two estimators
     /// need not coincide at finite path counts.
-    pub cashflows: Vec<ExpectedCashflow>,
+    #[must_use]
+    pub fn cashflows(&self) -> &[ExpectedCashflow] {
+        &self.cashflows
+    }
 }
 
 /// Path-averaged cashflow expected on one payment date.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpectedCashflow {
+    date: Date,
+    currency: Currency,
+    amount: f64,
+    present_value: f64,
+}
+
+impl ExpectedCashflow {
+    /// Pairs the expected payment in its contractual currency with its discounted value in the local currency.
+    #[must_use]
+    pub const fn new(date: Date, currency: Currency, amount: f64, present_value: f64) -> Self {
+        Self {
+            date,
+            currency,
+            amount,
+            present_value,
+        }
+    }
+
     /// Payment date.
-    pub date: Date,
+    #[must_use]
+    pub const fn date(&self) -> Date {
+        self.date
+    }
+
     /// Payment currency (the script's local currency when the payment does
     /// not name one).
-    pub currency: Currency,
+    #[must_use]
+    pub const fn currency(&self) -> Currency {
+        self.currency
+    }
+
     /// Path-averaged undiscounted amount in the payment currency.
-    pub amount: f64,
+    #[must_use]
+    pub const fn amount(&self) -> f64 {
+        self.amount
+    }
+
     /// Unadjusted path-averaged discounted, numeraire-deflated value in the
     /// local currency. Summing this field estimates all emitted payments;
     /// it need not equal an arbitrary selected result variable or its
     /// control-variate-adjusted estimate.
-    pub present_value: f64,
+    #[must_use]
+    pub const fn present_value(&self) -> f64 {
+        self.present_value
+    }
 }
 
 struct ScriptChunkResult {
@@ -560,7 +634,7 @@ impl ScriptEngine {
         let chunk_results: Vec<ScriptChunkResult> = chunks
             .into_par_iter()
             .map(|range| -> Result<ScriptChunkResult> {
-                Recording::clear();
+                let _scope = RecordingScope::new();
                 Recording::start();
                 let result = setup.with_model(&mut |model, leaves| {
                     self.configure_model(model, n_paths)?;
@@ -610,18 +684,13 @@ impl ScriptEngine {
             for (label, sensitivity) in chunk.sensitivities {
                 *sensitivity_map.entry(label).or_insert(0.0) += sensitivity;
             }
-            for cashflow in chunk.cashflows {
-                merge_cashflow(&mut cashflows, cashflow);
-            }
+            cashflows.extend(chunk.cashflows);
         }
-        cashflows.sort_by_key(|cashflow| cashflow.date);
-        let mut sensitivities: Vec<_> = sensitivity_map.into_iter().collect();
-        sensitivities.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(ParallelScriptEvaluation {
+        Ok(ParallelScriptEvaluation::from_path_averages(
             values,
-            sensitivities,
+            sensitivity_map,
             cashflows,
-        })
+        ))
     }
 
     /// Records shared model and script arithmetic behind the existing parallel API.
@@ -809,7 +878,7 @@ impl ScriptEngine {
         result_variable: Option<&str>,
         n_paths: usize,
     ) -> Result<[f64; 2]> {
-        Recording::clear();
+        let _scope = RecordingScope::new();
         Recording::start();
         let result = setup.with_model(&mut |model, _| {
             self.configure_model(model, n_paths)?;
@@ -921,7 +990,6 @@ impl ScriptEngine {
                 Ok(())
             });
         Recording::release_checkpoint();
-        Recording::release_checkpoint();
         paths_result?;
         Ok((averages, cashflows))
     }
@@ -1016,14 +1084,14 @@ impl ScriptEngine {
             let mapping = mapping.for_layout(compact_responses);
             let numeraire = responses
                 .iter()
-                .find_map(|response| response.numeraire)
+                .find_map(SimulationResponse::numeraire)
                 .unwrap_or(*fallback_numeraire);
             for response_index in
                 mapping.discounts.start..mapping.discounts.start + mapping.discounts.len
             {
                 let discount = responses
                     .get(response_index)
-                    .and_then(|response| response.discounts)
+                    .and_then(SimulationResponse::discounts)
                     .ok_or_else(|| {
                         QSError::NotFoundErr(format!(
                             "missing bond control response {response_index} for event {event_index}"
@@ -1036,7 +1104,7 @@ impl ScriptEngine {
                 let discount_index = mapping.forward_discounts.start + offset;
                 let forward = responses
                     .get(forward_index)
-                    .and_then(|response| response.forward_rates)
+                    .and_then(SimulationResponse::forward_rates)
                     .ok_or_else(|| {
                         QSError::NotFoundErr(format!(
                             "missing forward control response {forward_index} for event {event_index}"
@@ -1044,7 +1112,7 @@ impl ScriptEngine {
                     })?;
                 let discount = responses
                     .get(discount_index)
-                    .and_then(|response| response.discounts)
+                    .and_then(SimulationResponse::discounts)
                     .ok_or_else(|| {
                         QSError::NotFoundErr(format!(
                             "missing forward discount response {discount_index} for event {event_index}"
@@ -1162,7 +1230,7 @@ impl ScriptEngine {
                 let mapping = mapping.for_layout(compact_responses);
                 let path_numeraire = responses
                     .iter()
-                    .find_map(|response| response.numeraire)
+                    .find_map(SimulationResponse::numeraire)
                     .unwrap_or(*numeraire);
                 Ok(SimulationData::new(
                     path_numeraire,
@@ -1171,21 +1239,29 @@ impl ScriptEngine {
                         mapping.discounts,
                         event_index,
                         "discount",
-                        |response| response.discounts,
+                        SimulationResponse::discounts,
                     )?,
                     collect_responses(
                         responses,
                         mapping.forwards,
                         event_index,
                         "forward",
-                        |response| response.forward_rates,
+                        SimulationResponse::forward_rates,
                     )?,
-                    collect_responses(responses, mapping.fx, event_index, "FX", |response| {
-                        response.fx_rates
-                    })?,
-                    collect_responses(responses, mapping.spots, event_index, "spot", |response| {
-                        response.spots
-                    })?,
+                    collect_responses(
+                        responses,
+                        mapping.fx,
+                        event_index,
+                        "FX",
+                        SimulationResponse::fx_rates,
+                    )?,
+                    collect_responses(
+                        responses,
+                        mapping.spots,
+                        event_index,
+                        "spot",
+                        SimulationResponse::spots,
+                    )?,
                 ))
             })
             .collect()
@@ -1207,21 +1283,29 @@ impl ScriptEngine {
                         mapping.discounts,
                         event_index,
                         "discount",
-                        |response| response.discounts,
+                        SimulationResponse::discounts,
                     )?,
                     collect_responses(
                         responses,
                         mapping.forwards,
                         event_index,
                         "forward",
-                        |response| response.forward_rates,
+                        SimulationResponse::forward_rates,
                     )?,
-                    collect_responses(responses, mapping.fx, event_index, "FX", |response| {
-                        response.fx_rates
-                    })?,
-                    collect_responses(responses, mapping.spots, event_index, "spot", |response| {
-                        response.spots
-                    })?,
+                    collect_responses(
+                        responses,
+                        mapping.fx,
+                        event_index,
+                        "FX",
+                        SimulationResponse::fx_rates,
+                    )?,
+                    collect_responses(
+                        responses,
+                        mapping.spots,
+                        event_index,
+                        "spot",
+                        SimulationResponse::spots,
+                    )?,
                 ))
             })
             .collect()
@@ -1242,39 +1326,40 @@ fn flatten_requests(
     let mut request_dates = Vec::new();
     let mut maps = Vec::with_capacity(requests.len());
 
+    // Events are ordered by date. Within a date the model preserves flattened request order.
+    let mut previous_date = None;
+    let mut date_start = 0;
     for (request, event_date) in requests.iter().zip(event_dates) {
-        let event_start = flattened.len();
+        if previous_date != Some(*event_date) {
+            date_start = flattened.len();
+            previous_date = Some(*event_date);
+        }
         let discount_start = flattened.len();
         flattened.extend(
             request
                 .dfs()
                 .iter()
                 .cloned()
-                .map(|discount_request| SimulationRequest {
-                    discount_request: Some(discount_request),
-                    ..SimulationRequest::default()
-                }),
+                .map(|discount| SimulationRequest::default().with_discount_request(discount)),
         );
 
         let forward_start = flattened.len();
-        flattened.extend(request.fwds().iter().cloned().map(|forward_rate_request| {
-            SimulationRequest {
-                forward_rate_request: Some(forward_rate_request),
-                ..SimulationRequest::default()
-            }
-        }));
+        flattened.extend(
+            request
+                .fwds()
+                .iter()
+                .cloned()
+                .map(|forward| SimulationRequest::default().with_forward_rate_request(forward)),
+        );
 
-        // Hidden discount responses turn each simulated forward into a
-        // discounted forward payoff. Its expectation is known from today's
-        // curve, making it an effective martingale control variate for
-        // scripted rate products without changing their public syntax.
+        // Discounted forward payoffs have known expectations on today's curve.
+        // The extra discount requests supply the script's control variates.
         let forward_discount_start = flattened.len();
-        flattened.extend(request.fwds().iter().map(|forward| SimulationRequest {
-            discount_request: Some(DiscountRequest::new(
+        flattened.extend(request.fwds().iter().map(|forward| {
+            SimulationRequest::default().with_discount_request(DiscountRequest::new(
                 local_discount_index.clone(),
                 forward.end_date().unwrap_or_else(|| forward.fixing_date()),
-            )),
-            ..SimulationRequest::default()
+            ))
         }));
 
         let fx_start = flattened.len();
@@ -1283,10 +1368,7 @@ fn flatten_requests(
                 .fxs()
                 .iter()
                 .cloned()
-                .map(|fx_request| SimulationRequest {
-                    fx_request: Some(fx_request),
-                    ..SimulationRequest::default()
-                }),
+                .map(|fx| SimulationRequest::default().with_fx_request(fx)),
         );
 
         let spot_start = flattened.len();
@@ -1295,14 +1377,11 @@ fn flatten_requests(
                 .spots()
                 .iter()
                 .cloned()
-                .map(|spot_request| SimulationRequest {
-                    spot_request: Some(spot_request),
-                    ..SimulationRequest::default()
-                }),
+                .map(|spot| SimulationRequest::default().with_spot_request(spot)),
         );
 
         maps.push(EventResponseMap {
-            event_start,
+            date_start,
             discounts: ResponseRange {
                 start: discount_start,
                 len: request.dfs().len(),
@@ -1407,11 +1486,11 @@ mod tests {
     use crate::{
         ad::{scalar::Scalar, Recording},
         core::marketdatahandling::{
-            forwardraterequest::ForwardRateRequest, fxrequest::FxRequest,
+            forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
             pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
         },
         math::interpolation::interpolator::Interpolator,
-        models::lgm::{lgmcomponents::LgmRateModel, lgmmarketmodel::LgmMarketModel},
+        models::lgm::{lgmcomponents::LGMRateModel, lgmmarketmodel::LGMMarketModel},
         rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
         scripting::nodes::event::CodedEvent,
         time::{daycounter::DayCounter, enums::TimeUnit},
@@ -1447,7 +1526,7 @@ mod tests {
             Ok(Recorded::zero())
         }
         /// Resolves the requested currency observation for script evaluation.
-        fn resolve_fx_request(&self, _date: Date, _request: &FxRequest) -> Result<Recorded> {
+        fn resolve_fx_request(&self, _date: Date, _request: &FXRequest) -> Result<Recorded> {
             Ok(Recorded::one())
         }
         /// Resolves the requested dated spot observation for script evaluation.
@@ -1554,6 +1633,7 @@ mod tests {
             reference_date,
             payment_date: Date::new(2026, 1, 1),
             discount: 0.97,
+            paths: 64,
             calls: AtomicUsize::new(0),
         };
         let error = engine.evaluate_parallel(&setup, Some("value")).unwrap_err();
@@ -1568,12 +1648,13 @@ mod tests {
         reference_date: Date,
         payment_date: Date,
         discount: f64,
+        paths: usize,
         calls: AtomicUsize,
     }
 
     impl ScriptModelSetup for ParallelFlatSetup {
         fn n_paths(&self) -> usize {
-            64
+            self.paths
         }
 
         fn with_model<R>(&self, callback: &mut ScriptModelCallback<'_, R>) -> Result<R> {
@@ -1585,8 +1666,8 @@ mod tests {
                 Interpolator::LogLinear,
                 true,
             )?;
-            let rate_model = LgmRateModel::new(Recorded::scalar(0.03), Recorded::zero(), &curve);
-            let mut model = LgmMarketModel::new(
+            let rate_model = LGMRateModel::new(Recorded::scalar(0.03), Recorded::zero(), &curve);
+            let mut model = LGMMarketModel::new(
                 Currency::USD,
                 MarketIndex::SOFR,
                 self.reference_date,
@@ -1596,6 +1677,218 @@ mod tests {
             .with_seed(11);
             model.add_curve_model(MarketIndex::SOFR, rate_model);
             callback(&mut model, &[])
+        }
+    }
+
+    #[test]
+    fn same_date_events_preserve_discount_and_forward_offsets() -> Result<()> {
+        let reference_date = Date::new(2025, 1, 1);
+        let observation = Date::new(2025, 2, 1);
+        let events = EventStream::try_from(vec![
+            CodedEvent::new(reference_date, r#"initial = DF("2025-02-01");"#.into()),
+            CodedEvent::new(observation, r#"early = DF("2025-04-01"); first = RateIndex("SOFR", "2025-02-01", "2025-04-01");"#.into()),
+            CodedEvent::new(observation, r#"late = DF("2025-07-01"); second = RateIndex("SOFR", "2025-02-01", "2025-07-01");"#.into()),
+        ])?;
+        let engine = ScriptEngine::new(events, reference_date, Currency::USD, MarketIndex::SOFR)?;
+        let discount = |value: f64| {
+            let mut response = SimulationResponse::new();
+            response.set_discounts(Some(Recorded::scalar(value)));
+            response
+        };
+        let forward = |value: f64| {
+            let mut response = SimulationResponse::new();
+            response.set_forward_rates(Some(Recorded::scalar(value)));
+            response
+        };
+        // Each forward adds a hidden discount request for the control variate.
+        let observations = || {
+            vec![
+                discount(0.99),
+                forward(0.04),
+                discount(0.99),
+                discount(0.9795),
+                forward(0.05),
+                discount(0.9795),
+            ]
+        };
+        let numeraires = [Recorded::one(); 3];
+        for compact in [false, true] {
+            let path = if compact {
+                vec![vec![discount(0.998)], observations(), observations()]
+            } else {
+                (0..3)
+                    .map(|_| {
+                        std::iter::once(discount(0.998))
+                            .chain(observations())
+                            .collect()
+                    })
+                    .collect()
+            };
+            let scenario = engine.scenario_from_path(&path, &numeraires, compact)?;
+            assert!((scenario[1].get_df(0)?.value() - 0.99).abs() < 1e-12);
+            assert!((scenario[2].get_df(0)?.value() - 0.9795).abs() < 1e-12);
+            assert!((scenario[1].get_fwd(0)?.value() - 0.04).abs() < 1e-12);
+            assert!((scenario[2].get_fwd(0)?.value() - 0.05).abs() < 1e-12);
+            let controls = engine.path_controls(&path, &numeraires, compact)?;
+            assert!((controls[1].value() - (0.04 * 0.99 + 0.05 * 0.9795)).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_replay_keeps_distinct_discounts_on_the_same_date() -> Result<()> {
+        let setup = ParallelFlatSetup::for_paths(15);
+        let events = EventStream::try_from(vec![
+            CodedEvent::new(setup.reference_date, r#"early = DF("2025-04-01");"#.into()),
+            CodedEvent::new(setup.reference_date, r#"late = DF("2025-07-01");"#.into()),
+        ])?;
+        let engine = ScriptEngine::new(
+            events,
+            setup.reference_date,
+            Currency::USD,
+            MarketIndex::SOFR,
+        )?;
+        let execution = engine
+            .prepare_native(&setup, None, false, [0.0; 2])?
+            .expect("native LGM script");
+        let result = execution.run()?;
+        assert!((result.values["early"] - setup.discount.powf(90.0 / 365.0)).abs() < 1e-10);
+        assert!((result.values["late"] - setup.discount.powf(181.0 / 365.0)).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_pilot_and_workers_preserve_the_callers_recording() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
+        // Execute the fallback worker on the same thread as the enclosing capture.
+        pool.install(|| -> Result<()> {
+            for paths in [15, 16] {
+                for (script, succeeds) in [
+                    (
+                        r#"value = fif(DF("2026-01-01") - 0.96, 1, 0, 0.001);"#,
+                        true,
+                    ),
+                    (r#"value = fif(DF("2026-01-01") - 0.96, 1, 0, 0);"#, false),
+                    (
+                        r#"value = 0; if DF("2026-01-01") > 0.50 { value = 1; }"#,
+                        true,
+                    ),
+                    (
+                        r#"value = 0; if DF("2026-01-01") > 0.50 { value = fif(0, 1, 0, 0); }"#,
+                        false,
+                    ),
+                ] {
+                    let engine = error_test_engine(script)?;
+                    let _scope = RecordingScope::new();
+                    Recording::start();
+                    let input = Recorded::new(0.5);
+                    let square = input * input;
+                    let previous = Recording::state();
+                    let result = engine
+                        .evaluate_parallel(&ParallelFlatSetup::for_paths(paths), Some("value"));
+                    assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                    assert_eq!(Recording::state(), previous);
+                    square.differentiate()?;
+                    assert!((input.derivative()?.value() - 1.0).abs() < 1e-12);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn implicit_width_is_frozen_for_each_path_derivative() -> Result<()> {
+        let engine = error_test_engine(
+            r#"
+            fixing = RateIndex("SOFR", "2025-04-01", "2025-07-01");
+            bonus = 0;
+            if fixing > 0.04 { bonus = 0.015; }
+        "#,
+        )?;
+        let accrual = 91.0 / 360.0;
+        let april_discount = 0.99;
+        for forward in [0.0398_f64, 0.0402] {
+            let _scope = RecordingScope::new();
+            Recording::start();
+            let july_discount = april_discount / (1.0 + forward * accrual);
+            let discount_input = Recorded::new(july_discount);
+            let projected_rate =
+                (Recorded::scalar(april_discount) / discount_input - 1.0) / accrual;
+            let scenario = vec![SimulationData::new(
+                Recorded::one(),
+                vec![],
+                vec![projected_rate],
+                vec![],
+                vec![],
+            )];
+            let values = engine.evaluate_path(&scenario)?;
+            let Value::Number(bonus) = values["bonus"] else {
+                panic!("expected numeric bonus")
+            };
+            let present_value = bonus * discount_input * accrual * 10_000_000.0;
+            present_value.differentiate()?;
+            let risk = discount_input.derivative()?.value() * 0.0001;
+
+            let frozen_width = 0.02 * forward.max(0.04);
+            let reprice = |discount: f64| {
+                let fixing = (april_discount / discount - 1.0) / accrual;
+                let weight = (0.5 + (fixing - 0.04) / frozen_width).clamp(0.0, 1.0);
+                10_000_000.0 * accrual * 0.015 * weight * discount
+            };
+            let step = 1e-8;
+            let bumped_risk = (reprice(july_discount + step) - reprice(july_discount - step))
+                * 0.0001
+                / (2.0 * step);
+            assert!(
+                (risk - bumped_risk).abs() < 0.001,
+                "AD {risk}, bump {bumped_risk}"
+            );
+            if forward > 0.04 {
+                assert!((risk + 18_843.46).abs() < 0.01);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_evaluators_validate_fif_width_with_event_context() -> Result<()> {
+        for conditional in [false, true] {
+            for width in ["0", "-0.001", "(1 - 1)", "(1 / 0)", "(0 / 0)"] {
+                let assignment = format!("value = fif(0.0002, 0.05, 0.035, {width});");
+                let script = if conditional {
+                    format!("value = 0; if value < 1 {{ {assignment} }}")
+                } else {
+                    assignment
+                };
+                let engine = error_test_engine(&script)?;
+                let error = engine
+                    .evaluate_path(&vec![SimulationData::default()])
+                    .unwrap_err();
+                assert!(
+                    matches!(error.root_cause(), QSError::InvalidValueErr(_)),
+                    "{error}"
+                );
+                assert!(error
+                    .to_string()
+                    .contains("evaluating script event 0 dated 2025-01-01"));
+                assert!(error.to_string().contains("fif"));
+            }
+        }
+        Ok(())
+    }
+
+    impl ParallelFlatSetup {
+        fn for_paths(paths: usize) -> Self {
+            Self {
+                reference_date: Date::new(2025, 1, 1),
+                payment_date: Date::new(2026, 1, 1),
+                discount: 0.97,
+                paths,
+                calls: AtomicUsize::new(0),
+            }
         }
     }
 
@@ -1642,8 +1935,8 @@ mod tests {
             Interpolator::LogLinear,
             true,
         )?;
-        let rate_model = LgmRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
-        let mut model = LgmMarketModel::new(
+        let rate_model = LGMRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference_date,
@@ -1700,8 +1993,8 @@ mod tests {
             Interpolator::LogLinear,
             true,
         )?;
-        let rate_model = LgmRateModel::new(Recorded::scalar(0.03), Recorded::zero(), &curve);
-        let mut model = LgmMarketModel::new(
+        let rate_model = LGMRateModel::new(Recorded::scalar(0.03), Recorded::zero(), &curve);
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference_date,
@@ -1743,7 +2036,7 @@ mod tests {
 
     #[test]
     fn evaluates_equity_spot_script_with_lgm_equity_model() -> Result<()> {
-        use crate::models::lgm::lgmcomponents::LgmEquityModel;
+        use crate::models::lgm::lgmcomponents::LGMEquityModel;
 
         Recording::start();
 
@@ -1762,19 +2055,19 @@ mod tests {
             Interpolator::LogLinear,
             true,
         )?;
-        let rate_model = LgmRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
-        let eq_rate_model = LgmRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
+        let rate_model = LGMRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
+        let eq_rate_model = LGMRateModel::new(Recorded::scalar(0.05), Recorded::zero(), &curve);
         let spot_0 = Recorded::new(100.0);
         // Zero vol and zero dividend yield: S_T = S_0 * exp(r * tau) exactly,
         // so the discounted payoff equals S_0 on every path.
-        let equity_model = LgmEquityModel::new(
+        let equity_model = LGMEquityModel::new(
             &eq_rate_model,
             Recorded::zero(),
             spot_0,
             Recorded::zero(),
             Recorded::zero(),
         );
-        let mut model = LgmMarketModel::new(
+        let mut model = LGMMarketModel::new(
             Currency::USD,
             MarketIndex::SOFR,
             reference_date,
@@ -1819,6 +2112,7 @@ mod tests {
             reference_date,
             payment_date,
             discount,
+            paths: 64,
             calls: AtomicUsize::new(0),
         };
         let source = format!(

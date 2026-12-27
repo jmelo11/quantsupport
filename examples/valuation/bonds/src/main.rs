@@ -28,8 +28,8 @@ fn trade() -> Result<SteppedCouponBondTrade<Recorded>> {
         // Entries are positional. The floating definition repeats from the
         // second generated coupon period through maturity.
         .with_coupons(vec![
-            CashflowType::fixed(0.045),
-            CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06)),
+            CashflowType::fixed(0.045, DayCounter::Actual365),
+            CashflowType::floating(MarketIndex::SOFR, 0.006, Some(0.0), Some(0.06))?,
         ])
         // Original principal is outstanding in period one, then 90%, then
         // 75%; the final 75% repeats through maturity.
@@ -83,18 +83,53 @@ fn context(pricer: PricerImplementation) -> PricingContext {
         .with_base_index(MarketIndex::SOFR)
 }
 
-/// Compares tree and Fourier bond values, OAS, and sensitivities on a shared market.
-///
-/// # Errors
-/// Propagates construction/pricing errors, missing results, and engine differences
-/// outside the example's numerical tolerance.
+/// Report the position value, OAS in basis points and risk by quote.
+fn report_engine(name: &str, results: &EvaluationResults) -> Result<()> {
+    let value = results
+        .price()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} bond value")))?;
+    let spread = results
+        .oas()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} OAS")))?;
+    println!(
+        "{name} PV is USD {value:.2} at {:.2} bp OAS",
+        spread * 10_000.0
+    );
+    let risk = results
+        .sensitivities()
+        .ok_or_else(|| QSError::ValueNotSetErr(format!("{name} sensitivities")))?;
+    for (pillar, derivative) in risk.instrument_keys().iter().zip(risk.exposure()) {
+        println!(
+            "  {pillar} +1 bp estimated P&L is USD {:.2}",
+            derivative * 1e-4
+        );
+    }
+    Ok(())
+}
+
+/// Keep the reference grid unless a smaller calculation is requested explicitly.
+fn grid_dimensions(arguments: &[String]) -> Result<(usize, usize)> {
+    match arguments {
+        [] => Ok((96, 512)),
+        [option] if option == "--quick" => Ok((12, 128)),
+        [option] if option == "--intermediate" => Ok((24, 256)),
+        _ => Err(QSError::InvalidValueErr(
+            "Usage: valuation-bonds [--quick | --intermediate]".into(),
+        )),
+    }
+}
+
+/// Value the same bond with the tree and backward Fourier pricers.
 fn main() -> Result<()> {
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let (steps_per_year, fourier_points) = grid_dimensions(&arguments)?;
+    println!("Grid: {steps_per_year} time steps per year, {fourier_points} Fourier points");
     let trade = trade()?;
-    let time_grid = TimeGridConfiguration::new(96, 4096, DayCounter::Actual365);
+    let time_grid = TimeGridConfiguration::new(steps_per_year, 4096, DayCounter::Actual365);
     let tree_context = context(PricerImplementation::TreeBased { time_grid });
     let fourier_context = context(PricerImplementation::BackwardFourierEvolution {
         time_grid,
-        fourier_grid: FourierGridConfiguration::new(512, 10.0),
+        fourier_grid: FourierGridConfiguration::new(fourier_points, 10.0),
     });
     let requests = [Request::Value, Request::OAS, Request::Sensitivities];
     let policy = || -> Box<dyn DiscountPolicy> {
@@ -109,29 +144,21 @@ fn main() -> Result<()> {
     fourier_pricer.set_discount_policy(policy());
     let tree = tree_pricer.evaluate(&trade, &requests, &tree_context)?;
     let fourier = fourier_pricer.evaluate(&trade, &requests, &fourier_context)?;
-    let tree_value = tree
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("tree bond value".into()))?;
-    let fourier_value = fourier
-        .price()
-        .ok_or_else(|| QSError::ValueNotSetErr("Fourier bond value".into()))?;
-    let difference = (tree_value - fourier_value).abs();
+    report_engine("Tree", &tree)?;
+    report_engine("Backward Fourier", &fourier)
+}
 
-    println!("Tree PV:             {tree_value:.8}");
-    println!("Backward Fourier PV: {fourier_value:.8}");
-    println!("Absolute difference: {difference:.3e}");
-    println!("OAS:                 {:.4}%", OAS * 100.0);
-    println!(
-        "Tree sensitivities:  {:?}",
-        tree.sensitivities()
-            .ok_or_else(|| QSError::ValueNotSetErr("tree sensitivities".into()))?
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    const TOLERANCE: f64 = 1_500.0;
-    if difference > TOLERANCE {
-        return Err(QSError::InvalidValueErr(format!(
-            "tree and backward-Fourier prices differ by {difference}, tolerance is {TOLERANCE}"
-        )));
+    #[test]
+    fn smaller_pricing_grids_require_an_explicit_choice() -> Result<()> {
+        assert_eq!(grid_dimensions(&[])?, (96, 512));
+        assert_eq!(grid_dimensions(&["--quick".into()])?, (12, 128));
+        assert_eq!(grid_dimensions(&["--intermediate".into()])?, (24, 256));
+        assert!(grid_dimensions(&["--quick".into(), "--intermediate".into()]).is_err());
+        assert!(grid_dimensions(&["--unknown".into()]).is_err());
+        Ok(())
     }
-    Ok(())
 }

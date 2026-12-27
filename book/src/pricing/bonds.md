@@ -36,8 +36,11 @@ call is not taken into account.
 Every bond trade has exactly one `BondPricingAnchor`. Pricers take no quote
 when you create them, so you can reuse one pricer for many trades.
 
-- `CleanPrice(value)` is a price per bond units, excluding accrued interest.
-- `DirtyPrice(value)` is a price per bond units, including accrued interest.
+The price is quoted for the amount of outstanding principal specified by
+`units`, usually 100.
+
+- `CleanPrice(value)` excludes accrued interest.
+- `DirtyPrice(value)` includes accrued interest.
 - `ZSpread(value)` is a continuously compounded spread for a straight bond.
 - `OAS(value)` is an option-adjusted spread for a bond with issuer calls.
 
@@ -49,6 +52,15 @@ The spread, whether supplied or solved, is an AD input. The sensitivity table
 therefore shows curve risk plus either `dPV/dZSpread` or `dPV/dOAS`.
 
 ## Straight fixed-rate bonds
+
+Build the leg at the full face amount of the position. Supply that same positive
+amount to `FixedRateBondTrade::new`. The bond pricer and claim converter check
+the trade amount against the sum of all principal redemptions, including past
+amortizations. The outstanding principal at settlement can be lower.
+
+For example, a zero coupon quoted at 95 per 100 with settlement today has
+a PV of 190 for 200 face. Use 200 for both the builder and the trade and
+keep the quote units at 100. Changing only the trade amount is an error.
 
 Only coupons and principal paid strictly after settlement are valued. A clean
 price is turned into a dirty price by adding accrued interest. The Z-spread
@@ -155,13 +167,13 @@ let bond = MakeSteppedCouponBond::<Recorded>::default()
     .with_currency(Currency::USD)
     .with_payment_frequency(Frequency::Semiannual)
     .with_coupons(vec![
-        CashflowType::fixed(0.045),
+        CashflowType::fixed(0.045, DayCounter::Actual365),
         CashflowType::floating(
             MarketIndex::SOFR,
             0.006,
             Some(0.0),
             Some(0.06),
-        ),
+        )?,
     ])
     .with_notional_percentages(vec![1.0, 0.90, 0.75])
     .with_call_schedule(vec![
@@ -189,8 +201,10 @@ an index stored on the instrument is not used unless the policy says so.
 `FixedIncomeDiscountPolicy::new(prefer_instrument_index)` controls whether the
 instrument's index is preferred.
 
-`CashflowType::fixed` and `CashflowType::floating` create coupon templates. The
-builder fits each template to the generated dates and outstanding notional.
+`CashflowType::fixed` and `CashflowType::floating` create coupon templates.
+Floating coupons require an interest rate index with a day-count convention,
+including when the contract specifies a floor or cap. The builder fits each
+template to the generated dates and outstanding notional.
 Rates, spreads, payoff operations, and fixed-rate conventions are kept, unless
 you override the day counter.
 
@@ -303,8 +317,14 @@ Time grid:
   window, not only at its ends.
 - A window that has already started can be exercised from settlement until its
   end date.
-- The strike applies to the principal still outstanding, after amortization,
-  at the exercise step.
+- A single call uses principal outstanding just after payments on its
+  contractual exercise date. A window uses the exact exercise time on the
+  grid and compares it with each payment's unrounded year fraction.
+- If several dates round to one step, exercise pays only the cashflows due
+  through exercise plus the strike on the remaining principal. For example,
+  on a face of 100 with a redemption of 20 and a strike of 95 per 100,
+  exercise one day before redemption pays 95. Exercise on the redemption
+  date pays 20 plus 76, even if both dates map to the same step.
 - Raise `steps_per_year` for finer time steps. `max_steps` caps the total
   number of steps.
 
@@ -365,7 +385,10 @@ This fits the same initial curve as the tree, computed in a different way.
 
 With a clean or dirty price anchor, the pricer solves for the OAS with a
 bracketed root search. It stops when the model dirty value equals the quoted
-dirty value. The solved OAS is then an AD input for the final valuation.
+dirty value. The tree fits its transitions and curve shifts once for that
+solve and repeats backward induction at each trial spread. The fit belongs
+to that valuation only. The final valuation rebuilds the model with the
+solved OAS as an independent AD input.
 
 `Request::Sensitivities` returns the risk to every discount and forward curve
 pillar, plus one extra row:
@@ -390,7 +413,7 @@ Runnable examples:
 - `cargo run -p valuation-bonds`
   prices the same mixed-coupon bond with both engines.
 - `cargo run --manifest-path examples/scripting/Cargo.toml --bin stepped-coupon-bond`
-  compares the tree engine with an equivalent deterministic script.
+  models coupon payments and exercise dates in a deterministic script.
 
 ### Calibrated parameters
 

@@ -15,7 +15,7 @@ Notation:
 - \\(U_{p,k}\\) is the exposure after the netting and collateral rules for the
   adjustment;
 - \\(D_k\\) is the system discount factor;
-- \\(\Delta t_k\\) is the ACT/365 year fraction between consecutive grid dates.
+- \\(\Delta t_k\\) is the funding year fraction between consecutive grid dates.
 
 The sums use the exposure at the end of each grid interval.
 
@@ -38,12 +38,17 @@ For counterparty survival probability \\(Q_k\\) and recovery \\(R\\),
 DVA uses own-credit survival and recovery, and \\(\max(-U,0)\\). A negative
 exposure therefore gives a positive DVA.
 
-`XvaEngine::run` computes CVA and FVA only. For DVA, use `DvaAggregator` and its
+`XVAEngine::run` computes CVA and FVA only. For DVA, use `DVAAggregator` and its
 factory from the lower-level interface.
 
 Aggregators return named measures. They do not decide whether a measure is
 added to or subtracted from a clean price. Choose and document that sign in
 your application.
+
+For flat credit spreads, the engine measures survival time using the domestic
+curve's day-count convention. A calibrated credit curve uses its own convention
+when interpolating survival probabilities. When you build a flat CVA or DVA
+estimator directly, supply the day count used to quote the spread.
 
 ## Signed funding integration
 
@@ -64,6 +69,14 @@ funding curve relative to the system curve. At the lower level, system discount
 factors are optional. If you leave them out, the result is not discounted. The
 high-level engine always supplies them.
 
+For a flat funding spread, the engine uses the domestic curve's day count.
+Forward spreads derived from a funding curve accrue on that curve's basis.
+An explicit spread curve uses the basis in its rate definition. When both
+curves apply, the engine adds the two accruals for each interval. For example,
+a 90-day interval with a 20 bp forward spread on ACT/365 and a 40 bp overlay
+on ACT/360 contributes `0.002 × 90/365 + 0.004 × 90/360` per unit of signed
+exposure before discounting.
+
 ## What the returned sensitivities mean
 
 The engine returns one list of labelled derivatives for the whole run.
@@ -72,27 +85,52 @@ The engine returns one list of labelled derivatives for the whole run.
   market quotes.
 - Fixed model lambda and the configured correlations are not reported as risk
   factors.
-- Calibrated Gaussian sigma includes the volatility Jacobian, but not
-  refitting caused by curve or strike moves.
+- For a calibrated Gaussian model, volatility risk is reported against the
+  original surface or cube quotes. Each quote can affect two adjacent
+  intervals because the second interval starts with variance accumulated
+  in the first. A 3.5% strike between 3% and 5% puts 75% of the interpolated
+  volatility change on the lower strike and 25% on the upper strike under
+  linear interpolation. The calculation holds curves and strikes fixed.
+  To check a derivative, bump a single decimal quote up and down, recalibrate
+  the full schedule and revalue on the same simulated draws. Divide the
+  difference in total adjustments by twice the bump. For Black volatility,
+  multiply that derivative by 0.01 to express it per volatility percentage point.
 - The system discount factors \\(D_k\\) are held fixed. A quote scenario that
   recomputes them can therefore differ from the reported derivative.
 
 ### Credit-curve CVA
 
-The high-level engine copies the survival probabilities at the credit pillars,
-with their labels. `CreditCurveCvaFactory` uses these as independent AD inputs.
-A label such as `CVA.<quote-like label>` is therefore a derivative with respect
-to a **survival pillar**, not to the CDS spread quote. Recovery has its own
-label. A label that looks like a quote does not change the units of the input.
+The engine treats each survival probability as an independent AD input.
+`<set>.CVA.survival_per_unit.<index>.<date>` measures CVA in reporting
+currency per unit of survival probability at that date. Recovery has its own
+label.
+
+Call `engine.run_with_cs01(&mut netting_sets)?` to obtain the usual exposure
+result and a separate list of CDS sensitivities. For a par spread \\(s_j\\)
+expressed as a decimal and survival probabilities \\(Q_i\\), the engine
+calculates the first-order change in CVA for a one basis point increase as
+
+\\[
+\mathrm{CS01}_j = 10^{-4}\sum_i
+\frac{\partial \mathrm{CVA}}{\partial Q_i}
+\frac{\partial Q_i}{\partial s_j}.
+\\]
+
+The sum includes every survival node affected by the quote. The credit
+bootstrap supplies the second factor. Exposures, discounts, funding and
+recovery stay fixed. Each row identifies the netting set, quote, currency
+and amount per basis point. A credit curve with missing or inconsistent
+calibration data returns an error when this projection is requested. Flat
+credit spreads produce no CDS rows.
 
 ### Funding
 
-Spreads derived from a funding index are also copied as numbers.
-`FundingCurveFvaFactory` uses them as independent AD inputs, usually with an
-`FVA.` label prefix. Their sensitivity is not carried back to the funding or
-system curve quotes. Explicit funding-spread curves report risk to their own
-dated zero-rate pillars. Keep these apart from direct sensitivities to credit
-or funding curves.
+`<set>.FVA.derived_forward_spread_per_unit.<index>.<date>` measures FVA in
+reporting currency per unit of annual decimal forward spread. The date marks
+the end of the funding interval. The engine holds the funding and system
+curves fixed when differentiating this spread. An explicit funding-spread
+overlay has its own dated zero-rate inputs. The example reports these inputs
+separately from CDS CS01.
 
 ### Validation
 

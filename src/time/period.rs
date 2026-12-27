@@ -111,7 +111,7 @@ impl Period {
     /// ```
     #[must_use]
     pub const fn frequency(&self) -> Frequency {
-        let length = self.length.abs(); // assuming `length` is i32 or some integer type
+        let length = self.length.unsigned_abs();
 
         if length == 0 {
             match self.units {
@@ -128,22 +128,15 @@ impl Period {
                     Frequency::OtherFrequency
                 }
             }
-            TimeUnit::Months => {
-                let quotient = 12 / length;
-                if 12 % length == 0 && length <= 12 {
-                    match quotient {
-                        1 => Frequency::Annual,
-                        2 => Frequency::Semiannual,
-                        3 => Frequency::Quarterly,
-                        4 => Frequency::EveryFourthMonth,
-                        6 => Frequency::Bimonthly,
-                        12 => Frequency::Monthly,
-                        _ => Frequency::OtherFrequency,
-                    }
-                } else {
-                    Frequency::OtherFrequency
-                }
-            }
+            TimeUnit::Months => match length {
+                1 => Frequency::Monthly,
+                2 => Frequency::Bimonthly,
+                3 => Frequency::Quarterly,
+                4 => Frequency::EveryFourthMonth,
+                6 => Frequency::Semiannual,
+                12 => Frequency::Annual,
+                _ => Frequency::OtherFrequency,
+            },
             TimeUnit::Weeks => match length {
                 1 => Frequency::Weekly,
                 2 => Frequency::Biweekly,
@@ -245,58 +238,6 @@ impl Period {
         }
     }
 
-    /// Parses a tenor string (e.g., "1Y", "6M", "1Y6M") into a Period.
-    ///
-    /// ## Arguments
-    /// * `tenor` - A string in the format like "1Y" or "1Y6M"
-    ///
-    /// ## Example
-    /// ```
-    /// use quantsupport::time::period::Period;
-    /// use quantsupport::time::enums::TimeUnit;
-    ///
-    /// let p = Period::from_str("1Y6M").unwrap();
-    /// assert_eq!(p.length(), 18);
-    /// assert_eq!(p.units(), TimeUnit::Months);
-    /// ```
-    /// Parses a tenor string into a `Period`.
-    ///
-    /// # Errors
-    /// Returns an error if the tenor string cannot be parsed into a valid `Period`.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(tenor: &str) -> Result<Self> {
-        Self::parse_impl(tenor)
-    }
-
-    /// Parses a tenor expression by combining its successive length-and-unit periods.
-    fn parse_impl(tenor: &str) -> Result<Self> {
-        let (negative, tenor) = tenor.strip_prefix('-').map_or_else(
-            || (false, tenor.strip_prefix('+').unwrap_or(tenor)),
-            |rest| (true, rest),
-        );
-        let mut result = Self::empty();
-        let mut length = String::new();
-        let mut count = 0;
-        for character in tenor.chars() {
-            if character.is_ascii_digit() {
-                length.push(character);
-            } else {
-                if length.is_empty() {
-                    return Err(QSError::PeriodOperationErr("Missing period length".into()));
-                }
-                let sign = if negative { "-" } else { "" };
-                let component = Self::parse_single_period(&format!("{sign}{length}{character}"))?;
-                result = (result + component)?;
-                length.clear();
-                count += 1;
-            }
-        }
-        if !length.is_empty() || count == 0 {
-            return Err(QSError::PeriodOperationErr("Missing period unit".into()));
-        }
-        Ok(result)
-    }
-
     /// Parses one period length and time unit from its tenor text.
     fn parse_single_period(tenor: &str) -> Result<Self> {
         let chars = tenor.chars();
@@ -353,15 +294,47 @@ impl TryFrom<String> for Period {
     type Error = QSError;
 
     fn try_from(s: String) -> Result<Self> {
-        Self::from_str(&s)
+        s.parse()
     }
 }
 
 impl std::str::FromStr for Period {
     type Err = QSError;
 
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse_impl(s)
+    /// Parses a signed tenor. A leading sign applies to the whole period.
+    ///
+    /// ```
+    /// use quantsupport::time::{enums::TimeUnit, period::Period};
+    ///
+    /// let period = "1Y6M".parse::<Period>().unwrap();
+    /// assert_eq!(period, Period::new(18, TimeUnit::Months));
+    /// ```
+    fn from_str(tenor: &str) -> Result<Self> {
+        let (negative, tenor) = tenor.strip_prefix('-').map_or_else(
+            || (false, tenor.strip_prefix('+').unwrap_or(tenor)),
+            |rest| (true, rest),
+        );
+        let mut result = Self::empty();
+        let mut length = String::new();
+        let mut count = 0;
+        for character in tenor.chars() {
+            if character.is_ascii_digit() {
+                length.push(character);
+            } else {
+                if length.is_empty() {
+                    return Err(QSError::PeriodOperationErr("Missing period length".into()));
+                }
+                let sign = if negative { "-" } else { "" };
+                let component = Self::parse_single_period(&format!("{sign}{length}{character}"))?;
+                result = (result + component)?;
+                length.clear();
+                count += 1;
+            }
+        }
+        if !length.is_empty() || count == 0 {
+            return Err(QSError::PeriodOperationErr("Missing period unit".into()));
+        }
+        Ok(result)
     }
 }
 
@@ -404,7 +377,7 @@ impl<'de> serde::Deserialize<'de> for Period {
                 E: de::Error,
             {
                 // Parse the string to create a Period
-                Period::from_str(v).map_err(de::Error::custom)
+                v.parse().map_err(de::Error::custom)
             }
         }
 
@@ -689,6 +662,27 @@ impl MulAssign<i32> for Period {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn monthly_tenors_recover_the_payment_frequency_in_either_direction() {
+        for (months, frequency) in [
+            (1, Frequency::Monthly),
+            (2, Frequency::Bimonthly),
+            (3, Frequency::Quarterly),
+            (4, Frequency::EveryFourthMonth),
+            (6, Frequency::Semiannual),
+            (12, Frequency::Annual),
+        ] {
+            let tenor = Period::new(months, TimeUnit::Months);
+            assert_eq!(tenor.frequency(), frequency);
+            assert_eq!((-tenor).frequency(), frequency);
+            assert_eq!(
+                Period::from_frequency(frequency).map(|p| p.frequency()),
+                Some(frequency)
+            );
+        }
+    }
 
     #[test]
     fn signed_tenors_apply_the_sign_to_the_whole_offset() -> Result<()> {
@@ -705,176 +699,69 @@ mod tests {
     }
 
     #[test]
-    fn test_period_negation() {
-        let p = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let negated = -p;
-        assert_eq!(negated.length, -5);
-        assert_eq!(negated.units, TimeUnit::Days);
+    fn arithmetic_in_days_preserves_the_unit() -> Result<()> {
+        let five_days = Period::new(5, TimeUnit::Days);
+        let three_days = Period::new(3, TimeUnit::Days);
+        assert_eq!(-five_days, Period::new(-5, TimeUnit::Days));
+        assert_eq!((five_days + three_days)?, Period::new(8, TimeUnit::Days));
+        assert_eq!((five_days - three_days)?, Period::new(2, TimeUnit::Days));
+        let mut doubled = five_days;
+        doubled *= 2;
+        assert_eq!(doubled, Period::new(10, TimeUnit::Days));
+        Ok(())
     }
 
     #[test]
-    fn test_period_addition() {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 8);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_subtraction() {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 - p2).unwrap_or_else(|e| panic!("period subtraction should succeed: {e}"));
-        assert_eq!(p3.length, 2);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_multiplication() {
-        let mut p = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        p *= 2;
-        assert_eq!(p.length, 10);
-        assert_eq!(p.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_normalize_weeks() {
-        let mut p = Period {
-            length: 7,
-            units: TimeUnit::Days,
-        };
-        p.normalize();
-        assert_eq!(p.length, 1);
-        assert_eq!(p.units, TimeUnit::Weeks);
-    }
-
-    #[test]
-    fn test_normalize_years() {
-        let mut p = Period {
-            length: 12,
-            units: TimeUnit::Months,
-        };
-        p.normalize();
-        assert_eq!(p.length, 1);
-        assert_eq!(p.units, TimeUnit::Years);
-    }
-
-    #[test]
-    fn test_period_addition_different_units_years_months() {
-        let p1 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let p2 = Period {
-            length: 6,
-            units: TimeUnit::Months,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 18);
-        assert_eq!(p3.units, TimeUnit::Months);
-    }
-
-    #[test]
-    fn test_period_addition_different_units_weeks_days() {
-        let p1 = Period {
-            length: 2,
-            units: TimeUnit::Weeks,
-        };
-        let p2 = Period {
-            length: 3,
-            units: TimeUnit::Days,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 17);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_addition_days_weeks() {
-        let p1 = Period {
-            length: 10,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Weeks,
-        };
-        let p3: Period =
-            (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 17);
-        assert_eq!(p3.units, TimeUnit::Days);
-    }
-
-    #[test]
-    fn test_period_addition_months_years() {
-        let p1 = Period {
-            length: 6,
-            units: TimeUnit::Months,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let p3 = (p1 + p2).unwrap_or_else(|e| panic!("period addition should succeed: {e}"));
-        assert_eq!(p3.length, 18);
-        assert_eq!(p3.units, TimeUnit::Months);
-    }
-
-    #[test]
-    fn test_impossible_addition_weeks_years() -> Result<()> {
-        // should err
-        let p1 = Period {
-            length: 2,
-            units: TimeUnit::Weeks,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let r = p1 + p2;
-        match r {
-            Err(_) => Ok(()),
-            Ok(_) => Err(QSError::PeriodOperationErr(
-                "impossible addition between 2W and 1Y".to_string(),
-            )),
+    fn normalize_converts_whole_weeks_and_years() {
+        for (mut period, expected) in [
+            (
+                Period::new(7, TimeUnit::Days),
+                Period::new(1, TimeUnit::Weeks),
+            ),
+            (
+                Period::new(12, TimeUnit::Months),
+                Period::new(1, TimeUnit::Years),
+            ),
+        ] {
+            period.normalize();
+            assert_eq!(period, expected);
         }
     }
 
     #[test]
-    fn test_impossible_addition_days_years() -> Result<()> {
-        let p1 = Period {
-            length: 5,
-            units: TimeUnit::Days,
-        };
-        let p2 = Period {
-            length: 1,
-            units: TimeUnit::Years,
-        };
-        let r = p1 + p2;
-        match r {
-            Err(_) => Ok(()),
-            Ok(_) => Err(QSError::PeriodOperationErr(
-                "impossible addition between 5D and 1Y".to_string(),
-            )),
+    fn mixed_unit_sums_use_the_finer_unit_in_either_order() -> Result<()> {
+        for (longer, shorter, expected) in [
+            (
+                Period::new(1, TimeUnit::Years),
+                Period::new(6, TimeUnit::Months),
+                Period::new(18, TimeUnit::Months),
+            ),
+            (
+                Period::new(2, TimeUnit::Weeks),
+                Period::new(3, TimeUnit::Days),
+                Period::new(17, TimeUnit::Days),
+            ),
+            (
+                Period::new(1, TimeUnit::Weeks),
+                Period::new(10, TimeUnit::Days),
+                Period::new(17, TimeUnit::Days),
+            ),
+        ] {
+            assert_eq!((longer + shorter)?, expected);
+            assert_eq!((shorter + longer)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn years_cannot_be_added_to_a_fixed_number_of_days_or_weeks() {
+        let year = Period::new(1, TimeUnit::Years);
+        for period in [
+            Period::new(2, TimeUnit::Weeks),
+            Period::new(5, TimeUnit::Days),
+        ] {
+            assert!(matches!(period + year, Err(QSError::PeriodOperationErr(_))));
+            assert!(matches!(year + period, Err(QSError::PeriodOperationErr(_))));
         }
     }
 

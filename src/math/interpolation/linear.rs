@@ -6,11 +6,11 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// Basic linear interpolator.
+/// Piecewise-linear interpolation between adjacent knots.
 ///
 /// Knots must be strictly increasing, with at least two points and matching
-/// coordinate/value lengths. These preconditions are not validated; malformed
-/// arrays can panic. Enabled extrapolation extends the nearest endpoint segment.
+/// coordinate and value lengths. Malformed arrays can panic. Extrapolation
+/// extends the nearest endpoint segment when enabled.
 #[derive(Clone)]
 pub struct LinearInterpolator {}
 
@@ -100,31 +100,32 @@ mod tests {
     use super::StaticInterpolate;
 
     #[test]
-    fn test_linear_interpolation() {
-        let x = 0.5;
-        let x_ = vec![0.0, 1.0];
-        let y_ = vec![0.0, 1.0];
-        let y = LinearInterpolator::interpolate(x, &x_, &y_, true).unwrap();
-        assert!((y - 0.5).abs() < 1e-12);
+    fn linear_interpolation_extends_the_endpoint_segment_only_when_enabled() -> crate::TestResult {
+        let knots = [0.0, 1.0];
+        let values = [0.0, 1.0];
+        for query in [-0.5, 0.0, 0.5, 1.0, 1.5] {
+            let extended = LinearInterpolator::interpolate(query, &knots, &values, true)?;
+            assert!((extended - query).abs() < 1e-12);
+            let restricted = LinearInterpolator::interpolate(query, &knots, &values, false);
+            assert_eq!(restricted.is_ok(), (0.0..=1.0).contains(&query), "{query}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_linear_interpolation_adreal() {
-        let x = Recorded::from(0.5);
-        let x_ = vec![Recorded::from(0.0), Recorded::from(1.0)];
-        let y_ = vec![Recorded::new(0.0), Recorded::new(1.0)];
-        let y = LinearInterpolator::interpolate(x, &x_, &y_, true).unwrap();
-        assert!((y.value() - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn test_sens_to_pillars() {
+    fn linear_midpoint_gives_both_pillars_equal_weight() -> crate::TestResult {
         Recording::start();
-        let x = Recorded::from(0.5);
-        let x_ = vec![Recorded::from(0.0), Recorded::from(1.0)];
-        let y_ = vec![Recorded::new(0.0), Recorded::new(1.0)];
-        let y = LinearInterpolator::interpolate(x, &x_, &y_, true).unwrap();
-        let _ = y.differentiate();
-        assert!(y_.first().unwrap().derivative().unwrap() - 0.5 < 1e-12);
+        let knots = [Recorded::from(0.0), Recorded::from(1.0)];
+        let pillars = [Recorded::new(0.0), Recorded::new(1.0)];
+        let midpoint =
+            LinearInterpolator::interpolate(Recorded::from(0.5), &knots, &pillars, true)?;
+        assert!((midpoint.value() - 0.5).abs() < 1e-12);
+        midpoint.differentiate()?;
+        for pillar in pillars {
+            let weight = pillar.derivative()?.value();
+            assert!((weight - 0.5).abs() < 1e-12, "weight {weight}");
+        }
+        Recording::stop();
+        Ok(())
     }
 }

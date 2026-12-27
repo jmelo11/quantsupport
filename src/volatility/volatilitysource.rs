@@ -1,20 +1,16 @@
-//! Time-dependent volatility adapters for market-data components.
+//! Volatility as a function of time to expiry.
 //!
-//! Components that directly consume volatility use the
-//! [`TimeDependentVolatility`](crate::models::montecarloengine::TimeDependentVolatility) trait. This module connects that trait to flat
-//! values and constructed volatility markets:
+//! Models use the [same interface](crate::models::montecarloengine::TimeDependentVolatility) for three sources.
 //!
-//! - [`ConstantVolatility`](crate::volatility::volatilitysource::ConstantVolatility) — a flat volatility, useful for debugging and
-//!   simple setups.
-//! - [`SurfaceTermVolatility`](crate::volatility::volatilitysource::SurfaceTermVolatility) — samples a constructed
-//!   [`VolatilitySurfaceElement`](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement) at a fixed smile key as a function of time.
-//! - [`CubeTermVolatility`](crate::volatility::volatilitysource::CubeTermVolatility) — samples a constructed [`VolatilityCubeElement`](crate::core::elements::volatilitycubelement::VolatilityCubeElement)
-//!   at a fixed tenor and smile key as a function of time.
+//! - A [constant volatility](crate::volatility::volatilitysource::ConstantVolatility) applies to every expiry.
+//! - A [surface lookup](crate::volatility::volatilitysource::SurfaceTermVolatility) holds the strike coordinate fixed
+//!   and varies the expiry on the [volatility surface](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement).
+//! - A [cube lookup](crate::volatility::volatilitysource::CubeTermVolatility) holds both tenor and strike coordinate
+//!   fixed on the [volatility cube](crate::core::elements::volatilitycubelement::VolatilityCubeElement).
 //!
-//! The serde-enabled [`VolatilitySourceConfiguration`](crate::volatility::volatilitysource::VolatilitySourceConfiguration) selects the source from
-//! JSON and is resolved against a
-//! [`ConstructedElementStore`](crate::core::marketdatahandling::constructedelementstore::ConstructedElementStore)
-//! once surfaces and cubes have been built.
+//! The [source configuration](crate::volatility::volatilitysource::VolatilitySourceConfiguration) selects one of
+//! these methods. The builder looks up any required surface or cube in the
+//! [market data store](crate::core::marketdatahandling::constructedelementstore::ConstructedElementStore) after construction.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,12 +36,14 @@ use crate::{
     },
 };
 
-/// Converts a year fraction to a day [`Period`] by rounding `365 * t`.
+/// Rounds an option expiry in years to the nearest day on the volatility
+/// grid, using the same tenor scale as [`Period::period_in_year`].
 ///
 /// # Errors
 /// Returns an error if `t` is negative or too large to represent.
 pub fn period_from_year_fraction(t: f64) -> Result<Period> {
-    let days = (t * 365.0).round();
+    let day = Period::new(1, TimeUnit::Days).period_in_year();
+    let days = (t / day).round();
     if !(0.0..=f64::from(i32::MAX)).contains(&days) {
         return Err(QSError::InvalidValueErr(format!(
             "Cannot convert year fraction {t} into a period"
@@ -608,8 +606,8 @@ mod tests {
     }
 
     fn term_surface_store_with_labels(
-        vol_6m: f64,
-        vol_1y: f64,
+        six_month_volatility: f64,
+        annual_volatility: f64,
         labels: &[String],
     ) -> ConstructedElementStore {
         let smile = |v: f64| {
@@ -619,9 +617,12 @@ mod tests {
             ])
         };
         let mut points = BTreeMap::new();
-        points.insert(Period::new(6, TimeUnit::Months), smile(vol_6m));
-        points.insert(Period::new(1, TimeUnit::Years), smile(vol_1y));
-        points.insert(Period::new(2, TimeUnit::Years), smile(vol_1y));
+        points.insert(
+            Period::new(6, TimeUnit::Months),
+            smile(six_month_volatility),
+        );
+        points.insert(Period::new(1, TimeUnit::Years), smile(annual_volatility));
+        points.insert(Period::new(2, TimeUnit::Years), smile(annual_volatility));
         let surface = InterpolatedVolatilitySurface::new(
             Date::new(2025, 1, 1),
             MarketIndex::SOFR,
@@ -638,12 +639,15 @@ mod tests {
         store
     }
 
-    fn term_surface_store(vol_6m: f64, vol_1y: f64) -> ConstructedElementStore {
+    fn term_surface_store(
+        six_month_volatility: f64,
+        annual_volatility: f64,
+    ) -> ConstructedElementStore {
         let labels = vec![
             "CapletFloorlet_USD_SOFR_3M_6M_Absolute_0.045_Straddle_Black".to_string(),
             "CapletFloorlet_USD_SOFR_3M_1Y_Absolute_0.045_Straddle_Black".to_string(),
         ];
-        term_surface_store_with_labels(vol_6m, vol_1y, &labels)
+        term_surface_store_with_labels(six_month_volatility, annual_volatility, &labels)
     }
 
     fn bootstrap_configuration() -> ModelCalibrationConfiguration {
@@ -690,11 +694,11 @@ mod tests {
         // Cumulative variance from the piecewise forward vols must match the
         // implied total variance at each pillar.
         let sigma_1 = vol.vol(t1 / 2.0)?;
-        let sigma_2 = vol.vol((t1 + t2) / 2.0)?;
+        let sigma_2 = vol.vol(f64::midpoint(t1, t2))?;
         let var_t1 = sigma_1 * sigma_1 * t1;
-        let var_t2 = var_t1 + sigma_2 * sigma_2 * (t2 - t1);
-        assert!((var_t1 - 0.20 * 0.20 * t1).abs() < 1e-12);
-        assert!((var_t2 - 0.25 * 0.25 * t2).abs() < 1e-12);
+        let var_t2 = f64::mul_add(sigma_2 * sigma_2, t2 - t1, var_t1);
+        assert!(f64::mul_add(0.20 * 0.20, -t1, var_t1).abs() < 1e-12);
+        assert!(f64::mul_add(0.25 * 0.25, -t2, var_t2).abs() < 1e-12);
         assert!(sigma_2 > 0.25, "forward vol must exceed implied: {sigma_2}");
         Ok(())
     }
@@ -750,7 +754,7 @@ mod tests {
         assert!((vol.vol(0.25)? - 0.20).abs() < 1e-12);
 
         // ATM/relative moneyness cannot be resolved without a forward curve.
-        let atm_config = ModelCalibrationConfiguration::new(source).with_strike(Strike::Atm);
+        let atm_config = ModelCalibrationConfiguration::new(source).with_strike(Strike::ATM);
         assert!(bootstrap_black_term_volatility(
             &atm_config,
             &store,

@@ -22,7 +22,7 @@ redemptions pay principal back, and disbursements pay it out.
 
 All cashflows in a leg share the same currency, side, projection index, and
 optional discount index. The side is `LongReceive` (sign \\(+1\\)) or
-`PayShort` (sign \\(-1\\)).
+`ShortPay` (sign \\(-1\\)).
 
 In a regular swap, leg zero is fixed and leg one is floating. The builder gives
 the two legs opposite directions.

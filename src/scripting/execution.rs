@@ -1,4 +1,8 @@
-//! Native path execution owned by the existing scripting runtime.
+//! Computes expected payments and quote sensitivities for a script across Monte Carlo paths.
+
+use std::collections::HashMap;
+
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::runtime::{ExpectedCashflow, ParallelScriptEvaluation};
 use crate::{
@@ -8,8 +12,6 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use rayon::prelude::*;
-use std::collections::HashMap;
 
 /// Stable output layout for one script's native numerical program.
 pub struct ScriptLayout {
@@ -168,30 +170,18 @@ impl ScriptExecution {
                 *risks.entry(label.clone()).or_insert(0.0) += gradient * partial;
             }
         }
-        let mut sensitivities: Vec<_> = risks.into_iter().collect();
-        sensitivities.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut cashflows = Vec::new();
-        for (index, &(date, currency)) in self.layout.cashflows.iter().enumerate() {
-            if let Some(existing) = cashflows
-                .iter_mut()
-                .find(|flow: &&mut ExpectedCashflow| flow.date == date && flow.currency == currency)
-            {
-                existing.amount += amounts[index];
-                existing.present_value += present_values[index];
-            } else {
-                cashflows.push(ExpectedCashflow {
-                    date,
-                    currency,
-                    amount: amounts[index],
-                    present_value: present_values[index],
+        let payments =
+            self.layout
+                .cashflows
+                .iter()
+                .enumerate()
+                .map(|(index, &(date, currency))| {
+                    ExpectedCashflow::new(date, currency, amounts[index], present_values[index])
                 });
-            }
-        }
-        cashflows.sort_by_key(|flow| flow.date);
-        Ok(ParallelScriptEvaluation {
-            values: self.layout.variables.iter().cloned().zip(values).collect(),
-            sensitivities,
-            cashflows,
-        })
+        Ok(ParallelScriptEvaluation::from_path_averages(
+            self.layout.variables.iter().cloned().zip(values).collect(),
+            risks,
+            payments,
+        ))
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use crate::{
 /// Serde-friendly FX spot record: 1 `base` = `rate` `quote`,
 /// e.g. `{"base": "CLP", "quote": "USD", "rate": 0.00111}`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct FxRateRecord {
+pub struct FXRateRecord {
     /// Base currency.
     base: Currency,
     /// Quote currency.
@@ -21,7 +21,7 @@ pub struct FxRateRecord {
     rate: f64,
 }
 
-impl FxRateRecord {
+impl FXRateRecord {
     /// Creates a spot observation: one unit of base equals rate units of quote.
     #[must_use]
     pub const fn new(base: Currency, quote: Currency, rate: f64) -> Self {
@@ -54,11 +54,11 @@ impl FxRateRecord {
 /// *1 unit of base = rate units of quote*.  Triangulation via BFS is
 /// performed when a direct rate is not available.
 #[derive(Clone, Debug, Default)]
-pub struct FxStore {
+pub struct FXStore {
     exchange_rate_map: HashMap<(Currency, Currency), Recorded>,
 }
 
-impl Pillars<Recorded> for FxStore {
+impl Pillars<Recorded> for FXStore {
     fn pillar_labels(&self) -> Option<Vec<String>> {
         Some(
             self.exchange_rate_map
@@ -88,13 +88,13 @@ impl Pillars<Recorded> for FxStore {
     }
 }
 
-impl FxStore {
+impl FXStore {
     /// Exports side-independent spot observations without runtime AD state.
     #[must_use]
-    pub fn records(&self) -> Vec<FxRateRecord> {
+    pub fn records(&self) -> Vec<FXRateRecord> {
         self.exchange_rate_map
             .iter()
-            .map(|(&(base, quote), rate)| FxRateRecord {
+            .map(|(&(base, quote), rate)| FXRateRecord {
                 base,
                 quote,
                 rate: rate.value(),
@@ -110,9 +110,9 @@ impl FxStore {
         }
     }
 
-    /// Creates a store from serde-friendly [`FxRateRecord`]s.
+    /// Creates a store from serde-friendly [`FXRateRecord`]s.
     #[must_use]
-    pub fn from_records(records: impl IntoIterator<Item = FxRateRecord>) -> Self {
+    pub fn from_records(records: impl IntoIterator<Item = FXRateRecord>) -> Self {
         let mut store = Self::new();
         for r in records {
             store.add_fx_rate(r.base, r.quote, Recorded::from(r.rate));
@@ -136,54 +136,82 @@ impl FxStore {
         self.exchange_rate_map.remove(&(base, quote))
     }
 
-    /// Retrieves the exchange rate `base → quote`, composing via BFS if no
-    /// direct rate is stored.
-    ///
-    /// Returns [`Recorded`] so that the dependence on intermediate rates is
-    /// tracked on the AD capture.
+    /// Uses the direct quote, then its reciprocal, then a shortest cross.
+    /// Ties follow currency codes in alphabetical order from the lower
+    /// endpoint, so reversing a cross uses the same market observations.
     ///
     /// # Errors
-    /// Returns an error if no path between the two currencies can be found.
+    /// Returns an error for a missing route or a nonpositive or nonfinite rate.
     pub fn get_fx_rate(&self, base: Currency, quote: Currency) -> Result<Recorded> {
         if base == quote {
             return Ok(Recorded::one());
         }
-
-        // Direct lookup
-        if let Some(&rate) = self.exchange_rate_map.get(&(base, quote)) {
-            return Ok(rate);
+        if let Some(rate) = self.direct_fx_rate(base, quote) {
+            return checked_rate(rate);
         }
+        if let Some(inverse) = self.direct_fx_rate(quote, base) {
+            return checked_rate(Recorded::one() / checked_rate(inverse)?);
+        }
+        if base.as_str() > quote.as_str() {
+            return checked_rate(Recorded::one() / self.cross_rate(quote, base)?);
+        }
+        self.cross_rate(base, quote)
+    }
 
-        // BFS triangulation
-        let mut queue: VecDeque<(Currency, Recorded)> = VecDeque::new();
-        let mut visited: HashSet<Currency> = HashSet::new();
-        queue.push_back((base, Recorded::one()));
-        visited.insert(base);
-
-        while let Some((current, accumulated)) = queue.pop_front() {
-            for (&(src, dst), &map_rate) in &self.exchange_rate_map {
-                if src == current && !visited.contains(&dst) {
-                    let composed: Recorded = accumulated * map_rate;
-                    if dst == quote {
-                        return Ok(composed);
+    fn cross_rate(&self, base: Currency, quote: Currency) -> Result<Recorded> {
+        let mut queue = VecDeque::from([base]);
+        let mut parent = HashMap::from([(base, base)]);
+        while let Some(current) = queue.pop_front() {
+            let mut neighbors: Vec<_> = self
+                .exchange_rate_map
+                .keys()
+                .filter_map(|&(source, target)| {
+                    if source == current {
+                        Some(target)
+                    } else if target == current {
+                        Some(source)
+                    } else {
+                        None
                     }
-                    visited.insert(dst);
-                    queue.push_back((dst, composed));
-                } else if dst == current && !visited.contains(&src) {
-                    let composed: Recorded = accumulated / map_rate;
-                    if src == quote {
-                        return Ok(composed);
-                    }
-                    visited.insert(src);
-                    queue.push_back((src, composed));
+                })
+                .collect();
+            neighbors.sort_unstable_by_key(|currency| currency.as_str());
+            for next in neighbors {
+                if parent.contains_key(&next) {
+                    continue;
                 }
+                parent.insert(next, current);
+                if next == quote {
+                    // Record only the selected observations on the sensitivity tape.
+                    let mut rate = Recorded::one();
+                    let mut target = quote;
+                    while target != base {
+                        let source = parent[&target];
+                        rate = if let Some(direct) = self.direct_fx_rate(source, target) {
+                            rate * checked_rate(direct)?
+                        } else {
+                            rate / checked_rate(self.exchange_rate_map[&(target, source)])?
+                        };
+                        target = source;
+                    }
+                    return checked_rate(rate);
+                }
+                queue.push_back(next);
             }
         }
-
         Err(QSError::NotFoundErr(format!(
             "No exchange rate path between {base:?} and {quote:?}"
         )))
     }
+}
+
+fn checked_rate(rate: Recorded) -> Result<Recorded> {
+    if !rate.value().is_finite() || rate.value() <= 0.0 {
+        return Err(QSError::InvalidValueErr(
+            "FX rate must be finite and positive".into(),
+        ));
+    }
+    Ok(rate)
 }
 
 #[cfg(test)]
@@ -192,52 +220,89 @@ mod tests {
     use crate::currencies::currency::Currency::{CLP, EUR, USD};
 
     #[test]
-    fn test_same_currency() {
-        let store = FxStore::new();
-        let rate = store.get_fx_rate(USD, USD).unwrap();
+    fn shortest_cross_is_stable_in_both_directions() -> Result<()> {
+        use Currency::{CHF, GBP};
+        let mut quotes = [
+            (EUR, GBP, 0.9),
+            (GBP, USD, 1.3),
+            (EUR, CHF, 1.0),
+            (CHF, USD, 1.1),
+        ];
+        for _ in 0..quotes.len() {
+            quotes.rotate_left(1);
+            let store = FXStore::from_records(
+                quotes.map(|(base, quote, rate)| FXRateRecord::new(base, quote, rate)),
+            );
+            assert!((store.get_fx_rate(EUR, USD)?.value() - 1.1).abs() < 1e-12);
+            assert!((store.get_fx_rate(USD, EUR)?.value() - 1.0 / 1.1).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_spots_cannot_enter_direct_inverse_or_cross_rates() {
+        for rate in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+            let store = FXStore::from_records([
+                FXRateRecord::new(EUR, USD, rate),
+                FXRateRecord::new(USD, CLP, 900.0),
+            ]);
+            for (base, quote) in [(EUR, USD), (USD, EUR), (EUR, CLP)] {
+                assert!(store.get_fx_rate(base, quote).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_same_currency() -> crate::TestResult {
+        let store = FXStore::new();
+        let rate = store.get_fx_rate(USD, USD)?;
         assert!((rate.value() - 1.0).abs() < f64::EPSILON);
+        Ok(())
     }
 
     #[test]
-    fn test_direct_rate() {
-        let mut store = FxStore::new();
+    fn test_direct_rate() -> crate::TestResult {
+        let mut store = FXStore::new();
         store.add_fx_rate(USD, EUR, Recorded::from(0.85));
 
-        let rate = store.get_fx_rate(USD, EUR).unwrap();
+        let rate = store.get_fx_rate(USD, EUR)?;
         assert!((rate.value() - 0.85).abs() < f64::EPSILON);
+        Ok(())
     }
 
     #[test]
-    fn test_inverse_rate() {
-        let mut store = FxStore::new();
+    fn test_inverse_rate() -> crate::TestResult {
+        let mut store = FXStore::new();
         store.add_fx_rate(USD, EUR, Recorded::from(0.85));
 
-        let rate = store.get_fx_rate(EUR, USD).unwrap();
+        let rate = store.get_fx_rate(EUR, USD)?;
         assert!((rate.value() - 1.0 / 0.85).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
     fn test_nonexistent_rate() {
-        let store = FxStore::new();
+        let store = FXStore::new();
         assert!(store.get_fx_rate(USD, EUR).is_err());
     }
 
     #[test]
-    fn test_triangulation() {
-        let mut store = FxStore::new();
+    fn test_triangulation() -> crate::TestResult {
+        let mut store = FXStore::new();
         store.add_fx_rate(CLP, USD, Recorded::from(800.0));
         store.add_fx_rate(USD, EUR, Recorded::from(1.1));
 
-        let clp_eur = store.get_fx_rate(CLP, EUR).unwrap();
-        assert!((clp_eur.value() - 1.1 * 800.0).abs() < 1e-6);
+        let clp_eur = store.get_fx_rate(CLP, EUR)?;
+        assert!(1.1f64.mul_add(-800.0, clp_eur.value()).abs() < 1e-6);
 
-        let eur_clp = store.get_fx_rate(EUR, CLP).unwrap();
+        let eur_clp = store.get_fx_rate(EUR, CLP)?;
         assert!((eur_clp.value() - 1.0 / (1.1 * 800.0)).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
     fn test_pillars_labels() {
-        let mut store = FxStore::new();
+        let mut store = FXStore::new();
         store.add_fx_rate(USD, EUR, Recorded::from(0.92));
         store.add_fx_rate(USD, CLP, Recorded::from(950.0));
 

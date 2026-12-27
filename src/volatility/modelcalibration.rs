@@ -46,7 +46,7 @@ pub enum CalibrationSource {
 /// surface contains only `3M` index-tenor quotes.
 ///
 /// `strike` supplies a common strike or moneyness rule for the selected
-/// instruments. For example, `Strike::Atm` creates one at-the-money
+/// instruments. For example, `Strike::ATM` creates one at-the-money
 /// calibration instrument for each selected expiry and tenor. When `strike`
 /// is omitted, each selected smile node keeps its quoted strike.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

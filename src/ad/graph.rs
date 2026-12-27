@@ -59,21 +59,6 @@ impl Graph {
         })
     }
 
-    /// Captures arithmetic once; sample input values remain runtime inputs.
-    ///
-    /// # Errors
-    /// Rejects nested captures, foreign values and extraction of recorded values.
-    ///
-    /// # Panics
-    /// Panics if the closure mixes scalars from different captures or uses a
-    /// recorded scalar on another thread.
-    pub fn trace<F>(samples: &[f64], function: F) -> Result<Self, CompileError>
-    where
-        F: FnOnce(&[Recorded]) -> Recorded,
-    {
-        Recorded::capture(samples, function)
-    }
-
     /// Captures a fallible numerical pricing function without unwrapping its result.
     ///
     /// # Errors
@@ -222,7 +207,7 @@ impl Graph {
                 Operation::Pow(a, b) => values[a].pows(values[b]),
                 Operation::Max(a, b) => values[a].max_val(values[b]),
                 Operation::Min(a, b) => values[a].min_val(values[b]),
-                Operation::NormalCdf(a) => values[a].norm_cdf(),
+                Operation::NormalCDF(a) => values[a].norm_cdf(),
                 Operation::SelectGreater(a, b, yes, no) => {
                     values[a].select_greater(values[b], values[yes], values[no])
                 }
@@ -305,7 +290,7 @@ impl Graph {
                     add(a, values[b].select_greater(values[a], seed, zero));
                     add(b, values[a].select_greater(values[b], seed, zero));
                 }
-                Operation::NormalCdf(a) => add(
+                Operation::NormalCDF(a) => add(
                     a,
                     seed * (-(values[a] * values[a]) * 0.5).exp()
                         * FRAC_1_SQRT_2

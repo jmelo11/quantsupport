@@ -229,7 +229,8 @@ impl CouponDetails {
     /// The supplied fixing may be replaced when repricing at another market date.
     ///
     /// # Errors
-    /// Rejects incomplete terms or invalid overnight conventions.
+    /// Rejects incomplete terms, unavailable rate index conventions or invalid
+    /// overnight conventions.
     pub fn to_coupon(&self, payment_date: Date, fixing: Option<f64>) -> Result<CashflowType<f64>> {
         if let Some(index) = &self.market_index {
             if let Some(payoff) = &self.payoff {
@@ -258,7 +259,7 @@ impl CouponDetails {
                 self.accrual_start,
                 self.accrual_end,
                 payment_date,
-            )
+            )?
             .with_day_counter(self.day_counter);
             if let Some(date) = self.fixing_date {
                 coupon.set_fixing_date(date);
@@ -412,8 +413,8 @@ impl CashflowCompressor {
     fn accumulate_cashflows(&mut self, flows: &CashflowsTable, grouping: Grouping) -> Result<()> {
         for flow in flows.rows() {
             self.serial += 1;
-            let kind = flow.kind.clone();
-            let details = flow.coupon_details;
+            let kind = flow.kind().clone();
+            let details = flow.coupon_details();
             let equivalent_rate = matches!(kind, CashflowKind::FixedRateCoupon)
                 && details.is_some_and(|terms| terms.rate.is_some());
             let equivalent_spread = matches!(kind, CashflowKind::FloatingRateCoupon)
@@ -442,26 +443,30 @@ impl CashflowCompressor {
                     terms.spread.map(f64::to_bits)
                 },
             });
-            let known_without_terms =
-                matches!(kind, CashflowKind::Redemption | CashflowKind::Disbursement);
-            let identity = CashflowIdentity {
-                date: flow.payment_date,
-                currency: flow.currency,
+            let known_without_terms = matches!(
                 kind,
-                leg: flow.leg_index,
+                CashflowKind::Redemption
+                    | CashflowKind::Disbursement
+                    | CashflowKind::ConstantAmount
+            );
+            let identity = CashflowIdentity {
+                date: flow.payment_date(),
+                currency: flow.currency(),
+                kind,
+                leg: flow.leg_index(),
                 direction: match grouping {
                     Grouping::Gross => Some(
                         details
-                            .map_or(flow.amount, |terms| terms.notional)
+                            .map_or_else(|| flow.amount(), |terms| terms.notional)
                             .is_sign_negative(),
                     ),
                     Grouping::Net => None,
                 },
                 coupon,
-                fixing: flow.fixing.map(f64::to_bits),
-                accrual: flow.accrual_period.to_bits(),
-                floor: flow.floorlet_strike.map(f64::to_bits),
-                cap: flow.caplet_strike.map(f64::to_bits),
+                fixing: flow.fixing().map(f64::to_bits),
+                accrual: flow.accrual_period().to_bits(),
+                floor: flow.floorlet_strike().map(f64::to_bits),
+                cap: flow.caplet_strike().map(f64::to_bits),
                 unique: (details.is_none() && !known_without_terms).then_some(self.serial),
             };
             let index = if let Some(index) = self.indices.get(&identity) {
@@ -470,10 +475,10 @@ impl CashflowCompressor {
                 let index = self.groups.len();
                 self.groups.push(CashflowGroup {
                     identity: identity.clone(),
-                    fixing: flow.fixing,
-                    accrual: flow.accrual_period,
-                    floor: flow.floorlet_strike,
-                    cap: flow.caplet_strike,
+                    fixing: flow.fixing(),
+                    accrual: flow.accrual_period(),
+                    floor: flow.floorlet_strike(),
+                    cap: flow.caplet_strike(),
                     details: details.cloned(),
                     amount: CompensatedSum::default(),
                     notional: CompensatedSum::default(),
@@ -484,7 +489,7 @@ impl CashflowCompressor {
                 index
             };
             let group = &mut self.groups[index];
-            group.amount.add(flow.amount)?;
+            group.amount.add(flow.amount())?;
             if let Some(terms) = details {
                 group.notional.add(terms.notional)?;
             }
@@ -693,7 +698,13 @@ mod tests {
         let accrual =
             DayCounter::Actual360.year_fraction(Date::new(2026, 1, 15), Date::new(2027, 1, 15));
         assert!(
-            (repriced - ((0.05 + 0.0025) * 400.0 + (0.05 + 0.002) * 100.0) * accrual).abs() < 1e-12
+            f64::mul_add(
+                f64::mul_add(0.05 + 0.002, 100.0, (0.05 + 0.0025) * 400.0),
+                -accrual,
+                repriced
+            )
+            .abs()
+                < 1e-12
         );
         Ok(())
     }
@@ -721,7 +732,7 @@ mod tests {
         add(&mut flows, changed, Some(0.03))?;
         let mut changed = base.clone();
         changed.overnight_conventions =
-            Some(OvernightCouponConventions::new().with_lookback_days(2));
+            Some(OvernightCouponConventions::default().with_lookback_days(2));
         add(&mut flows, changed, Some(0.03))?;
         for cap in [0.04, 0.06, 0.04] {
             let mut changed = base.clone();
@@ -744,7 +755,7 @@ mod tests {
         for spread in [0.001, 0.003] {
             let mut coupon = terms(Some(MarketIndex::SOFR), 100.0, spread);
             coupon.overnight_conventions =
-                Some(OvernightCouponConventions::new().with_compound_spread_daily(true));
+                Some(OvernightCouponConventions::default().with_compound_spread_daily(true));
             add(&mut flows, coupon, Some(0.03))?;
         }
         for _ in 0..2 {
@@ -891,16 +902,14 @@ mod tests {
                 }
             }
         }
-        let actual360 = flows.implied_rates(RateDefinition::default())?[0]
-            .map(|rate| rate.rate())
-            .unwrap_or_default();
+        let actual360 =
+            flows.implied_rates(RateDefinition::default())?[0].map_or_default(|rate| rate.rate());
         let actual365 = flows.implied_rates(RateDefinition::new(
             DayCounter::Actual365,
             Compounding::Simple,
             Frequency::Annual,
         ))?[0]
-            .map(|rate| rate.rate())
-            .unwrap_or_default();
+            .map_or_default(|rate| rate.rate());
         assert!(actual365 > actual360);
         assert!((actual360 - 0.041).abs() < 1e-12);
         Ok(())

@@ -4,7 +4,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     instruments::{
         cashflows::{cashflowtype::CashflowType, leg::Leg},
-        rates::{oisconventions::OisConventions, overnightindexswap::OvernightIndexSwap},
+        rates::{oisconventions::OISConventions, overnightindexswap::OvernightIndexSwap},
     },
     rates::{
         compounding::Compounding,
@@ -40,7 +40,7 @@ pub struct MakeOvernightIndexSwap<T: Scalar> {
     side: Side,
     effective_date: Option<Date>,
     termination_date: Option<Date>,
-    conventions: OisConventions,
+    conventions: OISConventions,
     marker: std::marker::PhantomData<T>,
 }
 
@@ -55,7 +55,7 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
     /// Settlement lag and forward-start conventions are applied during resolution.
     #[must_use]
     pub fn from_tenor(index: MarketIndex, tenor: Period, fixed_rate: f64) -> Self {
-        let conventions = OisConventions::for_index(&index);
+        let conventions = OISConventions::for_index(&index);
         Self {
             index,
             reference_date: None,
@@ -94,16 +94,10 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
 
     /// Sets maturity as a tenor from the effective date.
     #[must_use]
-    pub const fn with_tenor(mut self, tenor: Period) -> Self {
+    pub const fn with_maturity_tenor(mut self, tenor: Period) -> Self {
         self.tenor = tenor;
         self.termination_date = None;
         self
-    }
-
-    /// Sets maturity as a tenor from the effective date.
-    #[must_use]
-    pub const fn with_maturity_tenor(self, tenor: Period) -> Self {
-        self.with_tenor(tenor)
     }
 
     /// Sets the overnight coupon accrual day count independently of native index quotes.
@@ -115,7 +109,7 @@ impl<T: Scalar> MakeOvernightIndexSwap<T> {
 
     /// Replaces the convention preset.
     #[must_use]
-    pub fn with_conventions(mut self, conventions: OisConventions) -> Self {
+    pub fn with_conventions(mut self, conventions: OISConventions) -> Self {
         self.conventions = conventions;
         self.first_coupon_tenor = None;
         self.next_to_last_coupon_tenor = None;
@@ -336,9 +330,9 @@ impl<T: Scalar> MakeInstrument for MakeOvernightIndexSwap<T> {
             }
             let schedule = schedule.build()?;
             let template = if fixed {
-                CashflowType::<T>::fixed(self.fixed_rate)
+                CashflowType::<T>::fixed(self.fixed_rate, fixed_definition.day_counter())
             } else {
-                CashflowType::<T>::floating(self.index.clone(), self.spread, None, None)
+                CashflowType::<T>::floating(self.index.clone(), self.spread, None, None)?
             };
             let mut cashflows = Vec::new();
             let mut payment_dates = Vec::new();
@@ -400,8 +394,8 @@ impl<T: Scalar> MakeInstrument for MakeOvernightIndexSwap<T> {
             ))
         };
         let opposite_side = match self.side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
         let fixed_leg = build_leg(true, conventions.fixed_frequency(), self.side)?;
         let floating_leg = build_leg(false, conventions.overnight_frequency(), opposite_side)?;
@@ -484,15 +478,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sofr_ois_settlement_and_payment_lag() {
+    fn sofr_ois_settlement_and_payment_lag() -> crate::TestResult {
         let swap = MakeOvernightIndexSwap::<f64>::new(
             MarketIndex::SOFR,
             Date::new(2026, 10, 8),
             Period::new(1, TimeUnit::Years),
             0.04,
         )
-        .build()
-        .unwrap();
+        .build()?;
         assert_eq!(swap.fixed_leg().cashflows().len(), 1);
         assert_eq!(swap.floating_leg().cashflows().len(), 1);
         let CashflowType::FloatingRateCoupon(coupon) = &swap.floating_leg().cashflows()[0] else {
@@ -502,11 +495,12 @@ mod tests {
         assert_eq!(coupon.accrual_end_date(), Date::new(2027, 10, 13));
         assert_eq!(coupon.payment_date(), Date::new(2027, 10, 15));
         assert!(coupon.overnight_conventions().is_some());
+        Ok(())
     }
 
     #[test]
-    fn ois_payment_lag_does_not_extend_accrual() {
-        let conventions = OisConventions::new()
+    fn ois_payment_lag_does_not_extend_accrual() -> crate::TestResult {
+        let conventions = OISConventions::default()
             .with_settlement_days(0)
             .with_payment_lag(2);
         let swap = MakeOvernightIndexSwap::<f64>::new(
@@ -516,13 +510,13 @@ mod tests {
             0.04,
         )
         .with_conventions(conventions)
-        .build()
-        .unwrap();
+        .build()?;
         let CashflowType::FloatingRateCoupon(coupon) = &swap.floating_leg().cashflows()[0] else {
             panic!("expected overnight coupon")
         };
         assert_eq!(coupon.accrual_end_date(), Date::new(2026, 2, 2));
         assert_eq!(coupon.payment_date(), Date::new(2026, 2, 4));
+        Ok(())
     }
 }
 
@@ -539,26 +533,22 @@ mod resolution_tests {
         let market = empty_market(reference());
         let ctx = &market;
         let calendar = Calendar::TARGET(TARGET::new());
-        let first = calendar
-            .advance(
-                reference(),
-                p("3M")?,
-                Some(BusinessDayConvention::ModifiedFollowing),
-                false,
-            )
-            .expect("valid date advancement");
+        let first = calendar.advance(
+            reference(),
+            p("3M")?,
+            Some(BusinessDayConvention::ModifiedFollowing),
+            false,
+        )?;
         let end = reference() + p("2Y")?;
-        let last = calendar
-            .advance(
-                end,
-                Period::new(-3, TimeUnit::Months),
-                Some(BusinessDayConvention::ModifiedFollowing),
-                false,
-            )
-            .expect("valid date advancement");
+        let last = calendar.advance(
+            end,
+            Period::new(-3, TimeUnit::Months),
+            Some(BusinessDayConvention::ModifiedFollowing),
+            false,
+        )?;
         let maker = MakeOvernightIndexSwap::<f64>::from_tenor(MarketIndex::ESTR, p("2Y")?, 0.03)
             .with_conventions(
-                OisConventions::new()
+                OISConventions::default()
                     .with_end_of_month(false)
                     .with_fixed_frequency(Frequency::Semiannual)
                     .with_overnight_frequency(Frequency::Semiannual),

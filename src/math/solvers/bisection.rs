@@ -71,12 +71,12 @@ where
             let mid = f64::midpoint(low, high);
             let f_mid = f.call(&mid)?;
             if f_mid.abs() < self.ftol {
-                return Ok(OptimizerSolution {
-                    x: mid,
-                    f: f_mid,
-                    status: SolutionStatus::Converged,
-                    jacobian: None,
-                });
+                return Ok(OptimizerSolution::new(
+                    mid,
+                    f_mid,
+                    SolutionStatus::Converged,
+                    None,
+                ));
             }
             if f_mid.signum() == f_low.signum() {
                 low = mid;
@@ -87,11 +87,11 @@ where
         }
 
         let mid = f64::midpoint(low, high);
-        Ok(OptimizerSolution {
-            x: mid,
-            f: f.call(&mid)?,
-            status: SolutionStatus::NotConverged,
-            jacobian: None,
-        })
+        Ok(OptimizerSolution::new(
+            mid,
+            f.call(&mid)?,
+            SolutionStatus::NotConverged,
+            None,
+        ))
     }
 }

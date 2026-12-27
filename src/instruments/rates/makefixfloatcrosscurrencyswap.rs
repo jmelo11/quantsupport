@@ -107,12 +107,6 @@ where
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets floating day counter for coupon accrual without changing index quoting.
     #[must_use]
     pub const fn with_floating_day_counter(mut self, dc: DayCounter) -> Self {
@@ -317,7 +311,7 @@ impl<T: Scalar> MakeInstrument for MakeFixFloatCrossCurrencySwap<T> {
             .with_leg_id(0)
             .with_notional(domestic_notional)
             .with_side(side)
-            .with_asset_class(AssetClass::Fx)
+            .with_asset_class(AssetClass::FX)
             .with_currency(domestic_currency)
             .with_start_date(start_date)
             .with_end_date(maturity_date)
@@ -333,15 +327,15 @@ impl<T: Scalar> MakeInstrument for MakeFixFloatCrossCurrencySwap<T> {
 
         // Foreign (floating) leg — opposite side
         let foreign_side = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
 
         let mut foreign_leg = MakeLeg::<T>::default()
             .with_leg_id(1)
             .with_notional(foreign_notional)
             .with_side(foreign_side)
-            .with_asset_class(AssetClass::Fx)
+            .with_asset_class(AssetClass::FX)
             .with_currency(foreign_currency)
             .with_forward_index(floating_market_index.clone())
             .with_start_date(start_date)
@@ -440,18 +434,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_cross_currency_swap_success() {
+    fn test_build_cross_currency_swap_success() -> crate::TestResult {
         let result = base_builder().build();
         assert!(
             result.is_ok(),
             "expected cross-currency swap build to succeed"
         );
 
-        let swap = result.unwrap();
+        let swap = result?;
         assert_eq!(swap.identifier(), "xccy_swap_test");
         assert_eq!(swap.domestic_currency(), Currency::USD);
         assert_eq!(swap.foreign_currency(), Currency::EUR);
         assert_eq!(swap.forward_index(), MarketIndex::TermSOFR3m);
+        Ok(())
     }
 
     #[test]
@@ -490,7 +485,7 @@ mod resolution_tests {
         let fixed = MakeFixFloatCrossCurrencySwap::<f64>::default()
             .with_identifier("fixed".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_domestic_notional(100_000.0)
             .with_foreign_notional(110_000.0)
             .with_fixed_rate(0.03)

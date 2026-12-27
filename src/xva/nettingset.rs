@@ -1,25 +1,25 @@
-//! Netting set — a group of claims under a single netting agreement.
+//! Grouping claims under one collateral agreement.
 //!
-//! A [`NettingSet`](crate::xva::nettingset::NettingSet) holds a collection of [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim)s that are
-//! subject to the same ISDA master agreement (or equivalent bilateral
-//! netting arrangement) and carries its own [`DiscountPolicy`](crate::core::collateral::DiscountPolicy) reflecting
-//! the CSA collateral terms.
+//! A [netting set](crate::xva::nettingset::NettingSet) groups [contingent claims](crate::xva::contigentclaim::ContingentClaim)
+//! covered by the same bilateral netting agreement. Its
+//! [discount policy](crate::core::collateral::DiscountPolicy) selects the curves that reflect the
+//! collateral terms of that agreement.
 
 use crate::{
     core::collateral::DiscountPolicy,
-    xva::{contigentclaim::ContingentClaim, csa::CsaTerms},
+    xva::{contigentclaim::ContingentClaim, csa::CSATerms},
 };
 
 /// A group of contingent claims under a single netting agreement.
 ///
 /// Each netting set carries its own [`DiscountPolicy`] which determines
 /// the discount curve used for each claim based on the collateral terms
-/// of the CSA. When built from [`CsaTerms`], the netting set also carries
+/// of the CSA. When built from [`CSATerms`], the netting set also carries
 /// the client's credit/funding parameters used by the XVA engine.
 pub struct NettingSet {
     claims: Vec<ContingentClaim>,
     discount_policy: Box<dyn DiscountPolicy>,
-    csa_terms: Option<CsaTerms>,
+    csa_terms: Option<CSATerms>,
 }
 
 impl NettingSet {
@@ -33,12 +33,12 @@ impl NettingSet {
         }
     }
 
-    /// Creates a netting set from claims and the client's [`CsaTerms`].
+    /// Creates a netting set from claims and the client's [`CSATerms`].
     ///
     /// The discount policy is derived from the collateral terms, and the
     /// credit/funding parameters are stored for use by the XVA engine.
     #[must_use]
-    pub fn with_csa_terms(claims: Vec<ContingentClaim>, csa_terms: CsaTerms) -> Self {
+    pub fn with_csa_terms(claims: Vec<ContingentClaim>, csa_terms: CSATerms) -> Self {
         let policy = csa_terms.discount_policy();
         Self {
             claims,
@@ -49,7 +49,7 @@ impl NettingSet {
 
     /// Returns the client's CSA terms, if the set was built from them.
     #[must_use]
-    pub const fn csa_terms(&self) -> Option<&CsaTerms> {
+    pub const fn csa_terms(&self) -> Option<&CSATerms> {
         self.csa_terms.as_ref()
     }
 
@@ -107,7 +107,7 @@ impl NettingSet {
 mod tests {
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-    use super::*;
+    use super::{CSATerms, ContingentClaim, NettingSet};
     use crate::{
         ad::{scalar::Scalar, Recorded},
         core::{
@@ -124,31 +124,17 @@ mod tests {
         time::{date::Date, daycounter::DayCounter, enums::Frequency},
         utils::errors::{QSError, Result},
         xva::{
-            aggregator::{CvaAggregator, XvaAggregator},
+            aggregator::{CVAAggregator, XVAAggregator},
             claimevaluationstrategy::ClaimEvaluationStrategy,
-            engine::{LgmModelConfig, XvaEngine, XvaEngineConfig},
+            engine::{LGMModelConfig, XVAEngine, XVAEngineConfig},
             visitors::exposureevaluator::ExposureResult,
         },
     };
 
-    fn terms() -> CsaTerms {
-        CsaTerms {
-            collateral_index: MarketIndex::SOFR,
-            collateral_currency: Currency::USD,
-            variation_margin: false,
-            counterparty_threshold: 0.0,
-            own_threshold: 0.0,
-            minimum_transfer_amount: 0.0,
-            credit_spread: 0.01,
-            recovery: 0.4,
-            funding_spread: 0.005,
-            funding_spread_curve: None,
-            funding_index: None,
-            credit_index: None,
-        }
-    }
+    const BASE_TERMS: CSATerms =
+        CSATerms::new(MarketIndex::SOFR, Currency::USD, 0.01, 0.4).with_funding_spread(0.005);
 
-    fn run(terms: CsaTerms) -> Result<ExposureResult> {
+    fn run(terms: CSATerms) -> Result<ExposureResult> {
         let reference_date = Date::new(2025, 1, 1);
         let maturity = Date::new(2026, 1, 1);
         let curve = DiscountTermStructure::<Recorded>::new(
@@ -188,108 +174,89 @@ mod tests {
             "client".into(),
             NettingSet::with_csa_terms(vec![claim], terms),
         )]);
-        XvaEngine::new(
+        XVAEngine::new(
             &context,
-            XvaEngineConfig {
-                model_configs: vec![LgmModelConfig {
-                    market_index: MarketIndex::SOFR,
-                    lambda: Some(0.05),
-                    parameter_source: Some(ParameterSource::Fixed(
-                        GaussianRateModelParameters::new(0.0),
-                    )),
-                    driver: None,
-                }],
-                fx_configs: Vec::new(),
-                n_paths: 8,
-                seed: 42,
-                frequency: Frequency::Quarterly,
-            },
+            XVAEngineConfig::new(
+                vec![LGMModelConfig::new(
+                    MarketIndex::SOFR,
+                    0.05,
+                    ParameterSource::Fixed(GaussianRateModelParameters::new(0.0)),
+                )],
+                Vec::new(),
+                8,
+                42,
+                Frequency::Quarterly,
+            ),
         )?
         .run(&mut netting_sets)
     }
 
     fn cva(result: &ExposureResult) -> Result<f64> {
         result
-            .xva_values
-            .as_ref()
-            .and_then(|values| values.iter().find(|value| value.measure == "CVA"))
-            .map(|value| value.value)
+            .xva_values()
+            .and_then(|values| values.iter().find(|value| value.measure() == "CVA"))
+            .map(|value| value.value())
             .ok_or_else(|| QSError::NotFoundErr("CVA test result".into()))
     }
 
     #[test]
     fn variation_margin_is_opt_in_and_preserves_raw_cubes() -> Result<()> {
-        let raw = run(terms())?;
+        let raw = run(BASE_TERMS)?;
         assert!(cva(&raw)? > 0.0);
-        assert!(raw.xva_values.as_ref().is_some_and(|values| values
+        assert!(raw.xva_values().is_some_and(|values| values
             .iter()
-            .any(|value| value.measure == "FVA" && value.value > 0.0)));
+            .any(|value| value.measure() == "FVA" && value.value() > 0.0)));
 
-        let mut fully_margined = terms();
-        fully_margined.variation_margin = true;
-        let margined = run(fully_margined)?;
+        let margined = run(BASE_TERMS.with_variation_margin(true))?;
         assert!(margined
-            .xva_values
-            .as_ref()
-            .is_some_and(|values| values.iter().all(|value| value.value.abs() < 1e-12)));
-        assert_eq!(raw.cubes[0].npvs, margined.cubes[0].npvs);
+            .xva_values()
+            .is_some_and(|values| values.iter().all(|value| value.value().abs() < 1e-12)));
+        assert_eq!(raw.cubes()[0].npvs(), margined.cubes()[0].npvs());
 
-        let mut disabled = terms();
-        disabled.counterparty_threshold = 10.0;
-        disabled.own_threshold = 20.0;
-        disabled.minimum_transfer_amount = 5.0;
+        let disabled = BASE_TERMS.with_margin_amounts(10.0, 20.0, 5.0);
         assert_eq!(cva(&run(disabled)?)?, cva(&raw)?);
         Ok(())
     }
 
     #[test]
     fn variation_margin_threshold_and_mta_change_engine_xva() -> Result<()> {
-        let raw = run(terms())?;
-        let mut csa = terms();
-        csa.variation_margin = true;
-        csa.counterparty_threshold = 10.0;
-        let capped = run(csa.clone())?;
+        const MARGINED: CSATerms = BASE_TERMS.with_variation_margin(true);
+        let raw = run(BASE_TERMS)?;
+        let capped = run(MARGINED.with_margin_amounts(10.0, 0.0, 0.0))?;
         assert!(cva(&capped)? > 0.0 && cva(&capped)? < cva(&raw)?);
 
-        csa.minimum_transfer_amount = 5.0;
-        let retained = run(csa.clone())?;
+        let retained = run(MARGINED.with_margin_amounts(10.0, 0.0, 5.0))?;
         assert!(cva(&retained)? > cva(&capped)?);
-        let cube = &retained.cubes[0];
+        let cube = &retained.cubes()[0];
         let dc = DayCounter::Actual365;
         let discounts: Vec<f64> = cube
-            .dates
+            .dates()
             .iter()
-            .map(|&date| 0.95_f64.powf(dc.year_fraction(cube.dates[0], date)))
+            .map(|&date| 0.95_f64.powf(dc.year_fraction(cube.dates()[0], date)))
             .collect();
-        let aggregator = CvaAggregator::new(0.01, 0.4, 8, cube.dates[0], &cube.dates)
+        let aggregator = CVAAggregator::new(0.01, 0.4, 8, cube.dates()[0], cube.dates(), dc)
             .with_system_discounts(discounts);
         let expected: f64 = cube
-            .npvs
+            .npvs()
             .iter()
             .map(|path| {
                 let residual: Vec<f64> = path.iter().map(|&npv| 10.0 * npv / path[0]).collect();
-                aggregator.aggregate_path(&residual, &cube.dates)
+                aggregator.aggregate_path(&residual, cube.dates())
             })
             .sum();
         assert!((cva(&retained)? - expected).abs() < 1e-12);
 
-        csa.minimum_transfer_amount = 1_000.0;
-        assert_eq!(cva(&run(csa)?)?, cva(&raw)?);
+        let below_minimum = MARGINED.with_margin_amounts(10.0, 0.0, 1_000.0);
+        assert_eq!(cva(&run(below_minimum)?)?, cva(&raw)?);
         Ok(())
     }
 
     #[test]
     fn engine_rejects_invalid_margin_amounts_even_when_disabled() {
         for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut csa = terms();
-            csa.counterparty_threshold = invalid;
-            assert!(run(csa).is_err());
-            let mut csa = terms();
-            csa.own_threshold = invalid;
-            assert!(run(csa).is_err());
-            let mut csa = terms();
-            csa.minimum_transfer_amount = invalid;
-            assert!(run(csa).is_err());
+            assert!(run(BASE_TERMS.with_margin_amounts(invalid, 0.0, 0.0)).is_err());
+            assert!(run(BASE_TERMS.with_margin_amounts(0.0, invalid, 0.0)).is_err());
+            assert!(run(BASE_TERMS.with_margin_amounts(0.0, 0.0, invalid)).is_err());
         }
     }
 }

@@ -11,13 +11,6 @@ pub struct UnitedKingdom {
     added_holidays: HashSet<Date>,
     removed_holidays: HashSet<Date>,
 }
-impl UnitedKingdom {
-    /// Creates the London settlement calendar.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 impl ImplCalendar for UnitedKingdom {
     fn impl_name(&self) -> String {
         "UnitedKingdom(Settlement)".into()
@@ -104,7 +97,7 @@ mod tests {
     use super::*;
     #[test]
     fn london_holidays_and_substitutions() {
-        let cal = UnitedKingdom::new();
+        let cal = UnitedKingdom::default();
         for (year, month, day) in [
             (2026, 4, 3),
             (2026, 4, 6),
@@ -137,7 +130,7 @@ mod tests {
     }
     #[test]
     fn lists_respect_overrides_and_boundaries() {
-        let mut cal = UnitedKingdom::new();
+        let mut cal = UnitedKingdom::default();
         let holiday = Date::new(2023, 5, 8);
         cal.remove_holiday(holiday);
         assert!(cal.is_business_day(&holiday));
@@ -152,132 +145,136 @@ mod tests {
             vec![Date::new(2023, 5, 9)]
         );
     }
+
     // Official holiday snapshots: https://www.gov.uk/bank-holidays.json
+    type HolidayYear = (i32, &'static [(u32, u32)]);
+    const ANNOUNCED_HOLIDAYS: &[HolidayYear] = &[
+        (
+            2020,
+            &[
+                (1, 1),
+                (4, 10),
+                (4, 13),
+                (5, 8),
+                (5, 25),
+                (8, 31),
+                (12, 25),
+                (12, 28),
+            ],
+        ),
+        (
+            2021,
+            &[
+                (1, 1),
+                (4, 2),
+                (4, 5),
+                (5, 3),
+                (5, 31),
+                (8, 30),
+                (12, 27),
+                (12, 28),
+            ],
+        ),
+        (
+            2022,
+            &[
+                (1, 3),
+                (4, 15),
+                (4, 18),
+                (5, 2),
+                (6, 2),
+                (6, 3),
+                (8, 29),
+                (9, 19),
+                (12, 26),
+                (12, 27),
+            ],
+        ),
+        (
+            2023,
+            &[
+                (1, 2),
+                (4, 7),
+                (4, 10),
+                (5, 1),
+                (5, 8),
+                (5, 29),
+                (8, 28),
+                (12, 25),
+                (12, 26),
+            ],
+        ),
+        (
+            2024,
+            &[
+                (1, 1),
+                (3, 29),
+                (4, 1),
+                (5, 6),
+                (5, 27),
+                (8, 26),
+                (12, 25),
+                (12, 26),
+            ],
+        ),
+        (
+            2025,
+            &[
+                (1, 1),
+                (4, 18),
+                (4, 21),
+                (5, 5),
+                (5, 26),
+                (8, 25),
+                (12, 25),
+                (12, 26),
+            ],
+        ),
+        (
+            2026,
+            &[
+                (1, 1),
+                (4, 3),
+                (4, 6),
+                (5, 4),
+                (5, 25),
+                (8, 31),
+                (12, 25),
+                (12, 28),
+            ],
+        ),
+        (
+            2027,
+            &[
+                (1, 1),
+                (3, 26),
+                (3, 29),
+                (5, 3),
+                (5, 31),
+                (8, 30),
+                (12, 27),
+                (12, 28),
+            ],
+        ),
+        (
+            2028,
+            &[
+                (1, 3),
+                (4, 14),
+                (4, 17),
+                (5, 1),
+                (5, 29),
+                (8, 28),
+                (12, 25),
+                (12, 26),
+            ],
+        ),
+    ];
+
     #[test]
     fn matches_announced_holidays_for_every_day() {
-        let cal = UnitedKingdom::new();
-        for (year, holidays) in [
-            (
-                2020,
-                vec![
-                    (1, 1),
-                    (4, 10),
-                    (4, 13),
-                    (5, 8),
-                    (5, 25),
-                    (8, 31),
-                    (12, 25),
-                    (12, 28),
-                ],
-            ),
-            (
-                2021,
-                vec![
-                    (1, 1),
-                    (4, 2),
-                    (4, 5),
-                    (5, 3),
-                    (5, 31),
-                    (8, 30),
-                    (12, 27),
-                    (12, 28),
-                ],
-            ),
-            (
-                2022,
-                vec![
-                    (1, 3),
-                    (4, 15),
-                    (4, 18),
-                    (5, 2),
-                    (6, 2),
-                    (6, 3),
-                    (8, 29),
-                    (9, 19),
-                    (12, 26),
-                    (12, 27),
-                ],
-            ),
-            (
-                2023,
-                vec![
-                    (1, 2),
-                    (4, 7),
-                    (4, 10),
-                    (5, 1),
-                    (5, 8),
-                    (5, 29),
-                    (8, 28),
-                    (12, 25),
-                    (12, 26),
-                ],
-            ),
-            (
-                2024,
-                vec![
-                    (1, 1),
-                    (3, 29),
-                    (4, 1),
-                    (5, 6),
-                    (5, 27),
-                    (8, 26),
-                    (12, 25),
-                    (12, 26),
-                ],
-            ),
-            (
-                2025,
-                vec![
-                    (1, 1),
-                    (4, 18),
-                    (4, 21),
-                    (5, 5),
-                    (5, 26),
-                    (8, 25),
-                    (12, 25),
-                    (12, 26),
-                ],
-            ),
-            (
-                2026,
-                vec![
-                    (1, 1),
-                    (4, 3),
-                    (4, 6),
-                    (5, 4),
-                    (5, 25),
-                    (8, 31),
-                    (12, 25),
-                    (12, 28),
-                ],
-            ),
-            (
-                2027,
-                vec![
-                    (1, 1),
-                    (3, 26),
-                    (3, 29),
-                    (5, 3),
-                    (5, 31),
-                    (8, 30),
-                    (12, 27),
-                    (12, 28),
-                ],
-            ),
-            (
-                2028,
-                vec![
-                    (1, 3),
-                    (4, 14),
-                    (4, 17),
-                    (5, 1),
-                    (5, 29),
-                    (8, 28),
-                    (12, 25),
-                    (12, 26),
-                ],
-            ),
-        ] {
+        let cal = UnitedKingdom::default();
+        for &(year, holidays) in ANNOUNCED_HOLIDAYS {
             let mut date = Date::new(year, 1, 1);
             while date.year() == year {
                 let expected = cal.is_weekend(&date.weekday())
@@ -289,7 +286,7 @@ mod tests {
     }
     #[test]
     fn easter_matches_existing_dates_and_extends_beyond_lookup_range() {
-        let calendar = UnitedKingdom::new();
+        let calendar = UnitedKingdom::default();
         for year in 1901..=2199 {
             assert_eq!(
                 calendar.easter_monday(year),

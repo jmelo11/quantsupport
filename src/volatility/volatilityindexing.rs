@@ -4,40 +4,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::errors::QSError;
 
-/// Strike specification for option instruments and volatility quote keys.
+/// Strike of an option or coordinate of a volatility quote.
 ///
-/// The [`Strike::resolve`] helper interprets these variants as:
-/// - [`Strike::Absolute`] — a fixed absolute rate or price.
-/// - [`Strike::Atm`] — the supplied forward rate or price.
-/// - [`Strike::Relative`] — an additive offset: `K_eff = F + offset`.
+/// [`Strike::resolve`] adds a relative offset to the supplied forward. For a
+/// 4% forward, `Relative(0.01)` adds 100 basis points and gives a 5% strike.
 ///
-/// Consumers need not use this helper. In particular, the Black and Hull-White
-/// caplet/cap pricers interpret `Relative(pct)` multiplicatively as
-/// `F * (1 + pct)`. Volatility lookup keys also need not equal the payoff strike.
-/// Consult the consuming pricer's convention; absolute strikes avoid this
-/// relative-strike ambiguity.
+/// The Black and Hull-White caplet and floorlet pricers interpret the same
+/// `0.01` as 1% of the projected rate or observed fixing. They set the
+/// strike to `rate * (1 + 0.01)`, giving 4.04% when the rate is 4%. Caps and
+/// floors apply this convention to each coupon.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Strike {
     /// A fixed absolute strike rate or price.
     Absolute(f64),
-    /// At-the-money: the strike equals the forward rate at pricing time.
-    Atm,
-    /// A relative-strike payload: additive for [`Strike::resolve`], but
-    /// interpreted multiplicatively by some rate-option pricers.
+    /// At the money, with strike equal to the reference rate or price.
+    #[serde(rename = "Atm", alias = "ATM")]
+    ATM,
+    /// Additive offset for [`Strike::resolve`], or a proportional change
+    /// for the rate-option pricers described above.
     Relative(f64),
 }
 
 impl Strike {
-    /// Resolves a strike using the supplied forward, adding a `Relative`
-    /// payload in the same rate/price units.
+    /// Adds relative offsets in the same units as the forward rate or price.
     ///
-    /// This helper does not impose its convention on pricers that resolve
-    /// strikes independently.
+    /// For example, a 25 bp rate offset is `0.0025` in decimal units.
+    ///
+    /// ```
+    /// use quantsupport::volatility::volatilityindexing::Strike;
+    ///
+    /// let forward = 0.04;
+    /// assert_eq!(Strike::Absolute(0.03).resolve(forward), 0.03);
+    /// assert_eq!(Strike::ATM.resolve(forward), forward);
+    /// assert!((Strike::Relative(0.0025).resolve(forward) - 0.0425).abs() < 1e-12);
+    /// ```
     #[must_use]
     pub fn resolve(self, forward_rate: f64) -> f64 {
         match self {
             Self::Absolute(k) => k,
-            Self::Atm => forward_rate,
+            Self::ATM => forward_rate,
             Self::Relative(spread) => forward_rate + spread,
         }
     }
@@ -49,7 +54,7 @@ impl std::str::FromStr for Strike {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "absolute" => Ok(Self::Absolute(0.0)),
-            "atm" => Ok(Self::Atm),
+            "atm" => Ok(Self::ATM),
             "relative" => Ok(Self::Relative(0.0)),
             _ => Err(QSError::InvalidValueErr(format!(
                 "Unknown strike type: {s}"
@@ -58,12 +63,12 @@ impl std::str::FromStr for Strike {
     }
 }
 
-/// Represents if the volatility is quoted as black (log-normal) or normal volatility.
+/// Quoting convention for annualized implied volatility.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VolatilityType {
     /// Annualized decimal lognormal volatility, e.g. `0.20` for 20%.
     Black,
-    /// Absolute underlying rate/price units per square-root year.
+    /// Absolute rate or price units per square-root year, e.g. `0.01` for 100 bp/√year.
     Normal,
 }
 
@@ -94,7 +99,7 @@ pub enum SmileType {
 
 /// Key wrapper around `f64` for map/set usage with total ordering.
 #[derive(Clone, Debug, PartialEq)]
-pub struct F64Key(pub f64);
+pub struct F64Key(f64);
 
 impl F64Key {
     /// Creates a new floating key.

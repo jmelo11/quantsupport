@@ -2,7 +2,7 @@
 
 use std::{hint::black_box, time::Duration};
 
-use benchmarks::xvapricing::XvaPricingFixture;
+use benchmarks::xvapricing::XVAPricingFixture;
 use criterion::{
     criterion_group, criterion_main, BenchmarkId, Criterion, SamplingMode, Throughput,
 };
@@ -18,7 +18,7 @@ fn prepared_pricing(criterion: &mut Criterion) {
     for paths in [16, 1_000, 10_000] {
         group.throughput(Throughput::Elements(paths as u64));
         for (mode, margin) in [("margined", true), ("unmargined", false)] {
-            let mut fixture = XvaPricingFixture::new(paths, margin).expect("XVA fixture");
+            let mut fixture = XVAPricingFixture::new(paths, margin).expect("XVA fixture");
             fixture.prepare().expect("native XVA preparation");
             black_box(fixture.run().expect("initial complete XVA run"));
             group.bench_function(BenchmarkId::new(mode, paths), |bencher| {
@@ -39,7 +39,7 @@ fn market_refresh(criterion: &mut Criterion) {
         .measurement_time(Duration::from_secs(3));
     for paths in [1_000, 10_000] {
         group.throughput(Throughput::Elements(paths as u64));
-        let mut fixture = XvaPricingFixture::new(paths, true).expect("XVA fixture");
+        let mut fixture = XVAPricingFixture::new(paths, true).expect("XVA fixture");
         fixture.prepare().expect("native XVA preparation");
         black_box(fixture.reprice_fx(1.01).expect("initial market refresh"));
         assert!(

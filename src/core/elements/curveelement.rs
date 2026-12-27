@@ -1,5 +1,6 @@
-use std::cell::{Ref, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 
+use super::PillarSource;
 use crate::{
     ad::Recorded,
     core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
@@ -122,6 +123,8 @@ impl DiscountCurveElement {
     }
 
     /// Returns a reference to the curve associated with the discount curve element.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
@@ -158,6 +161,12 @@ impl DiscountCurveElement {
     }
 }
 
+impl PillarSource for DiscountCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "discount curve", self.curve.as_ref())
+    }
+}
+
 /// Market-index key and shared dividend-discount curve.
 #[derive(Clone)]
 pub struct DividendCurveElement {
@@ -182,6 +191,8 @@ impl DividendCurveElement {
     }
 
     /// Returns a reference to the curve associated with the dividend curve element.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
@@ -191,6 +202,12 @@ impl DividendCurveElement {
     #[must_use]
     pub fn curve_mut(&mut self) -> RefMut<'_, dyn ADCurveElement> {
         self.curve.borrow_mut()
+    }
+}
+
+impl PillarSource for DividendCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "dividend curve", self.curve.as_ref())
     }
 }
 
@@ -234,6 +251,8 @@ impl CreditCurveElement {
     }
 
     /// Returns a reference to the survival curve.
+    /// Drop this guard before pricing. Registration needs exclusive access to
+    /// the shared pillars, including when a cloned element supplies the curve.
     #[must_use]
     pub fn curve(&self) -> Ref<'_, dyn ADCurveElement> {
         self.curve.borrow()
@@ -243,5 +262,11 @@ impl CreditCurveElement {
     #[must_use]
     pub fn curve_mut(&mut self) -> RefMut<'_, dyn ADCurveElement> {
         self.curve.borrow_mut()
+    }
+}
+
+impl PillarSource for CreditCurveElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (&self.market_index, "credit curve", self.curve.as_ref())
     }
 }

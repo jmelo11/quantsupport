@@ -23,15 +23,13 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-/// A [`FloatingRateCoupon`] represents a cash flow from a floating-rate bond or loan,
-/// where the interest rate is determined by a market index plus a spread.
+/// Interest payment on a floating-rate bond, loan or swap leg.
 ///
-/// Amount is `notional * (fixing + spread) * accrual_year_fraction`.
-/// Construction leaves the fixing unset and does not install overnight
-/// observation conventions. The default accrual day count comes from index
-/// metadata, falling back to Actual360 when that metadata is unavailable.
-/// `overnight_rate()` computes an equivalent fixing; callers must install it
-/// before requesting the coupon amount.
+/// The payment equals `notional * (fixing + spread) * accrual_year_fraction`.
+/// The index sets the initial day count, which the contract can override.
+/// Supply the fixing before requesting the amount. For an overnight coupon,
+/// set the observation conventions and use [`Self::overnight_rate`] to
+/// calculate the equivalent fixing from daily rates.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FloatingRateCoupon<T: Scalar> {
     notional: f64,
@@ -49,231 +47,23 @@ pub struct FloatingRateCoupon<T: Scalar> {
     overnight_conventions: Option<OvernightCouponConventions>,
 }
 
-#[allow(clippy::unwrap_used)]
 impl<T> Clone for FloatingRateCoupon<T>
 where
     T: Scalar,
 {
     fn clone(&self) -> Self {
-        let mut coupon = Self::new(
-            self.notional,
-            self.spread,
-            self.index.clone(),
-            self.start_date,
-            self.end_date,
-            self.payment_date,
-        );
-        coupon
-            .overnight_conventions
-            .clone_from(&self.overnight_conventions);
-        coupon.day_counter = self.day_counter;
-        coupon.fixing_date = self.fixing_date;
-        let value = *self.fixing.read().unwrap();
-        if let Some(fixing) = value {
-            coupon.set_fixing(fixing);
+        Self {
+            notional: self.notional,
+            spread: self.spread,
+            fixing: RwLock::new(self.fixing()),
+            index: self.index.clone(),
+            start_date: self.start_date,
+            end_date: self.end_date,
+            payment_date: self.payment_date,
+            day_counter: self.day_counter,
+            fixing_date: self.fixing_date,
+            overnight_conventions: self.overnight_conventions.clone(),
         }
-        coupon
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn coupon(start: Date, end: Date, spread: f64) -> FloatingRateCoupon<f64> {
-        let mut coupon =
-            FloatingRateCoupon::new(1.0, spread, MarketIndex::SOFR, start, end, end + 2);
-        coupon
-            .set_overnight_conventions(OvernightCouponConventions::default())
-            .unwrap();
-        coupon
-    }
-
-    #[test]
-    fn cdi_historical_fixings_compound_effective_annual_rates() {
-        let start = Date::new(2026, 1, 9);
-        let end = Date::new(2026, 1, 13);
-        let mut coupon = FloatingRateCoupon::new(1.0, 0.0, MarketIndex::CDI, start, end, end);
-        coupon
-            .set_overnight_conventions(OvernightCouponConventions::default())
-            .unwrap();
-        let rate = coupon
-            .overnight_rate(end, |_| panic!("fully realized"), |_| Ok(Some(0.15)))
-            .unwrap();
-        coupon.set_fixing(rate);
-        assert!((coupon.amount().unwrap() - (1.15_f64.powf(2.0 / 252.0) - 1.0)).abs() < 1e-14);
-    }
-
-    #[test]
-    fn overnight_weekend_and_partial_realization() {
-        let start = Date::new(2026, 1, 2);
-        let monday = Date::new(2026, 1, 5);
-        let end = Date::new(2026, 1, 6);
-        let coupon = coupon(start, end, 0.001);
-        let rate = coupon
-            .overnight_rate(
-                monday,
-                |date| {
-                    Ok(if date == monday {
-                        1.0
-                    } else if date == end {
-                        0.9998
-                    } else {
-                        panic!("unexpected forecast date")
-                    })
-                },
-                |date| Ok((date == start).then_some(0.04)),
-            )
-            .unwrap();
-        coupon.set_fixing(rate);
-        let expected = (1.0 + 0.04 * 3.0 / 360.0) / 0.9998 - 1.0 + 0.001 * 4.0 / 360.0;
-        assert!((coupon.amount().unwrap() - expected).abs() < 1e-14);
-    }
-
-    #[test]
-    fn overnight_holiday_uses_previous_business_day_fixing() {
-        let start = Date::new(2026, 10, 9);
-        let end = Date::new(2026, 10, 13);
-        let coupon = coupon(start, end, 0.0);
-        let rate = coupon
-            .overnight_rate(
-                end,
-                |_| panic!("fully realized coupon"),
-                |date| {
-                    assert_eq!(date, start);
-                    Ok(Some(0.04))
-                },
-            )
-            .unwrap();
-        assert!((rate - 0.04).abs() < 1e-12);
-    }
-
-    #[test]
-    fn overnight_requires_all_historical_fixings() {
-        let coupon = coupon(Date::new(2026, 1, 2), Date::new(2026, 1, 6), 0.0);
-        assert!(coupon
-            .overnight_rate(Date::new(2026, 1, 5), |_| Ok(1.0), |_| Ok(None))
-            .is_err());
-    }
-
-    #[test]
-    fn overnight_future_daily_product_matches_telescoping() {
-        let start = Date::new(2026, 1, 2);
-        let end = Date::new(2026, 2, 2);
-        let mut coupon = coupon(start, end, 0.0);
-        let discount = |date| Ok((-0.04 * DayCounter::Actual365.year_fraction(start, date)).exp());
-        let rate = coupon
-            .overnight_rate(start, discount, |_| Ok(None))
-            .unwrap();
-        coupon
-            .set_overnight_conventions(
-                OvernightCouponConventions::new().with_compound_spread_daily(true),
-            )
-            .unwrap();
-        let daily = coupon
-            .overnight_rate(start, discount, |_| Ok(None))
-            .unwrap();
-        assert!((rate - daily).abs() < 1e-12);
-    }
-
-    #[test]
-    fn overnight_today_projects_even_when_a_fixing_is_available() {
-        let start = Date::new(2026, 1, 2);
-        let end = Date::new(2026, 1, 5);
-        let coupon = coupon(start, end, 0.0);
-        let projected = coupon
-            .overnight_rate(
-                start,
-                |date| Ok((-0.04 * DayCounter::Actual360.year_fraction(start, date)).exp()),
-                |_| Ok(Some(0.03)),
-            )
-            .unwrap();
-        let tau = DayCounter::Actual360.year_fraction(start, end);
-        assert!((projected - ((0.04 * tau).exp() - 1.0) / tau).abs() < 1e-12);
-    }
-
-    #[test]
-    fn overnight_lookback_shift_and_lockout() {
-        let start = Date::new(2026, 1, 5);
-        let end = Date::new(2026, 1, 8);
-        let mut coupon = coupon(start, end, 0.0);
-        let fixings = |date| {
-            Ok(Some(if date == Date::new(2026, 1, 2) {
-                0.03
-            } else {
-                0.05
-            }))
-        };
-        coupon
-            .set_overnight_conventions(OvernightCouponConventions::new().with_lookback_days(1))
-            .unwrap();
-        let unshifted = coupon
-            .overnight_rate(end, |_| panic!("realized"), fixings)
-            .unwrap();
-        let expected =
-            ((1.0 + 0.03 / 360.0) * (1.0 + 0.05_f64 / 360.0).powi(2) - 1.0) / (3.0 / 360.0);
-        assert!((unshifted - expected).abs() < 1e-12);
-        coupon
-            .set_overnight_conventions(
-                OvernightCouponConventions::new()
-                    .with_lookback_days(1)
-                    .with_observation_shift(true),
-            )
-            .unwrap();
-        let shifted = coupon
-            .overnight_rate(end, |_| panic!("realized"), fixings)
-            .unwrap();
-        let expected_shifted =
-            ((1.0 + 0.03 * 3.0 / 360.0) * (1.0 + 0.05_f64 / 360.0).powi(2) - 1.0) / (5.0 / 360.0);
-        assert!((shifted - expected_shifted).abs() < 1e-12);
-        coupon
-            .set_overnight_conventions(
-                OvernightCouponConventions::new()
-                    .with_lookback_days(1)
-                    .with_lockout_days(2),
-            )
-            .unwrap();
-        let locked = coupon
-            .overnight_rate(end, |_| panic!("realized"), fixings)
-            .unwrap();
-        assert!((locked - ((1.0 + 0.03_f64 / 360.0).powi(3) - 1.0) / (3.0 / 360.0)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn overnight_arithmetic_and_compounded_spread() {
-        let start = Date::new(2026, 1, 5);
-        let end = Date::new(2026, 1, 7);
-        let mut coupon = coupon(start, end, 0.01);
-        coupon
-            .set_overnight_conventions(
-                OvernightCouponConventions::new().with_averaging(OvernightAveraging::Simple),
-            )
-            .unwrap();
-        let average = coupon
-            .overnight_rate(
-                end,
-                |_| panic!("realized"),
-                |date| Ok(Some(if date == start { 0.03 } else { 0.05 })),
-            )
-            .unwrap();
-        assert!((average - 0.04).abs() < 1e-14);
-        coupon
-            .set_overnight_conventions(
-                OvernightCouponConventions::new().with_compound_spread_daily(true),
-            )
-            .unwrap();
-        let compounded = coupon
-            .overnight_rate(end, |_| panic!("realized"), |_| Ok(Some(0.03)))
-            .unwrap();
-        coupon.set_fixing(compounded);
-        assert!(
-            (coupon.amount().unwrap() - ((1.0 + 0.04_f64 / 360.0).powi(2) - 1.0)).abs() < 1e-14
-        );
-        let converted: FloatingRateCoupon<Recorded> = coupon.clone().into();
-        assert_eq!(
-            converted.overnight_conventions(),
-            coupon.overnight_conventions()
-        );
     }
 }
 
@@ -281,7 +71,11 @@ impl<T> FloatingRateCoupon<T>
 where
     T: Scalar,
 {
-    /// Creates a new [`FloatingRateCoupon`].
+    /// Creates an unfixed coupon accruing from `start_date` to `end_date`
+    /// on the index day count. The annual spread is a decimal rate.
+    ///
+    /// # Errors
+    /// Returns the index error if the market index lacks interest rate conventions.
     pub fn new(
         notional: f64,
         spread: T,
@@ -289,14 +83,10 @@ where
         start_date: Date,
         end_date: Date,
         payment_date: Date,
-    ) -> Self {
-        let day_counter = index
-            .rate_index_details()
-            .map_or(DayCounter::Actual360, |details| {
-                details.rate_definition().day_counter()
-            });
+    ) -> Result<Self> {
+        let day_counter = index.rate_index_details()?.rate_definition().day_counter();
 
-        Self {
+        Ok(Self {
             notional,
             spread,
             fixing: RwLock::new(None),
@@ -307,7 +97,7 @@ where
             day_counter,
             overnight_conventions: None,
             fixing_date: None,
-        }
+        })
     }
 
     /// Sets the contractual term-rate reset date, independently of accrual dates.
@@ -739,46 +529,260 @@ impl LinearCoupon<Recorded> for FloatingRateCoupon<Recorded> {
 }
 
 impl From<FloatingRateCoupon<f64>> for FloatingRateCoupon<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Records the spread and any available index fixing as separate rates.
+    /// A spread of `0.0025` adds 25 basis points to the fixing. The conversion
+    /// preserves notional, index, day count, overnight conventions and all
+    /// fixing, accrual and payment dates.
     fn from(value: FloatingRateCoupon<f64>) -> Self {
-        let fixing = value.fixing();
-        let mut coupon = Self::new(
-            value.notional,
-            Recorded::new(value.spread.value()),
-            value.index,
-            value.start_date,
-            value.end_date,
-            value.payment_date,
-        );
-        coupon.overnight_conventions = value.overnight_conventions;
-        coupon.day_counter = value.day_counter;
-        coupon.fixing_date = value.fixing_date;
-        if let Some(fixing) = fixing {
-            coupon.set_fixing(Recorded::new(fixing.value()));
+        Self {
+            notional: value.notional,
+            spread: Recorded::new(value.spread),
+            fixing: RwLock::new(value.fixing().map(Recorded::new)),
+            index: value.index,
+            start_date: value.start_date,
+            end_date: value.end_date,
+            payment_date: value.payment_date,
+            day_counter: value.day_counter,
+            fixing_date: value.fixing_date,
+            overnight_conventions: value.overnight_conventions,
         }
-        coupon
     }
 }
 
-#[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
 impl From<FloatingRateCoupon<Recorded>> for FloatingRateCoupon<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the decimal spread and optional fixing without derivatives.
+    /// An unset fixing remains unset. The notional, index, day count, overnight
+    /// conventions and fixing, accrual and payment dates remain unchanged.
     fn from(value: FloatingRateCoupon<Recorded>) -> Self {
-        let fixing = value.fixing();
-        let mut coupon = Self::new(
-            value.notional,
-            value.spread.value(),
-            value.index,
-            value.start_date,
-            value.end_date,
-            value.payment_date,
-        );
-        coupon.overnight_conventions = value.overnight_conventions;
-        coupon.day_counter = value.day_counter;
-        coupon.fixing_date = value.fixing_date;
-        if let Some(fixing) = fixing {
-            coupon.set_fixing(fixing.value());
+        Self {
+            notional: value.notional,
+            spread: value.spread.value(),
+            fixing: RwLock::new(value.fixing().as_ref().map(Recorded::value)),
+            index: value.index,
+            start_date: value.start_date,
+            end_date: value.end_date,
+            payment_date: value.payment_date,
+            day_counter: value.day_counter,
+            fixing_date: value.fixing_date,
+            overnight_conventions: value.overnight_conventions,
         }
-        coupon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FloatingRateCoupon;
+    use crate::{
+        ad::Recorded,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::cashflow::Cashflow,
+            rates::oisconventions::{OvernightAveraging, OvernightCouponConventions},
+        },
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+    };
+
+    #[test]
+    fn coupon_rejects_an_index_without_rate_conventions() {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 4, 2);
+        let index = MarketIndex::Other("CUSTOM".into());
+        assert!(matches!(
+            FloatingRateCoupon::new(100.0, 0.01, index, start, end, end),
+            Err(QSError::InvalidValueErr(_))
+        ));
+    }
+
+    #[test]
+    fn clone_and_scalar_conversions_preserve_contractual_accrual_and_fixing() -> Result<()> {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 4, 2);
+        let reset = Date::new(2025, 12, 30);
+        let coupon = FloatingRateCoupon::new(100.0, 0.01, MarketIndex::EURIBOR3m, start, end, end)?
+            .with_day_counter(DayCounter::Actual365)
+            .with_fixing_date(reset);
+        coupon.set_fixing(0.04);
+        let snapshot = coupon.clone();
+        coupon.set_fixing(0.06);
+        let recorded: FloatingRateCoupon<Recorded> = snapshot.into();
+        let restored: FloatingRateCoupon<f64> = recorded.into();
+        assert_eq!(restored.fixing_date(), reset);
+        assert_eq!(restored.day_counter(), DayCounter::Actual365);
+        assert!((restored.amount()? - 100.0 * 0.05 * 90.0 / 365.0).abs() < 1e-14);
+        Ok(())
+    }
+
+    fn coupon(start: Date, end: Date, spread: f64) -> Result<FloatingRateCoupon<f64>> {
+        let mut coupon =
+            FloatingRateCoupon::new(1.0, spread, MarketIndex::SOFR, start, end, end + 2)?;
+        coupon.set_overnight_conventions(OvernightCouponConventions::default())?;
+        Ok(coupon)
+    }
+
+    #[test]
+    fn cdi_historical_fixings_compound_effective_annual_rates() -> Result<()> {
+        let start = Date::new(2026, 1, 9);
+        let end = Date::new(2026, 1, 13);
+        let mut coupon = FloatingRateCoupon::new(1.0, 0.0, MarketIndex::CDI, start, end, end)?;
+        coupon.set_overnight_conventions(OvernightCouponConventions::default())?;
+        let rate = coupon.overnight_rate(end, |_| panic!("fully realized"), |_| Ok(Some(0.15)))?;
+        coupon.set_fixing(rate);
+        assert!((coupon.amount()? - (1.15_f64.powf(2.0 / 252.0) - 1.0)).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_weekend_and_partial_realization() -> Result<()> {
+        let start = Date::new(2026, 1, 2);
+        let monday = Date::new(2026, 1, 5);
+        let end = Date::new(2026, 1, 6);
+        let coupon = coupon(start, end, 0.001)?;
+        let rate = coupon.overnight_rate(
+            monday,
+            |date| {
+                Ok(if date == monday {
+                    1.0
+                } else if date == end {
+                    0.9998
+                } else {
+                    panic!("unexpected forecast date")
+                })
+            },
+            |date| Ok((date == start).then_some(0.04)),
+        )?;
+        coupon.set_fixing(rate);
+        let expected = (1.0 + 0.04 * 3.0 / 360.0) / 0.9998 - 1.0 + 0.001 * 4.0 / 360.0;
+        assert!((coupon.amount()? - expected).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_holiday_uses_previous_business_day_fixing() -> Result<()> {
+        let start = Date::new(2026, 10, 9);
+        let end = Date::new(2026, 10, 13);
+        let coupon = coupon(start, end, 0.0)?;
+        let rate = coupon.overnight_rate(
+            end,
+            |_| panic!("fully realized coupon"),
+            |date| {
+                assert_eq!(date, start);
+                Ok(Some(0.04))
+            },
+        )?;
+        assert!((rate - 0.04).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_requires_all_historical_fixings() -> Result<()> {
+        let coupon = coupon(Date::new(2026, 1, 2), Date::new(2026, 1, 6), 0.0)?;
+        assert!(coupon
+            .overnight_rate(Date::new(2026, 1, 5), |_| Ok(1.0), |_| Ok(None))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_future_daily_product_matches_telescoping() -> Result<()> {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 2, 2);
+        let mut coupon = coupon(start, end, 0.0)?;
+        let discount = |date| Ok((-0.04 * DayCounter::Actual365.year_fraction(start, date)).exp());
+        let rate = coupon.overnight_rate(start, discount, |_| Ok(None))?;
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default().with_compound_spread_daily(true),
+        )?;
+        let daily = coupon.overnight_rate(start, discount, |_| Ok(None))?;
+        assert!((rate - daily).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_today_projects_even_when_a_fixing_is_available() -> Result<()> {
+        let start = Date::new(2026, 1, 2);
+        let end = Date::new(2026, 1, 5);
+        let coupon = coupon(start, end, 0.0)?;
+        let projected = coupon.overnight_rate(
+            start,
+            |date| Ok((-0.04 * DayCounter::Actual360.year_fraction(start, date)).exp()),
+            |_| Ok(Some(0.03)),
+        )?;
+        let tau = DayCounter::Actual360.year_fraction(start, end);
+        assert!((projected - (0.04 * tau).exp_m1() / tau).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_lookback_shift_and_lockout() -> Result<()> {
+        let start = Date::new(2026, 1, 5);
+        let end = Date::new(2026, 1, 8);
+        let mut coupon = coupon(start, end, 0.0)?;
+        let fixings = |date| {
+            Ok(Some(if date == Date::new(2026, 1, 2) {
+                0.03
+            } else {
+                0.05
+            }))
+        };
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default().with_lookback_days(1),
+        )?;
+        let unshifted = coupon.overnight_rate(end, |_| panic!("realized"), fixings)?;
+        let expected = f64::mul_add(1.0 + 0.03 / 360.0, (1.0 + 0.05_f64 / 360.0).powi(2), -1.0)
+            / (3.0 / 360.0);
+        assert!((unshifted - expected).abs() < 1e-12);
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default()
+                .with_lookback_days(1)
+                .with_observation_shift(true),
+        )?;
+        let shifted = coupon.overnight_rate(end, |_| panic!("realized"), fixings)?;
+        let expected_shifted = f64::mul_add(
+            1.0 + 0.03 * 3.0 / 360.0,
+            (1.0 + 0.05_f64 / 360.0).powi(2),
+            -1.0,
+        ) / (5.0 / 360.0);
+        assert!((shifted - expected_shifted).abs() < 1e-12);
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default()
+                .with_lookback_days(1)
+                .with_lockout_days(2),
+        )?;
+        let locked = coupon.overnight_rate(end, |_| panic!("realized"), fixings)?;
+        assert!((locked - ((1.0 + 0.03_f64 / 360.0).powi(3) - 1.0) / (3.0 / 360.0)).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_arithmetic_and_compounded_spread() -> Result<()> {
+        let start = Date::new(2026, 1, 5);
+        let end = Date::new(2026, 1, 7);
+        let mut coupon = coupon(start, end, 0.01)?;
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default().with_averaging(OvernightAveraging::Simple),
+        )?;
+        let average = coupon.overnight_rate(
+            end,
+            |_| panic!("realized"),
+            |date| Ok(Some(if date == start { 0.03 } else { 0.05 })),
+        )?;
+        assert!((average - 0.04).abs() < 1e-14);
+        coupon.set_overnight_conventions(
+            OvernightCouponConventions::default().with_compound_spread_daily(true),
+        )?;
+        let compounded = coupon.overnight_rate(end, |_| panic!("realized"), |_| Ok(Some(0.03)))?;
+        coupon.set_fixing(compounded);
+        assert!(
+            (coupon.amount()? - (1.0 + 0.04_f64 / 360.0).mul_add(1.0 + 0.04_f64 / 360.0, -1.0))
+                .abs()
+                < 1e-14
+        );
+        let converted: FloatingRateCoupon<Recorded> = coupon.clone().into();
+        assert_eq!(
+            converted.overnight_conventions(),
+            coupon.overnight_conventions()
+        );
+        Ok(())
     }
 }

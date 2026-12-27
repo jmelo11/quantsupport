@@ -19,7 +19,8 @@ use crate::{
 
 use super::macros::rate_index;
 
-/// Swaps up to 18 months pay a single fixed coupon at maturity; longer swaps pay quarterly.
+/// Regular swaps use a single fixed coupon through 18 months, then quarterly.
+/// Overnight swaps take both frequencies from their own OIS conventions.
 const fn ibr_fixed_frequency(tenor: Period) -> Frequency {
     let months = match tenor.units() {
         TimeUnit::Days => tenor.length() / 30,
@@ -76,6 +77,66 @@ mod tests {
             ibr_fixed_frequency(Period::new(2, TimeUnit::Years)),
             Frequency::Quarterly
         );
+    }
+
+    #[test]
+    fn regular_and_overnight_ibr_use_their_own_schedules() -> crate::utils::errors::Result<()> {
+        use crate::{
+            core::makeinstrument::MakeInstrument,
+            instruments::{
+                cashflows::cashflowtype::CashflowType,
+                rates::{makeovernightindexswap::MakeOvernightIndexSwap, makeswap::MakeSwap},
+            },
+            quotes::quote::QuoteDetails,
+            time::date::Date,
+        };
+        let reference = Date::new(2026, 1, 13);
+        for (months, fixed_count, floating_count) in [(18, 1, 6), (24, 8, 8)] {
+            let tenor = Period::new(months, TimeUnit::Months);
+            let swap = MakeSwap::<f64>::default()
+                .with_identifier("COP_IBR".into())
+                .with_start_date(reference)
+                .with_maturity_date(reference + tenor)
+                .with_fixed_rate(0.05)
+                .with_notional(1.0)
+                .with_market_index(MarketIndex::IBR)
+                .with_currency(Currency::COP)
+                .build()?;
+            let fixed = swap
+                .fixed_leg()
+                .cashflows()
+                .iter()
+                .filter(|flow| matches!(flow, CashflowType::FixedRateCoupon(_)))
+                .count();
+            let floating = swap
+                .floating_leg()
+                .cashflows()
+                .iter()
+                .filter(|flow| matches!(flow, CashflowType::FloatingRateCoupon(_)))
+                .count();
+            assert_eq!((fixed, floating), (fixed_count, floating_count));
+            let overnight =
+                MakeOvernightIndexSwap::<f64>::new(MarketIndex::IBR, reference, tenor, 0.05)
+                    .build()?;
+            assert_eq!(overnight.fixed_leg().cashflows().len(), 2);
+            assert_eq!(overnight.floating_leg().cashflows().len(), 2);
+        }
+
+        let quote: QuoteDetails = "OIS_COP_IBR_2Y_Quarterly_Quarterly".parse()?;
+        let quarterly = MakeOvernightIndexSwap::<f64>::new(
+            MarketIndex::IBR,
+            reference,
+            Period::new(2, TimeUnit::Years),
+            0.05,
+        )
+        .with_conventions(quote.ois_conventions()?)
+        .build()?;
+        assert_eq!(quarterly.fixed_leg().cashflows().len(), 8);
+        assert_eq!(quarterly.floating_leg().cashflows().len(), 8);
+        assert!(quarterly.floating_leg().cashflows().iter().all(|flow| {
+            matches!(flow, CashflowType::FloatingRateCoupon(coupon) if coupon.overnight_conventions().is_some())
+        }));
+        Ok(())
     }
 
     #[test]

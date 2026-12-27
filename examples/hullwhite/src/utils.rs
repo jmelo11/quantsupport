@@ -1,312 +1,209 @@
-use std::fs::File;
-use std::io::BufReader;
-use std::path::PathBuf;
-use std::str::FromStr;
+//! Market inputs and plots for the Hull–White calibration example.
 
-use plotters::prelude::*;
-use quantsupport::models::utils::black_call;
+use std::{fs::File, io::BufReader, path::Path};
+
+use plotters::{coord::Shift, prelude::*};
 use quantsupport::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
-// ---------------------------------------------------------------------------
-// JSON deserialization helpers
-// ---------------------------------------------------------------------------
+use super::ExampleResult;
 
 #[derive(Deserialize)]
-struct QuoteRecord {
-    identifier: String,
-    mid: f64,
-}
-
-#[derive(Deserialize)]
-struct JsonQuotes {
-    reference_date: Date,
-    quotes: Vec<QuoteRecord>,
-}
-
-#[derive(Deserialize)]
-struct JsonCurveSpecs {
+struct JSONCurveSpecs {
     curve_specs: Vec<CurveConfiguration>,
 }
 
 #[derive(Deserialize)]
-pub struct VolSpecs {
-    pub volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
+struct VolSpecs {
+    volatility_surfaces: Vec<VolatilitySurfaceConfiguration>,
 }
 
-/// Loads quotes from a JSON file into a [`QuoteStore`].
-pub fn load_quotes(path: &PathBuf) -> Result<QuoteStore> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonQuotes =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
+/// Reads an example input and identifies the file in any error.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> ExampleResult<T> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| format!("{}: {error}", path.display()))?)
+}
 
-    let mut store = QuoteStore::new(json.reference_date);
-    for rec in json.quotes {
-        let details = QuoteDetails::from_str(&rec.identifier)?;
-        let levels = QuoteLevels::with_mid(rec.mid);
-        store.add_quote(Quote::new(details, levels));
+/// Calibrates the discount curves and builds the SOFR volatility surface.
+pub fn build_market(
+    directory: &Path,
+    quotes: &QuoteStore,
+) -> ExampleResult<ConstructedElementStore> {
+    let specs: JSONCurveSpecs = read_json(&directory.join("curve_specs.json"))?;
+    let vols: VolSpecs = read_json(&directory.join("vol_specs.json"))?;
+    let sofr_surface = vols
+        .volatility_surfaces
+        .iter()
+        .find(|surface| surface.market_index() == &MarketIndex::SOFR)
+        .ok_or("Missing SOFR caplet surface")?;
+    if sofr_surface.volatility_type() != &VolatilityType::Black {
+        return Err("The calibration report requires Black volatilities for SOFR caplets".into());
     }
-    Ok(store)
+    let policy = BootstrapDiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
+    let curves =
+        MultiCurveBootstrapper::new(specs.curve_specs, policy).bootstrap(quotes, Level::Mid)?;
+    let surfaces =
+        VolatilitySurfaceBuilder::new(vols.volatility_surfaces).build(quotes, Level::Mid)?;
+    let mut market = ConstructedElementStore::default();
+    market.discount_curves_mut().extend(curves);
+    market.volatility_surfaces_mut().extend(surfaces);
+    Ok(market)
 }
 
-/// Loads curve specifications from a JSON file.
-pub fn load_curve_specs(path: &PathBuf) -> Result<Vec<CurveConfiguration>> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let json: JsonCurveSpecs =
-        serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))?;
-    Ok(json.curve_specs)
+fn padded_range(values: impl Iterator<Item = f64>) -> std::ops::Range<f64> {
+    let (low, high) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| {
+        (low.min(value), high.max(value))
+    });
+    let padding = (0.1 * (high - low)).max(0.01);
+    low - padding..high + padding
 }
 
-/// Loads the volatility markets used by model calibration.
-pub fn load_vol_specs(path: &PathBuf) -> Result<VolSpecs> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))
-}
-
-/// Loads a Monte Carlo simulation configuration from a JSON file.
-pub fn load_simulation_config(path: &PathBuf) -> Result<SimulationConfiguration> {
-    let file =
-        File::open(path).map_err(|e| QSError::NotFoundErr(format!("{}: {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| QSError::InvalidValueErr(e.to_string()))
-}
-
-// ---------------------------------------------------------------------------
-// Plotting
-// ---------------------------------------------------------------------------
-
-/// Backs out the Black implied vol from a caplet calibration record by
-/// inverting the undiscounted Black price of the model at the record's
-/// forward, strike and expiry. This expresses the calibrated model in the
-/// market's quoting units (the calibrated sigma itself is a short-rate vol).
-pub fn implied_black_vol(
-    rec: &HullWhiteCalibrationRecord,
-    curve: &DiscountTermStructure<f64>,
-) -> Result<f64> {
-    let tau = rec.big_t - rec.t;
-    let df_end = curve.discount_factor_from_time(rec.big_t)?;
-    let target = rec.model_price / (df_end * tau);
-    let (mut lo, mut hi) = (1e-6_f64, 5.0_f64);
-    for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        let price = black_call(rec.forward_rate, rec.effective_strike, mid, rec.t)?;
-        if price < target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(0.5 * (lo + hi))
-}
-
+/// Plots the simulated short rates and their sample mean in percent.
 pub fn plot_simulations(
     times: &[f64],
-    paths: &[Vec<f64>],
-    r0: f64,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new("hw_simulations.png", (900, 500)).into_drawing_area();
+    paths: &[Vec<Recorded>],
+    initial_rate: f64,
+) -> ExampleResult<()> {
+    let horizon = *times.last().ok_or("Empty date grid")?;
+    let range = padded_range(
+        paths
+            .iter()
+            .flatten()
+            .map(|rate| 100.0 * rate.value())
+            .chain(std::iter::once(100.0 * initial_rate)),
+    );
+    let root = BitMapBackend::new("hw_simulations.png", (1150, 600)).into_drawing_area();
     root.fill(&WHITE)?;
-
-    let y_min = paths
-        .iter()
-        .flat_map(|p| p.iter())
-        .cloned()
-        .fold(r0, f64::min)
-        - 0.005;
-    let y_max = paths
-        .iter()
-        .flat_map(|p| p.iter())
-        .cloned()
-        .fold(r0, f64::max)
-        + 0.005;
-
     let mut chart = ChartBuilder::on(&root)
         .caption(
-            "Hull-White Short Rate — 100 Simulations",
-            ("sans-serif", 22),
+            format!("Hull-White short rate | {} paths", paths.len()),
+            ("sans-serif", 24),
         )
-        .margin(10)
-        .x_label_area_size(35)
-        .y_label_area_size(55)
-        .build_cartesian_2d(0.0..times[times.len() - 1], y_min..y_max)?;
-
+        .margin(20)
+        .x_label_area_size(48)
+        .y_label_area_size(72)
+        .build_cartesian_2d(0.0..horizon, range)?;
     chart
         .configure_mesh()
+        .light_line_style(TRANSPARENT)
+        .bold_line_style(BLACK.mix(0.13))
+        .label_style(("sans-serif", 15))
+        .axis_desc_style(("sans-serif", 16))
         .x_desc("Time (years)")
-        .y_desc("Short rate r(t)")
+        .y_desc("Short rate (%)")
         .draw()?;
-
-    let colors = [
-        RGBColor(31, 119, 180),
-        RGBColor(255, 127, 14),
-        RGBColor(44, 160, 44),
-        RGBColor(214, 39, 40),
-        RGBColor(148, 103, 189),
-        RGBColor(140, 86, 75),
-        RGBColor(227, 119, 194),
-        RGBColor(127, 127, 127),
-        RGBColor(188, 189, 34),
-        RGBColor(23, 190, 207),
-    ];
-
-    let n = paths.len();
-    for (i, path) in paths.iter().enumerate() {
-        let color = colors[i % colors.len()].mix(0.4 + 0.6 * (i as f64 / n as f64));
+    let path_count = f64::from(u32::try_from(paths.len())?);
+    let mut means = vec![0.0; times.len()];
+    for path in paths {
+        let rates = path.iter().enumerate().map(|(index, rate)| {
+            let percent = 100.0 * rate.value();
+            means[index] += percent / path_count;
+            (times[index], percent)
+        });
         chart.draw_series(LineSeries::new(
-            std::iter::once((0.0, r0)).chain(times.iter().zip(path.iter()).map(|(&t, &r)| (t, r))),
-            color.stroke_width(1),
+            std::iter::once((0.0, 100.0 * initial_rate)).chain(rates),
+            BLUE.mix(0.13),
         ))?;
     }
-
+    let mean_path =
+        std::iter::once((0.0, 100.0 * initial_rate)).chain(times.iter().copied().zip(means));
+    chart
+        .draw_series(LineSeries::new(mean_path, BLACK.stroke_width(2)))?
+        .label("Sample mean")
+        .legend(|(x, y)| PathElement::new([(x, y), (x + 18, y)], BLACK.stroke_width(2)));
+    chart
+        .configure_series_labels()
+        .label_font(("sans-serif", 15))
+        .background_style(WHITE)
+        .draw()?;
     root.present()?;
     Ok(())
 }
 
-pub fn plot_calibration_quality(
+type Point = (f64, f64);
+
+fn plot_series(
+    area: &DrawingArea<BitMapBackend<'_>, Shift>,
+    title: &str,
+    axis: &str,
+    line: &[Point],
+    markers: &[Point],
+) -> ExampleResult<()> {
+    let horizon = line.last().ok_or("No observations to plot")?.0;
+    let range = padded_range(line.iter().chain(markers).map(|point| point.1));
+    let mut chart = ChartBuilder::on(area)
+        .caption(title, ("sans-serif", 20))
+        .margin(18)
+        .x_label_area_size(48)
+        .y_label_area_size(70)
+        .build_cartesian_2d(0.0..horizon * 1.04, range)?;
+    chart
+        .configure_mesh()
+        .light_line_style(TRANSPARENT)
+        .bold_line_style(BLACK.mix(0.13))
+        .label_style(("sans-serif", 15))
+        .axis_desc_style(("sans-serif", 16))
+        .x_desc("Time (years)")
+        .y_desc(axis)
+        .draw()?;
+    chart.draw_series(LineSeries::new(line.iter().copied(), BLUE.stroke_width(2)))?;
+    chart.draw_series(
+        markers
+            .iter()
+            .map(|&point| Circle::new(point, 4, RED.filled())),
+    )?;
+    Ok(())
+}
+
+/// Plots the caplet volatilities and the calibrated SOFR zero curve.
+pub fn plot_calibration(
     quality: &HullWhiteCalibrationQuality,
     curve: &DiscountTermStructure<f64>,
-    ref_date: Date,
-    dc: DayCounter,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new("hw_calibration.png", (1200, 500)).into_drawing_area();
+) -> ExampleResult<()> {
+    let root = BitMapBackend::new("hw_calibration.png", (1250, 520)).into_drawing_area();
     root.fill(&WHITE)?;
-    let (left, right) = root.split_horizontally(600);
+    let (left, right) = root.split_horizontally(625);
+    let market: Vec<_> = quality
+        .records()
+        .iter()
+        .map(|record| (record.t(), 100.0 * record.market_vol()))
+        .collect();
+    plot_series(
+        &left,
+        "ATM caplets at calibration expiries",
+        "Black volatility (%)",
+        &market,
+        &market,
+    )?;
 
-    // ── Left panel: market vol vs model-implied Black vol ───────
-    {
-        let ts: Vec<f64> = quality.records.iter().map(|r| r.t).collect();
-        let mkt_vols: Vec<f64> = quality.records.iter().map(|r| r.market_vol).collect();
-        let model_vols: Vec<f64> = quality
-            .records
-            .iter()
-            .map(|r| implied_black_vol(r, curve))
-            .collect::<Result<Vec<f64>>>()?;
-
-        let y_min = mkt_vols
-            .iter()
-            .chain(model_vols.iter())
-            .cloned()
-            .fold(f64::MAX, f64::min)
-            * 0.9;
-        let y_max = mkt_vols
-            .iter()
-            .chain(model_vols.iter())
-            .cloned()
-            .fold(f64::MIN, f64::max)
-            * 1.1;
-        let x_max = *ts.last().unwrap() * 1.1;
-
-        let mut chart = ChartBuilder::on(&left)
-            .caption("Caplet Implied Vol: Market vs Model", ("sans-serif", 18))
-            .margin(10)
-            .x_label_area_size(35)
-            .y_label_area_size(55)
-            .build_cartesian_2d(0.0..x_max, y_min..y_max)?;
-
-        chart
-            .configure_mesh()
-            .x_desc("Expiry (years)")
-            .y_desc("Black Vol")
-            .draw()?;
-
-        chart
-            .draw_series(LineSeries::new(
-                ts.iter().zip(mkt_vols.iter()).map(|(&t, &v)| (t, v)),
-                BLUE.stroke_width(2),
-            ))?
-            .label("Market")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 15, y)], BLUE.stroke_width(2)));
-
-        chart
-            .draw_series(
-                ts.iter()
-                    .zip(model_vols.iter())
-                    .map(|(&t, &v)| Circle::new((t, v), 4, RED.filled())),
-            )?
-            .label("Model")
-            .legend(|(x, y)| Circle::new((x + 7, y), 4, RED.filled()));
-
-        chart
-            .configure_series_labels()
-            .position(SeriesLabelPosition::UpperRight)
-            .border_style(BLACK)
-            .draw()?;
+    let pillars: Vec<_> = curve
+        .dates()
+        .iter()
+        .zip(curve.discount_factors())
+        .filter_map(|(&date, discount)| {
+            let time = curve
+                .day_counter()
+                .year_fraction(curve.reference_date(), date);
+            (time > 0.0).then(|| (time, -100.0 * discount.ln() / time))
+        })
+        .collect();
+    let horizon = pillars.last().ok_or("Missing curve pillars")?.0;
+    // Include the overnight deposit and each change of interpolation interval.
+    let mut zeros = pillars.clone();
+    for index in 1..=240 {
+        let time = horizon * (f64::from(index) / 240.0);
+        let discount = curve.discount_factor_from_time(time)?;
+        zeros.push((time, -100.0 * discount.ln() / time));
     }
-
-    // ── Right panel: bootstrapped zero rates vs pillar quotes ───
-    {
-        let n_pts = 120;
-        let t_max = 32.0;
-        let ts: Vec<f64> = (1..=n_pts)
-            .map(|i| t_max * i as f64 / n_pts as f64)
-            .collect();
-        let zeros: Vec<f64> = ts
-            .iter()
-            .map(|&t| {
-                let df = curve.discount_factor_from_time(t).unwrap();
-                -df.ln() / t
-            })
-            .collect();
-
-        let y_min = zeros.iter().cloned().fold(f64::MAX, f64::min) * 0.95;
-        let y_max = zeros.iter().cloned().fold(f64::MIN, f64::max) * 1.05;
-
-        let mut chart = ChartBuilder::on(&right)
-            .caption("Bootstrapped SOFR Zero Curve", ("sans-serif", 18))
-            .margin(10)
-            .x_label_area_size(35)
-            .y_label_area_size(55)
-            .build_cartesian_2d(0.0..t_max, y_min..y_max)?;
-
-        chart
-            .configure_mesh()
-            .x_desc("Maturity (years)")
-            .y_desc("Zero Rate")
-            .draw()?;
-
-        chart
-            .draw_series(LineSeries::new(
-                ts.iter().zip(zeros.iter()).map(|(&t, &z)| (t, z)),
-                GREEN.stroke_width(2),
-            ))?
-            .label("Continuous Zero")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 15, y)], GREEN.stroke_width(2)));
-
-        // Overlay pillar DF-implied zero rates
-        let pillar_tenors = ["1D", "1Y", "2Y", "3Y", "5Y", "7Y", "10Y", "30Y"];
-        let mut pillar_pts = Vec::new();
-        for tenor_str in &pillar_tenors {
-            let d = ref_date + Period::from_str(tenor_str).unwrap();
-            let t = dc.year_fraction(ref_date, d);
-            if t > 0.0 {
-                let df = curve.discount_factor(d).unwrap();
-                let z = -df.ln() / t;
-                pillar_pts.push((t, z));
-            }
-        }
-
-        chart
-            .draw_series(
-                pillar_pts
-                    .iter()
-                    .map(|&(t, z)| Circle::new((t, z), 5, RED.filled())),
-            )?
-            .label("Pillar")
-            .legend(|(x, y)| Circle::new((x + 7, y), 5, RED.filled()));
-
-        chart
-            .configure_series_labels()
-            .position(SeriesLabelPosition::UpperRight)
-            .border_style(BLACK)
-            .draw()?;
-    }
-
+    zeros.sort_by(|first, second| first.0.total_cmp(&second.0));
+    plot_series(
+        &right,
+        "SOFR discount curve",
+        "Continuous zero rate (%)",
+        &zeros,
+        &pillars,
+    )?;
     root.present()?;
     Ok(())
 }

@@ -191,36 +191,36 @@ fn collect_payments(
 ) -> Result<()> {
     match node {
         Node::Pays(data) => {
-            for child in &data.children {
+            for child in data.operands() {
                 collect_payments(child, event_date, local_currency, payments)?;
             }
             payments.push(ScriptPayment {
-                id: data.id.ok_or_else(|| {
+                id: data.id().ok_or_else(|| {
                     QSError::ValueNotSetErr("payment was not indexed".to_string())
                 })?,
-                date: data.date.unwrap_or(event_date),
-                currency: data.currency.unwrap_or(local_currency),
+                date: data.date().unwrap_or(event_date),
+                currency: data.currency().unwrap_or(local_currency),
             });
         }
         Node::ForEach(data) => {
-            collect_payments(&data.node, event_date, local_currency, payments)?;
-            for child in &data.children {
+            collect_payments(data.iterable(), event_date, local_currency, payments)?;
+            for child in data.statements() {
                 collect_payments(child, event_date, local_currency, payments)?;
             }
         }
         Node::Index(data) => {
-            for child in &data.children {
+            for child in data.operands() {
                 collect_payments(child, event_date, local_currency, payments)?;
             }
-            collect_payments(&data.index, event_date, local_currency, payments)?;
+            collect_payments(data.index(), event_date, local_currency, payments)?;
         }
         Node::If(data) => {
-            for child in &data.children {
+            for child in data.statements() {
                 collect_payments(child, event_date, local_currency, payments)?;
             }
         }
         Node::Spot(_)
-        | Node::Df(_)
+        | Node::DF(_)
         | Node::RateIndex(_)
         | Node::True
         | Node::False
@@ -253,8 +253,8 @@ mod tests {
         scripting::nodes::event::CodedEvent,
         time::{daycounter::DayCounter, enums::Frequency},
         xva::{
-            csa::CsaTerms,
-            engine::{LgmModelConfig, XvaEngine, XvaEngineConfig},
+            csa::CSATerms,
+            engine::{LGMModelConfig, XVAEngine, XVAEngineConfig},
             nettingset::NettingSet,
         },
     };
@@ -342,57 +342,42 @@ mod tests {
             MarketIndex::SOFR,
         )?;
 
-        let csa = CsaTerms {
-            collateral_index: MarketIndex::SOFR,
-            collateral_currency: Currency::USD,
-            variation_margin: false,
-            counterparty_threshold: 0.0,
-            own_threshold: 0.0,
-            minimum_transfer_amount: 0.0,
-            credit_spread: 0.01,
-            recovery: 0.4,
-            funding_spread: 0.005,
-            funding_spread_curve: None,
-            funding_index: None,
-            credit_index: None,
-        };
+        let csa =
+            CSATerms::new(MarketIndex::SOFR, Currency::USD, 0.01, 0.4).with_funding_spread(0.005);
         let claims = product.contingent_claims()?;
         assert_eq!(claims.len(), 3);
         let mut netting_sets = HashMap::from([(
             "scripted".to_string(),
             NettingSet::with_csa_terms(claims, csa),
         )]);
-        let mut engine = XvaEngine::new(
+        let mut engine = XVAEngine::new(
             &context,
-            XvaEngineConfig {
-                model_configs: vec![LgmModelConfig {
-                    market_index: MarketIndex::SOFR,
-                    lambda: Some(0.05),
-                    parameter_source: Some(ParameterSource::Fixed(
-                        GaussianRateModelParameters::new(0.01),
-                    )),
-                    driver: None,
-                }],
-                fx_configs: Vec::new(),
-                n_paths: 8,
-                seed: 42,
-                frequency: Frequency::Quarterly,
-            },
+            XVAEngineConfig::new(
+                vec![LGMModelConfig::new(
+                    MarketIndex::SOFR,
+                    0.05,
+                    ParameterSource::Fixed(GaussianRateModelParameters::new(0.01)),
+                )],
+                Vec::new(),
+                8,
+                42,
+                Frequency::Quarterly,
+            ),
         )?;
 
         let result = engine.run(&mut netting_sets)?;
         let cube = result
-            .cubes
+            .cubes()
             .iter()
-            .find(|cube| cube.trade_id == "scripted")
+            .find(|cube| cube.trade_id() == "scripted")
             .ok_or_else(|| QSError::NotFoundErr("scripted exposure cube".into()))?;
-        assert_eq!(cube.npvs.len(), 8);
+        assert_eq!(cube.npvs().len(), 8);
         assert!(cube
             .epe()
             .first()
             .is_some_and(|value| (*value - 97.0).abs() < 1.0e-10));
         assert!(cube.epe().last().is_some_and(|value| value.abs() < 1.0e-12));
-        assert_eq!(result.xva_values.as_ref().map(Vec::len), Some(2));
+        assert_eq!(result.xva_values().map(<[_]>::len), Some(2));
         Ok(())
     }
 }

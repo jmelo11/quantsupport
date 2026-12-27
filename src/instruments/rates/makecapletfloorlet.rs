@@ -155,24 +155,6 @@ impl MakeCapletFloorlet {
         self.payment_tenor = Some(tenor);
         self
     }
-
-    /// Sets the accrual start date.
-    #[must_use]
-    pub const fn with_start_date(self, date: Date) -> Self {
-        self.with_start_accrual_date(date)
-    }
-
-    /// Sets the accrual end date.
-    #[must_use]
-    pub const fn with_end_date(self, date: Date) -> Self {
-        self.with_end_accrual_date(date)
-    }
-
-    /// Sets the accrual length from the resolved start.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_end_tenor(tenor)
-    }
 }
 
 impl MakeInstrument for MakeCapletFloorlet {
@@ -289,8 +271,8 @@ impl MakeInstrument for MakeCapletFloorlet {
         };
         Ok(self
             .clone()
-            .with_start_date(start)
-            .with_end_date(end)
+            .with_start_accrual_date(start)
+            .with_end_accrual_date(end)
             .with_fixing_date(fixing)
             .with_payment_date(payment))
     }
@@ -314,7 +296,7 @@ mod tests {
         let caplet = MakeCapletFloorlet::default()
             .with_identifier("caplet".into())
             .with_start_tenor(p("1Y")?)
-            .with_tenor(p("3M")?)
+            .with_end_tenor(p("3M")?)
             .with_fixing_tenor(Period::new(-2, TimeUnit::Days))
             .with_payment_tenor(p("2D")?)
             .with_currency(Currency::EUR)

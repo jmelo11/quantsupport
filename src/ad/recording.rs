@@ -1,57 +1,16 @@
-//! Compiler capture lifetimes for existing pricing and market interfaces.
+//! Recording pricing operations for automatic differentiation.
 
 use super::recorded::{Recorded, SavedRecording};
 
-/// Controls construction of compiler IR. Derivatives execute as native programs.
+/// Records the operations used to calculate a price and its derivatives.
+///
+/// For a Monte Carlo valuation, build the market inputs once and call
+/// [`Self::checkpoint`]. Call [`Self::restart`] before each path to reuse the
+/// same market inputs. Each path can then add its contribution to the
+/// derivatives. Call [`Self::release_checkpoint`] after the last path.
 pub struct Recording;
 
-impl Recording {
-    /// Starts a fresh pricing capture.
-    pub fn start() {
-        Recorded::begin_recording();
-    }
-    /// Finishes IR construction while keeping input derivative results available.
-    pub fn stop() {
-        Recorded::end_recording();
-    }
-    /// Returns whether a compiler capture is currently recording operations.
-    #[must_use]
-    pub fn is_active() -> bool {
-        Recorded::recording_enabled()
-    }
-    /// Clears compiler IR while preserving the current recording state.
-    pub fn clear() {
-        Recorded::clear_recording();
-    }
-    /// Saves an immutable market/model setup prefix.
-    pub fn checkpoint() {
-        Recorded::checkpoint_recording();
-    }
-    /// Discards transient per-path IR after native differentiation.
-    pub fn restart() {
-        Recorded::restart_recording();
-    }
-    /// Releases the setup checkpoint. Native gradients already include setup dependencies.
-    pub fn release_checkpoint() {
-        Recorded::release_recording_checkpoint();
-    }
-    /// Clears the input derivatives from prior native executions.
-    pub fn reset_derivatives() {
-        Recorded::reset_derivatives();
-    }
-    /// Returns the operation count, checkpoint position and recording state.
-    #[must_use]
-    pub fn state() -> (usize, usize, bool) {
-        Recorded::recording_state()
-    }
-    /// Returns the number of operations in the current capture.
-    #[must_use]
-    pub fn operation_count() -> usize {
-        Recorded::recording_operation_count()
-    }
-}
-
-/// Preserves an enclosing compiler capture across isolated market construction.
+/// Temporarily suspends a recording while another calculation runs independently.
 pub struct RecordingScope {
     saved: Option<SavedRecording>,
 }
@@ -81,10 +40,46 @@ impl Drop for RecordingScope {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::utils::errors::Result;
+    use super::{Recording, RecordingScope};
+    use crate::{
+        ad::{CompileError, Graph, Recorded},
+        utils::errors::Result,
+    };
 
-    /// Checks native path gradients include setup dependencies once.
+    #[test]
+    fn graph_capture_restores_the_market_checkpoint() -> std::result::Result<(), CompileError> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.03);
+        Recording::checkpoint();
+        let before = Recording::state();
+        let graph = Graph::trace(&[2.0], |x| x[0] * x[0])?;
+        assert_eq!(graph.input_count(), 1);
+        assert_eq!(Recording::state(), before);
+
+        let failed = Graph::trace(&[2.0], |x| Recorded::from(x[0].value()));
+        assert!(matches!(failed, Err(CompileError::DynamicControlFlow)));
+        assert_eq!(Recording::state(), before);
+        assert!(quote.is_recorded());
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_market_inputs_preserves_recording_status() {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.03);
+        Recording::checkpoint();
+        Recording::clear();
+        assert_eq!(Recording::state(), (0, 0, true));
+        assert!(!quote.is_recorded());
+        Recording::stop();
+        Recording::clear();
+        assert!(!Recording::is_active());
+        assert_eq!(Recording::operation_count(), 0);
+    }
+
+    /// For a shared coefficient x² and path weights 2 and 3, the derivative is 2x(2 + 3).
     #[test]
     fn native_path_gradients_include_setup_dependencies_once() -> Result<()> {
         let _scope = RecordingScope::new();
@@ -102,7 +97,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks isolated market construction restores the enclosing capture.
     #[test]
     fn isolated_market_construction_restores_the_enclosing_capture() -> Result<()> {
         let _scope = RecordingScope::new();
@@ -121,14 +115,17 @@ mod tests {
         Ok(())
     }
 
-    /// Checks calibrated input maps are native expressions.
+    /// If the curve node changes by −0.8 per unit of the quote, the price 1/node
+    /// has derivative 0.8/node² with respect to the quote.
     #[test]
     fn calibrated_input_maps_are_native_expressions() -> Result<()> {
         let _scope = RecordingScope::new();
         Recording::start();
         let quote = Recorded::new(0.03);
         let node = Recorded::new(0.9);
-        node.set_linearization(&[quote], &[-0.8]);
+        assert!(node.set_linearization(&[], &[-0.8]).is_err());
+        assert!(node.set_linearization(&[quote], &[]).is_err());
+        node.set_linearization(&[quote], &[-0.8])?;
         let price = Recorded::one() / node;
         price.differentiate()?;
         assert!((quote.derivative()?.value() - 0.8 / 0.81).abs() < 1e-12);

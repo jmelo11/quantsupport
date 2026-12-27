@@ -7,7 +7,18 @@ use crate::{
 };
 use std::collections::HashMap;
 
-/// Economic cashflow kind used by numeric reports and aggregators.
+/// Classifies payments in cashflow reports and portfolio totals.
+///
+/// A fixed fee uses `ConstantAmount`. A repayment of principal uses `Redemption`.
+///
+/// ```
+/// use quantsupport::prelude::CashflowKind;
+///
+/// let fee = "ConstantAmount".parse::<CashflowKind>()?;
+/// assert_eq!(fee, CashflowKind::ConstantAmount);
+/// assert_eq!(fee.as_str(), "ConstantAmount");
+/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CashflowKind {
     /// Fixed coupon interest.
@@ -16,6 +27,8 @@ pub enum CashflowKind {
     FloatingRateCoupon,
     /// Coupon with an option payoff.
     OptionEmbeddedCoupon,
+    /// Fixed payment without a principal or coupon classification.
+    ConstantAmount,
     /// Principal returned at maturity or amortization.
     Redemption,
     /// Principal advanced at origination.
@@ -30,6 +43,7 @@ impl CashflowKind {
             Self::FixedRateCoupon => "FixedRateCoupon",
             Self::FloatingRateCoupon => "FloatingRateCoupon",
             Self::OptionEmbeddedCoupon => "OptionEmbeddedCoupon",
+            Self::ConstantAmount => "ConstantAmount",
             Self::Redemption => "Redemption",
             Self::Disbursement => "Disbursement",
         }
@@ -40,10 +54,19 @@ impl TryFrom<&str> for CashflowKind {
     type Error = QSError;
 
     fn try_from(label: &str) -> Result<Self> {
+        label.parse()
+    }
+}
+
+impl std::str::FromStr for CashflowKind {
+    type Err = QSError;
+
+    fn from_str(label: &str) -> Result<Self> {
         match label {
             "FixedRateCoupon" => Ok(Self::FixedRateCoupon),
             "FloatingRateCoupon" => Ok(Self::FloatingRateCoupon),
             "OptionEmbeddedCoupon" => Ok(Self::OptionEmbeddedCoupon),
+            "ConstantAmount" => Ok(Self::ConstantAmount),
             "Redemption" => Ok(Self::Redemption),
             "Disbursement" => Ok(Self::Disbursement),
             _ => Err(QSError::InvalidValueErr(format!(
@@ -65,28 +88,85 @@ impl std::fmt::Display for CashflowKind {
 /// table. Iterating rows does not allocate or clone coupon metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct CashflowRow<'a> {
+    coupon_details: Option<&'a CouponDetails>,
+    payment_date: Date,
+    kind: &'a CashflowKind,
+    amount: f64,
+    fixing: Option<f64>,
+    fixing_date: Option<Date>,
+    accrual_period: f64,
+    currency: Currency,
+    floorlet_strike: Option<f64>,
+    caplet_strike: Option<f64>,
+    leg_index: usize,
+}
+
+impl<'a> CashflowRow<'a> {
     /// Contractual coupon terms, when available.
-    pub coupon_details: Option<&'a CouponDetails>,
+    #[must_use]
+    pub const fn coupon_details(&self) -> Option<&'a CouponDetails> {
+        self.coupon_details
+    }
+
     /// Actual payment date.
-    pub payment_date: Date,
+    #[must_use]
+    pub const fn payment_date(&self) -> Date {
+        self.payment_date
+    }
+
     /// Economic cashflow kind.
-    pub kind: &'a CashflowKind,
+    #[must_use]
+    pub const fn kind(&self) -> &'a CashflowKind {
+        self.kind
+    }
+
     /// Signed, undiscounted payment in the cashflow's currency.
-    pub amount: f64,
+    #[must_use]
+    pub const fn amount(&self) -> f64 {
+        self.amount
+    }
+
     /// Resolved floating coupon rate, in decimal units, when applicable.
-    pub fixing: Option<f64>,
+    #[must_use]
+    pub const fn fixing(&self) -> Option<f64> {
+        self.fixing
+    }
+
     /// Contractual term-rate observation date, when applicable.
-    pub fixing_date: Option<Date>,
+    #[must_use]
+    pub const fn fixing_date(&self) -> Option<Date> {
+        self.fixing_date
+    }
+
     /// Coupon year fraction, or zero for non-accruing cashflows.
-    pub accrual_period: f64,
+    #[must_use]
+    pub const fn accrual_period(&self) -> f64 {
+        self.accrual_period
+    }
+
     /// Original payment currency.
-    pub currency: Currency,
+    #[must_use]
+    pub const fn currency(&self) -> Currency {
+        self.currency
+    }
+
     /// Embedded floorlet strike, when present.
-    pub floorlet_strike: Option<f64>,
+    #[must_use]
+    pub const fn floorlet_strike(&self) -> Option<f64> {
+        self.floorlet_strike
+    }
+
     /// Embedded caplet strike, when present.
-    pub caplet_strike: Option<f64>,
+    #[must_use]
+    pub const fn caplet_strike(&self) -> Option<f64> {
+        self.caplet_strike
+    }
+
     /// Zero-based leg index within the reporting instrument.
-    pub leg_index: usize,
+    #[must_use]
+    pub const fn leg_index(&self) -> usize {
+        self.leg_index
+    }
 }
 
 /// Column-oriented, undiscounted cashflow report.
@@ -322,8 +402,20 @@ impl Default for CashflowsTable {
 /// For a decimal-rate pillar, `exposure * 1e-4` estimates the value change for
 /// a positive one-basis-point move. Other quote types require their own scaling.
 ///
-/// Callers constructing a map must supply equally sized, positionally aligned
-/// key and exposure arrays.
+/// Supply one derivative per label in the same order. Equal and opposite
+/// contributions cancel, leaving the label in the report with zero exposure.
+///
+/// ```
+/// use quantsupport::prelude::SensitivityMap;
+///
+/// let portfolio = SensitivityMap::default()
+///     .with_instrument_keys(&["SOFR_5Y".into(), "SOFR_5Y".into()])
+///     .with_exposure(&[12_500.0, -12_500.0])
+///     .aggregate()?;
+/// assert_eq!(portfolio.instrument_keys(), &["SOFR_5Y"]);
+/// assert_eq!(portfolio.exposure(), &[0.0]);
+/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// ```
 #[derive(Default, Debug)]
 pub struct SensitivityMap {
     instrument_key: Vec<String>,
@@ -359,12 +451,21 @@ impl SensitivityMap {
 
     /// Aggregates duplicate keys by summing their exposures.
     ///
-    /// When cross-curve IFT is active, a parent quote may appear both from
-    /// the parent curve's own pillars and from the child curve's cross-curve
-    /// pillar list.  This method merges them, preserving insertion order of
-    /// the first occurrence.
-    #[must_use]
-    pub fn aggregate(self) -> Self {
+    /// A quote can affect value directly through the discount curve and
+    /// indirectly through a forward curve calibrated using that discount
+    /// curve. The result combines both contributions and keeps labels in
+    /// the order in which they first appeared.
+    ///
+    /// # Errors
+    /// Returns an error if the number of risk labels differs from the number of sensitivities.
+    pub fn aggregate(self) -> Result<Self> {
+        if self.instrument_key.len() != self.exposure.len() {
+            return Err(QSError::InvalidValueErr(format!(
+                "{} risk labels for {} exposures",
+                self.instrument_key.len(),
+                self.exposure.len()
+            )));
+        }
         let mut order: Vec<String> = Vec::new();
         let mut sums: HashMap<String, f64> = HashMap::new();
 
@@ -376,10 +477,10 @@ impl SensitivityMap {
         }
 
         let exposure: Vec<f64> = order.iter().map(|k| sums[k]).collect();
-        Self {
+        Ok(Self {
             instrument_key: order,
             exposure,
-        }
+        })
     }
 }
 
@@ -606,6 +707,26 @@ mod tests {
     use super::*;
     use crate::prelude::{DayCounter, MarketIndex, QSError};
 
+    #[test]
+    fn aggregation_rejects_mismatched_lengths_and_retains_zero_net_sensitivities() -> Result<()> {
+        let map = |values: &[f64]| {
+            SensitivityMap::default()
+                .with_instrument_keys(&["B".into(), "A".into(), "B".into()])
+                .with_exposure(values)
+                .aggregate()
+        };
+        assert!(map(&[1.0, 2.0]).is_err());
+        assert!(map(&[1.0, 2.0, 3.0, 4.0]).is_err());
+        assert_eq!(
+            SensitivityMap::default().aggregate()?.exposure(),
+            [] as [f64; 0]
+        );
+        let risk = map(&[1.0, 2.0, -1.0])?;
+        assert_eq!(risk.instrument_keys(), ["B", "A"]);
+        assert_eq!(risk.exposure(), [0.0, 2.0]);
+        Ok(())
+    }
+
     fn report() -> CashflowsTable {
         let mut flows = CashflowsTable::new();
         flows.add_cashflow(
@@ -663,14 +784,27 @@ mod tests {
     }
 
     #[test]
-    fn report_kinds_are_closed_and_reject_synthetic_categories() {
-        for label in ["Capital", "Interest", "ConstantAmount", "Other", "Unknown"] {
-            assert!(CashflowKind::try_from(label).is_err());
+    fn cashflow_labels_round_trip_without_combining_fees_and_principal() -> Result<()> {
+        for kind in [
+            CashflowKind::FixedRateCoupon,
+            CashflowKind::FloatingRateCoupon,
+            CashflowKind::OptionEmbeddedCoupon,
+            CashflowKind::ConstantAmount,
+            CashflowKind::Redemption,
+            CashflowKind::Disbursement,
+        ] {
+            let label = kind.as_str();
+            assert_eq!(label.parse::<CashflowKind>()?, kind);
+            assert_eq!(CashflowKind::try_from(label)?, kind);
+            assert_eq!(kind.to_string(), label);
         }
-        assert_eq!(
-            CashflowKind::try_from("Redemption").ok(),
-            Some(CashflowKind::Redemption)
-        );
+        for unknown in ["Capital", "Interest", "Other", "Unknown"] {
+            assert!(matches!(
+                unknown.parse::<CashflowKind>(),
+                Err(QSError::InvalidValueErr(_))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

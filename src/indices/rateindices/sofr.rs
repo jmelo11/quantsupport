@@ -24,7 +24,7 @@ rate_index! {
     SOFRIndex {
         market_index: SOFR,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,
@@ -45,7 +45,7 @@ rate_index! {
     SOFRCompoundedIndex {
         market_index: SOFRCompounded,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,
@@ -66,7 +66,7 @@ rate_index! {
     TermSOFR1mIndex {
         market_index: TermSOFR1m,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,
@@ -87,7 +87,7 @@ rate_index! {
     TermSOFR3mIndex {
         market_index: TermSOFR3m,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,
@@ -108,7 +108,7 @@ rate_index! {
     TermSOFR6mIndex {
         market_index: TermSOFR6m,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,
@@ -129,7 +129,7 @@ rate_index! {
     TermSOFR12mIndex {
         market_index: TermSOFR12m,
         currency: USD,
-        calendar: Calendar::UnitedStates(UnitedStates::new(Market::Sofr)),
+        calendar: Calendar::UnitedStates(UnitedStates::new(Market::SOFR)),
         fixing_lag: 1,
         day_counter: Actual360,
         compounding: Simple,

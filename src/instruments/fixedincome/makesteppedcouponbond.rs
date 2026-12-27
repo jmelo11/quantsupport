@@ -96,12 +96,6 @@ impl<T: Scalar> MakeSteppedCouponBond<T> {
         self
     }
 
-    /// Sets maturity as a tenor from the resolved start date.
-    #[must_use]
-    pub const fn with_tenor(self, tenor: Period) -> Self {
-        self.with_maturity_tenor(tenor)
-    }
-
     /// Sets the bond effective date.
     #[must_use]
     pub const fn with_start_date(mut self, date: Date) -> Self {
@@ -573,7 +567,7 @@ mod tests {
     };
 
     #[test]
-    fn repeats_last_coupon_and_notional_percentage() {
+    fn repeats_last_coupon_and_notional_percentage() -> Result<()> {
         let start = Date::new(2025, 1, 1);
         let bond = MakeSteppedCouponBond::<Recorded>::default()
             .with_identifier("STEP-CALL".into())
@@ -583,16 +577,15 @@ mod tests {
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Semiannual)
             .with_coupons(vec![
-                CashflowType::fixed(0.04),
-                CashflowType::floating(MarketIndex::SOFR, 0.01, Some(0.0), Some(0.05)),
+                CashflowType::fixed(0.04, DayCounter::Actual365),
+                CashflowType::floating(MarketIndex::SOFR, 0.01, Some(0.0), Some(0.05))?,
             ])
             .with_notional_percentages(vec![1.0, 0.8])
             .with_call_schedule(vec![
                 CallScheduleEntry::new(Date::new(2027, 1, 1), 100.0),
                 CallScheduleEntry::new(Date::new(2026, 1, 1), 101.0),
             ])
-            .build()
-            .unwrap_or_else(|error| panic!("valid stepped bond: {error}"));
+            .build()?;
 
         assert_eq!(bond.coupons().len(), 2);
         assert_eq!(bond.notional_percentages(), &[1.0, 0.8]);
@@ -615,11 +608,11 @@ mod tests {
                 CashflowType::Redemption(redemption) => Some(redemption.amount()),
                 _ => None,
             })
-            .collect::<Result<Vec<_>>>()
-            .unwrap_or_else(|error| panic!("redemptions: {error}"));
+            .collect::<Result<Vec<_>>>()?;
         assert_eq!(redemptions.len(), 2);
         assert!((redemptions[0] - 20.0).abs() < 1.0e-12);
         assert!((redemptions[1] - 80.0).abs() < 1.0e-12);
+        Ok(())
     }
 
     #[test]
@@ -630,7 +623,7 @@ mod tests {
             .with_maturity_date(Date::new(2027, 1, 1))
             .with_notional(100.0)
             .with_currency(Currency::USD)
-            .with_coupons(vec![CashflowType::fixed(0.04)])
+            .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
             .with_notional_percentages(vec![1.0, 0.8, 0.9])
             .build();
         assert!(result.is_err());
@@ -645,7 +638,7 @@ mod tests {
                 .with_maturity_date(Date::new(2027, 1, 1))
                 .with_notional(100.0)
                 .with_currency(Currency::USD)
-                .with_coupons(vec![CashflowType::fixed(0.04)])
+                .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
                 .with_notional_percentages(vec![1.0])
                 .with_call_schedule(vec![CallScheduleEntry::new(call_date, 100.0)])
                 .build();
@@ -662,7 +655,7 @@ mod tests {
                 .with_maturity_date(Date::new(2027, 1, 1))
                 .with_notional(100.0)
                 .with_currency(Currency::USD)
-                .with_coupons(vec![CashflowType::fixed(0.04)])
+                .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
                 .with_notional_percentages(vec![1.0])
                 .with_call_schedule(calls)
                 .build()
@@ -705,7 +698,7 @@ mod tests {
                 0.01,
                 Some(0.02),
                 Some(0.05),
-            )])
+            )?])
             .with_notional_percentages(vec![1.0])
             .build()?;
         let coupon = bond
@@ -747,12 +740,12 @@ mod resolution_tests {
         let maker = MakeSteppedCouponBond::<f64>::default()
             .with_identifier("callable".into())
             .with_start_tenor(p("0D")?)
-            .with_tenor(p("2Y")?)
+            .with_maturity_tenor(p("2Y")?)
             .with_first_coupon_tenor(p("3M")?)
             .with_next_to_last_coupon_tenor(Period::new(-3, TimeUnit::Months))
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)
-            .with_coupons(vec![CashflowType::fixed(0.04)])
+            .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
             .with_notional_percentages(vec![1.0])
             .with_call_window_tenors(vec![(p("6M")?, p("18M")?, 100.0)]);
         let resolved = maker.build_using(ctx)?;

@@ -2,7 +2,7 @@ use crate::{
     ad::scalar::Scalar,
     core::makeinstrument::MakeInstrument,
     currencies::currency::Currency,
-    indices::{fxpair::FxPair, marketindex::MarketIndex},
+    indices::{fxpair::FXPair, marketindex::MarketIndex},
     instruments::{
         equity::{
             equityeuropeanoption::{EquityEuropeanOption, EuroOptionType},
@@ -13,8 +13,8 @@ use crate::{
             makefixedratebond::MakeFixedRateBond, makefixedratedeposit::MakeFixedRateDeposit,
         },
         fx::{
-            fxeuropeanoption::FxEuropeanOption, fxforward::FxForward,
-            makefxeuropeanoption::MakeFxEuropeanOption, makefxforward::MakeFxForward,
+            fxeuropeanoption::FXEuropeanOption, fxforward::FXForward,
+            makefxeuropeanoption::MakeFXEuropeanOption, makefxforward::MakeFXForward,
         },
         rates::{
             basisswap::BasisSwap,
@@ -31,7 +31,7 @@ use crate::{
             makeovernightindexswap::MakeOvernightIndexSwap,
             makeratefutures::MakeRateFutures,
             makeswap::MakeSwap,
-            oisconventions::{OisConventions, OisPillar, OvernightCouponConventions},
+            oisconventions::{OISConventions, OISPillar, OvernightCouponConventions},
             overnightindexswap::OvernightIndexSwap,
             ratefutures::RateFutures,
             swap::Swap,
@@ -50,6 +50,7 @@ use crate::{
     volatility::volatilityindexing::{Strike, VolatilityType},
 };
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 /// Splits a 6-character FX pair string (e.g. `"EURUSD"`) into two currencies.
 fn parse_fx_pair(pair: &str) -> Result<(Currency, Currency)> {
@@ -72,16 +73,16 @@ fn parse_strike(id: &str, kind: &str, value: &str) -> Result<Strike> {
     match strike_kind {
         Strike::Absolute(_) => Ok(Strike::Absolute(strike_value)),
         Strike::Relative(_) => Ok(Strike::Relative(strike_value)),
-        Strike::Atm => Err(QSError::InvalidValueErr(format!(
+        Strike::ATM => Err(QSError::InvalidValueErr(format!(
             "ATM strike in {id} must not have a strike value"
         ))),
     }
 }
 
-/// Quote level enumeration.
+/// Selects the observed market level used for calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
-    /// Explicitly supplied mid level; no bid/ask average is inferred.
+    /// Supplied mid quote, independent of the bid and ask.
     #[default]
     Mid,
     /// Dealer's buying price.
@@ -90,15 +91,15 @@ pub enum Level {
     Ask,
 }
 
-/// Quote levels associated with an instrument identifier. The requested level
-/// must be present; missing levels are not inferred from other prices.
+/// Observed prices, rates or volatilities. Each requested level must be supplied.
 ///
-/// Units depend on the instrument: rates/spreads are decimals, futures use
-/// price points (e.g. `95.25`), and bond prices use their configured quote units
-/// (commonly 100). Black volatilities are annualized decimals; normal
-/// volatilities use underlying rate/price units per square-root year. FX
-/// outrights use quote currency per base currency; FX points are raw
-/// forward-minus-spot differences, not pip counts.
+/// - Rates and spreads use decimals. A spread of `0.0025` is 25 basis points.
+/// - Futures use price points such as `95.25`. Bond prices use the configured
+///   quote basis, commonly 100.
+/// - Black volatility is an annualized decimal. Normal volatility is measured
+///   in underlying rate or price units per square-root year.
+/// - An FX outright is quote currency per unit of base currency. Forward
+///   points are the outright minus spot in those same units.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct QuoteLevels {
     /// Mid price/level.
@@ -188,15 +189,18 @@ pub enum QuoteInstrument {
     /// Equity put option.
     EquityPut,
     /// FX call option.
-    FxCall,
+    #[serde(rename = "FxCall", alias = "FXCall")]
+    FXCall,
     /// FX put option.
-    FxPut,
+    #[serde(rename = "FxPut", alias = "FXPut")]
+    FXPut,
     /// Cross currency swap instrument (fixed vs floating).
     FixFloatCrossCurrencySwap,
     /// Float-float cross currency swap instrument (both legs floating).
     FloatFloatCrossCurrencySwap,
     /// FX forward instrument, quoted as points or an outright according to its strategy.
-    FxForward,
+    #[serde(rename = "FxForward", alias = "FXForward")]
+    FXForward,
     /// Future instrument.
     Future,
     /// Convexity adjustment.
@@ -208,10 +212,11 @@ pub enum QuoteInstrument {
     /// Cap/Floor (requires stripping).
     CapFloor,
     /// Credit default swap (par-spread quote).
-    Cds,
+    #[serde(rename = "Cds", alias = "CDS")]
+    CDS,
 }
 
-/// Represents the strategy for which the volatility quotes.
+/// Option strategy associated with an implied volatility quote.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum OptionStrategy {
     /// Straddle strategy.
@@ -265,14 +270,14 @@ impl std::str::FromStr for BondCalibrationStrategy {
 
 /// Strategies for calibrating a curve from FX forwards.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FxForwardCalibrationStrategy {
+pub enum FXForwardCalibrationStrategy {
     /// Use the FX forward's forward points as the calibration anchor.
     AnchorForwardPoints,
     /// Use the FX forward's outright price as the calibration anchor.
     AnchorOutrightPrice,
 }
 
-impl std::str::FromStr for FxForwardCalibrationStrategy {
+impl std::str::FromStr for FXForwardCalibrationStrategy {
     type Err = QSError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
@@ -286,11 +291,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
     }
 }
 
-/// `QuoteDetails` describes the instrument being quoted: its product family, currencies,
-/// indices, term and any coupon, strike or payment conventions.
+/// Contract terms encoded in a market identifier, including currencies, indices,
+/// tenor and payment conventions. [`Quote`] pairs these terms with the observed
+/// prices, rates or volatilities in [`QuoteLevels`].
 ///
-/// `QuoteDetails` keeps those contract terms together. The observed bid, mid and
-/// ask values are stored in `QuoteLevels`; `Quote` combines the details and values.
 /// For example, `FixedRateDeposit_USD_SOFR_6M` describes a six-month USD deposit
 /// associated with SOFR. A mid value of `0.04` is its quoted rate of 4%.
 ///
@@ -309,6 +313,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// `Swap_USD_TermSOFR3m_5Y_Semiannual_Quarterly` describes a five-year USD swap
 /// against three-month Term SOFR, with semiannual fixed payments and quarterly
 /// floating payments.
+///
+/// For swaps, OIS and swaptions, `pay_leg_frequency()` specifies the fixed leg's
+/// payment frequency and `receive_leg_frequency()` the floating leg's frequency.
+/// The calibration builders for regular swaps and OIS receive fixed and pay floating.
 ///
 /// `CCY` is a currency code such as `USD`; `Index` is a market index such as
 /// `SOFR`, `ICP` or `TermSOFR3m`. `Tenor` and `Expiry` are periods such as `1D`,
@@ -432,16 +440,16 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// | `CapletFloorlet_CCY_Index_IndexTenor_Expiry_Strike_Strategy_VolType[_DayCounter]` | Single-period rate option with optional payoff accrual day count. |
 /// | `Swaption_CCY_Index_Expiry_SwapTenor[_FixedFreq[_FloatFreq]]_Strike_VolType[_FixedDayCounter[_FloatDayCounter]]` | Swaption volatility with independent underlying coupon day counts. |
 ///
-/// `Strike` expands to `Absolute_0.04`, `Relative_0.01` or `ATM`. `Absolute` specifies
-/// the strike itself; `Relative` adds an offset to the forward; `ATM` uses the
-/// forward and needs no numeric strike. For example,
-/// `Swaption_USD_SOFR_1Y_5Y_ATM_Black` quotes the volatility of an at-the-money
-/// option expiring in one year on a five-year SOFR swap.
+/// `Absolute_0.04` sets a strike of 4%. `Relative_0.01` stores a relative
+/// strike and `ATM` identifies an at-the-money quote. An omitted number after
+/// `Absolute` or `Relative` defaults to zero. The cap and swaption calibration
+/// builders resolve [`Strike`] with a forward of zero. For a known contractual
+/// strike, supply its absolute value.
 ///
-/// `VolType` is `Black` for lognormal volatility or `Normal` for absolute-rate
-/// volatility. Volatilities use decimals: a Black value of
-/// `0.20` means 20%. The caplet/floorlet `Strategy` field accepts `Straddle`,
-/// `Strangle`, `RiskReversal` or `Butterfly`, as defined by `OptionStrategy`.
+/// `Swaption_USD_SOFR_1Y_5Y_ATM_Black` quotes a one-year option on a five-year
+/// SOFR swap. A Black quote of `0.20` means 20% annualized volatility. A normal
+/// rate volatility of `0.005` means 50 basis points per square-root year.
+/// Caplet and floorlet quotes also specify an [`OptionStrategy`].
 ///
 /// # Day-count parameters
 ///
@@ -452,9 +460,10 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// retains its native fixing/forward-rate quoting convention.
 /// `FixedRateBond_USD_SOFR_6M_Annual_0_AnchorYield_Thirty360_Actual365`
 /// selects 30/360 coupons and ACT/365 yield conversion.
-/// A cap's day count changes payoff accrual; the volatility time convention
-/// remains unchanged. A zero-rate day count overrides the configuration's rate
-/// basis, and all zero-rate quotes on one curve must use the same conventions.
+/// A cap's day-count convention determines the coupon accrual fraction.
+/// The Black pricer uses the index day count for the time to fixing.
+/// A zero-rate quote can override the curve's day-count convention. All
+/// zero-rate quotes on one curve must use the same conventions.
 ///
 /// # OIS parameters
 ///
@@ -492,7 +501,7 @@ impl std::str::FromStr for FxForwardCalibrationStrategy {
 /// | 23 | Calibration pillar | `LastRelevantDate`, `MaturityDate`, `CustomDate(YYYY-MM-DD)` | `LastRelevantDate` |
 /// | 24 | Overnight coupon day counter | `DayCounter`, e.g. `Actual360`, `Actual365` | Index day counter |
 ///
-/// Calendar values use names such as `UnitedStates(Sofr)` or `TARGET`.
+/// Calendar values use names such as `UnitedStates(SOFR)` or `TARGET`.
 /// `OIS_USD_SOFR_2Y_Annual_Annual_2_2_Actual360` specifies annual payments,
 /// two settlement days, a two-business-day payment lag and ACT/360 fixed coupons.
 /// `CustomDate(2027-01-06)` selects an explicit calibration pillar; that date must
@@ -517,7 +526,7 @@ pub struct QuoteDetails {
     #[serde(default)]
     bond_calibration_strategy: Option<BondCalibrationStrategy>,
     #[serde(default)]
-    fx_forward_calibration_strategy: Option<FxForwardCalibrationStrategy>,
+    fx_forward_calibration_strategy: Option<FXForwardCalibrationStrategy>,
     #[serde(default)]
     vol_type: Option<VolatilityType>,
     #[serde(default)]
@@ -657,7 +666,7 @@ impl QuoteDetails {
 
     /// Returns the FX forward calibration strategy, if specified.
     #[must_use]
-    pub const fn fx_forward_calibration_strategy(&self) -> Option<FxForwardCalibrationStrategy> {
+    pub const fn fx_forward_calibration_strategy(&self) -> Option<FXForwardCalibrationStrategy> {
         self.fx_forward_calibration_strategy
     }
 
@@ -839,7 +848,7 @@ impl QuoteDetails {
     #[must_use]
     pub const fn with_fx_forward_calibration_strategy(
         mut self,
-        s: FxForwardCalibrationStrategy,
+        s: FXForwardCalibrationStrategy,
     ) -> Self {
         self.fx_forward_calibration_strategy = Some(s);
         self
@@ -1122,7 +1131,7 @@ impl QuoteDetails {
     ///
     /// # Errors
     /// Rejects excess, malformed, or invalid positional contract parameters.
-    pub fn ois_conventions(&self) -> Result<OisConventions> {
+    pub fn ois_conventions(&self) -> Result<OISConventions> {
         if self.instrument != QuoteInstrument::OIS {
             return Err(QSError::InvalidValueErr("Not an OIS quote".into()));
         }
@@ -1136,7 +1145,7 @@ impl QuoteDetails {
             .and_then(|suffix| suffix.chars().next())
             .unwrap_or('_');
         let parts: Vec<_> = self.identifier.split(separator).collect();
-        let mut conventions = OisConventions::for_index(index)
+        let mut conventions = OISConventions::for_index(index)
             .with_quote_fields(parts.get(4..).unwrap_or_default())?;
         if let Some(dc) = self.fixed_day_counter {
             conventions = conventions.with_fixed_day_counter(dc);
@@ -1322,12 +1331,12 @@ impl QuoteDetails {
     pub fn parse_cds(id: &str, parts: &[&str]) -> Result<Self> {
         if !(4..=5).contains(&parts.len()) {
             return Err(QSError::InvalidValueErr(format!(
-                "Cds identifier requires four or five fields: {id}"
+                "CDS identifier requires four or five fields: {id}"
             )));
         }
         let currency: Currency = parts[2].to_ascii_uppercase().parse()?;
         let tenor = Period::from_str(&parts[3].to_ascii_uppercase())?;
-        let mut details = Self::new(id.to_string(), QuoteInstrument::Cds)
+        let mut details = Self::new(id.to_string(), QuoteInstrument::CDS)
             .with_market_index(MarketIndex::Credit(parts[1].to_string()))
             .with_currency(currency)
             .with_tenor(tenor);
@@ -1461,12 +1470,11 @@ impl QuoteDetails {
         Ok(det)
     }
 
-    /// `{Instrument}_CCY_{Index}_{Tenor}[_{Freq}]_{Strike}_{VolType}` (without strike value)
+    /// Parses a cap or floor volatility identifier.
     ///
-    /// `{Instrument}_CCY_{Index}_{Tenor}[_{Freq}]_{Strike}_{StrikeValue}_{VolType}` (with strike value)
-    ///
-    /// e.g. `CapFloor_USD_SOFR_1Y_Absolute_Black` or
-    /// `CapFloor_USD_SOFR_1Y_Quarterly_Absolute_Black`
+    /// `CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black` specifies quarterly
+    /// payments over one year and a 3% strike. The optional frequency follows
+    /// the tenor. A day-count convention may follow the volatility type.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
@@ -1502,7 +1510,7 @@ impl QuoteDetails {
                 let st = match strike_base {
                     Strike::Absolute(_) => Strike::Absolute(s),
                     Strike::Relative(_) => Strike::Relative(s),
-                    Strike::Atm => Strike::Atm,
+                    Strike::ATM => Strike::ATM,
                 };
                 (st, strike_idx + 1)
             });
@@ -1555,7 +1563,7 @@ impl QuoteDetails {
             let st = match strike_base {
                 Strike::Absolute(_) => Strike::Absolute(s),
                 Strike::Relative(_) => Strike::Relative(s),
-                Strike::Atm => Strike::Atm,
+                Strike::ATM => Strike::ATM,
             };
             (st, 7)
         });
@@ -1631,12 +1639,12 @@ impl QuoteDetails {
         )
     }
 
-    /// Swaption identifier parser.
+    /// Parses the option expiry followed by the underlying swap tenor.
     ///
-    /// `{Instrument}_CCY_{Index}_{Expiry}_{SwapTenor}[_{PayFreq}_{RecvFreq}]_{Strike}_{VolType}` (no strike value)
-    /// `{Instrument}_CCY_{Index}_{Expiry}_{SwapTenor}[_{PayFreq}_{RecvFreq}]_{Strike}_{StrikeValue}_{VolType}` (with strike value)
-    /// e.g. `Swaption_USD_SOFR_3M_2Y_Absolute_Black` or
-    /// `Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_Black`
+    /// In `Swaption_USD_SOFR_3M_2Y_Annual_Quarterly_Absolute_0.04_Black`,
+    /// the option expires in three months. The two-year swap pays fixed coupons
+    /// annually at 4% and floating coupons quarterly. Leave the fixed frequency
+    /// empty to override only the floating frequency.
     ///
     /// # Errors
     /// Returns an error if the identifier is too short or fields cannot be parsed.
@@ -1666,7 +1674,7 @@ impl QuoteDetails {
                 let st = match strike_base {
                     Strike::Absolute(_) => Strike::Absolute(s),
                     Strike::Relative(_) => Strike::Relative(s),
-                    Strike::Atm => Strike::Atm,
+                    Strike::ATM => Strike::ATM,
                 };
                 (st, strike_idx + 1)
             });
@@ -1710,13 +1718,13 @@ impl QuoteDetails {
     pub fn parse_fx_forward(id: &str, parts: &[&str]) -> Result<Self> {
         if parts.len() != 4 {
             return Err(QSError::InvalidValueErr(format!(
-                "FxForward identifier must contain a calibration strategy: {id}"
+                "FX forward identifier must contain a calibration strategy: {id}"
             )));
         }
         let (base, quote_ccy) = parse_fx_pair(parts[1])?;
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
-        let strategy = parts[3].parse::<FxForwardCalibrationStrategy>()?;
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxForward)
+        let strategy = parts[3].parse::<FXForwardCalibrationStrategy>()?;
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXForward)
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1781,8 +1789,8 @@ impl QuoteDetails {
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
         let strike = parse_strike(id, parts[3], parts[4])?;
 
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxCall)
-            .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXCall)
+            .with_market_index(MarketIndex::FXPair(FXPair::new(base, quote_ccy)?))
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1804,8 +1812,8 @@ impl QuoteDetails {
         let tenor = Period::from_str(&parts[2].to_ascii_uppercase())?;
         let strike = parse_strike(id, parts[3], parts[4])?;
 
-        Ok(Self::new(id.to_string(), QuoteInstrument::FxPut)
-            .with_market_index(MarketIndex::FxPair(FxPair::new(base, quote_ccy)?))
+        Ok(Self::new(id.to_string(), QuoteInstrument::FXPut)
+            .with_market_index(MarketIndex::FXPair(FXPair::new(base, quote_ccy)?))
             .with_pay_currency(base)
             .with_receive_currency(quote_ccy)
             .with_tenor(tenor)
@@ -1906,7 +1914,7 @@ impl std::str::FromStr for QuoteDetails {
     /// Parses a quote identifier string (underscore-separated) into [`QuoteDetails`].
     ///
     /// The first `_`-delimited segment determines the instrument type (e.g.
-    /// `FxForward`). Instrument names and typed fields are case insensitive.
+    /// `FXForward`). Instrument names and typed fields are case insensitive.
     /// The original identifier and free-form entity names are preserved.
     ///
     /// # Errors
@@ -1935,7 +1943,7 @@ where
     /// A rate futures contract.
     RateFutures(RateFutures),
     /// An FX forward quoted as points or an outright.
-    FxForward(FxForward, FxForwardCalibrationStrategy),
+    FXForward(FXForward, FXForwardCalibrationStrategy),
     /// A cross-currency swap (fixed domestic vs floating foreign).
     FixFloatCrossCurrencySwap(FixFloatCrossCurrencySwap<T>),
     /// A float-float cross-currency swap (both legs floating).
@@ -1945,9 +1953,9 @@ where
     /// A European equity put option.
     EquityPut(EquityEuropeanOption),
     /// A European FX call option.
-    FxCall(FxEuropeanOption),
+    FXCall(FXEuropeanOption),
     /// A European FX put option.
-    FxPut(FxEuropeanOption),
+    FXPut(FXEuropeanOption),
     /// An interest rate cap or floor.
     CapFloor(CapFloor),
     /// A single caplet or floorlet.
@@ -1966,7 +1974,7 @@ impl<T: Scalar> std::fmt::Debug for CalibrationInstrumentType<T> {
             Self::Swap(_) => write!(f, "CalibrationInstrumentType::Swap"),
             Self::BasisSwap(_) => write!(f, "CalibrationInstrumentType::BasisSwap"),
             Self::RateFutures(_) => write!(f, "CalibrationInstrumentType::RateFutures"),
-            Self::FxForward(_, _) => write!(f, "CalibrationInstrumentType::FxForward"),
+            Self::FXForward(_, _) => write!(f, "CalibrationInstrumentType::FXForward"),
             Self::FixFloatCrossCurrencySwap(_) => {
                 write!(f, "CalibrationInstrumentType::FixFloatCrossCurrencySwap")
             }
@@ -1976,8 +1984,8 @@ impl<T: Scalar> std::fmt::Debug for CalibrationInstrumentType<T> {
             Self::FixedRateBond(_, _) => write!(f, "CalibrationInstrumentType::FixedRateBond"),
             Self::EquityCall(_) => write!(f, "CalibrationInstrumentType::EquityCall"),
             Self::EquityPut(_) => write!(f, "CalibrationInstrumentType::EquityPut"),
-            Self::FxCall(_) => write!(f, "CalibrationInstrumentType::FxCall"),
-            Self::FxPut(_) => write!(f, "CalibrationInstrumentType::FxPut"),
+            Self::FXCall(_) => write!(f, "CalibrationInstrumentType::FXCall"),
+            Self::FXPut(_) => write!(f, "CalibrationInstrumentType::FXPut"),
             Self::CapFloor(_) => write!(f, "CalibrationInstrumentType::CapFloor"),
             Self::CapletFloorlet(_) => write!(f, "CalibrationInstrumentType::CapletFloorlet"),
             Self::EuropeanSwaption(_) => write!(f, "CalibrationInstrumentType::EuropeanSwaption"),
@@ -2018,9 +2026,9 @@ where
                 .last_payment_date()
                 .max(x.foreign_leg().last_payment_date())),
             Self::RateFutures(x) => Ok(x.end_date()),
-            Self::FxForward(x, _) => Ok(x.delivery_date()),
+            Self::FXForward(x, _) => Ok(x.delivery_date()),
             Self::EquityCall(x) | Self::EquityPut(x) => Ok(x.expiry_date()),
-            Self::FxCall(x) | Self::FxPut(x) => Ok(x.expiry_date()),
+            Self::FXCall(x) | Self::FXPut(x) => Ok(x.expiry_date()),
             Self::CapletFloorlet(x) => Ok(x.fixing_date()),
             Self::CapFloor(x) => x
                 .last_fixing_date()
@@ -2030,7 +2038,7 @@ where
     }
 }
 
-/// Contains the quote information.
+/// Contract details and the observed market levels for that contract.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Quote {
     details: QuoteDetails,
@@ -2056,23 +2064,20 @@ impl Quote {
         &self.levels
     }
 
-    /// Builds a concrete financial instrument from this quote.
+    /// Builds the calibration instrument for a selected market level.
     ///
-    /// # Arguments
-    /// * `reference_date` – the as-of / valuation date. Tenors are rolled
-    ///   from this date to determine maturity / delivery.
-    /// * `level` – which price level to extract (`Mid`, `Bid`, `Ask`).
-    /// * `fx_spot` – optional FX spot rate for cross-currency instruments.
-    ///   When provided, the domestic notional is set to
-    ///   `fx_spot × foreign_notional` so that notional exchanges are
-    ///   balanced at inception.
+    /// `reference_date` anchors settlement and expiry calculations. The quote
+    /// level selects the market observation. Trade size and long or short
+    /// direction are separate from the bid, mid or ask selection.
+    ///
+    /// Swaps use a unit notional. For cross-currency swaps, `fx_spot` is
+    /// domestic currency per unit of foreign currency. The foreign notional
+    /// is one and the domestic notional equals spot, or one if omitted.
     ///
     /// # Errors
-    /// Returns an error when:
-    /// * the quote level is unavailable,
-    /// * required detail fields are missing,
-    /// * the instrument type is not directly buildable (e.g. vol-only quotes), or
-    /// * the underlying maker returns an error.
+    /// Returns an error for missing levels or terms, invalid contracts, or
+    /// quotes consumed directly by a curve builder, including CDS, discount
+    /// factors, zero rates and futures convexity adjustments.
     pub fn build_instrument(
         &self,
         reference_date: Date,
@@ -2090,7 +2095,7 @@ impl Quote {
             QuoteInstrument::FixedRateBond => self.build_fixed_rate_bond(reference_date, notional),
             QuoteInstrument::BasisSwap => self.build_basis_swap(value, reference_date, notional),
             QuoteInstrument::Future => self.build_rate_futures(value, reference_date),
-            QuoteInstrument::FxForward => self.build_fx_forward(value, reference_date),
+            QuoteInstrument::FXForward => self.build_fx_forward(value, reference_date),
             QuoteInstrument::FixFloatCrossCurrencySwap => {
                 let domestic_notional = fx_spot.map_or(notional, |fx| notional * fx);
                 self.build_fix_float_cross_currency_swap(
@@ -2111,18 +2116,18 @@ impl Quote {
             }
             QuoteInstrument::EquityCall => self.build_equity_call(reference_date),
             QuoteInstrument::EquityPut => self.build_equity_put(reference_date),
-            QuoteInstrument::CapFloor => self.build_cap_floor(value, reference_date, notional),
+            QuoteInstrument::CapFloor => self.build_cap_floor(value, reference_date),
             QuoteInstrument::CapletFloorlet => self.build_caplet_floorlet(reference_date),
             QuoteInstrument::EuropeanSwaption => {
                 self.build_swaption(value, reference_date, notional)
             }
-            QuoteInstrument::FxCall => self.build_fx_call(reference_date),
-            QuoteInstrument::FxPut => self.build_fx_put(reference_date),
+            QuoteInstrument::FXCall => self.build_fx_call(reference_date),
+            QuoteInstrument::FXPut => self.build_fx_put(reference_date),
             QuoteInstrument::ConvexityAdjustment => Err(QSError::NotImplementedErr(format!(
                 "Cannot build instrument for {:?} — it is a vol / auxiliary quote type",
                 QuoteInstrument::ConvexityAdjustment
             ))),
-            QuoteInstrument::Cds => Err(QSError::NotImplementedErr(
+            QuoteInstrument::CDS => Err(QSError::NotImplementedErr(
                 "CDS quotes are consumed by the credit curve bootstrapper, not the \
                  calibration-instrument builder"
                     .into(),
@@ -2193,10 +2198,10 @@ impl Quote {
         }
         let choice = self.details.ois_conventions()?.pillar();
         match choice {
-            OisPillar::LastRelevantDate => Ok(latest),
-            OisPillar::MaturityDate => Ok(maturity),
-            OisPillar::CustomDate(date) if date >= earliest && date <= latest => Ok(date),
-            OisPillar::CustomDate(_) => Err(QSError::InvalidValueErr(
+            OISPillar::LastRelevantDate => Ok(latest),
+            OISPillar::MaturityDate => Ok(maturity),
+            OISPillar::CustomDate(date) if date >= earliest && date <= latest => Ok(date),
+            OISPillar::CustomDate(_) => Err(QSError::InvalidValueErr(
                 "Custom OIS pillar must lie between effective and last relevant dates".into(),
             )),
         }
@@ -2210,7 +2215,7 @@ impl Quote {
             .ok_or_else(|| QSError::ValueNotSetErr(format!("Market index on {context}")))
     }
 
-    /// OIS swap - mid value is the fixed rate.
+    /// Builds a receive-fixed OIS at the selected annual decimal rate.
     fn build_ois<T: Scalar + Default>(
         &self,
         rate: f64,
@@ -2506,20 +2511,20 @@ impl Quote {
         let strategy = d.fx_forward_calibration_strategy().ok_or_else(|| {
             QSError::ValueNotSetErr("Calibration strategy on FX forward quote".into())
         })?;
-        let mut builder = MakeFxForward::default()
+        let mut builder = MakeFXForward::default()
             .with_identifier(d.identifier())
             .with_delivery_date(delivery_date)
             .with_base_currency(base)
             .with_quote_currency(quote_ccy);
         builder = match strategy {
-            FxForwardCalibrationStrategy::AnchorForwardPoints => {
+            FXForwardCalibrationStrategy::AnchorForwardPoints => {
                 builder.with_forward_points(quote_value)
             }
-            FxForwardCalibrationStrategy::AnchorOutrightPrice => {
-                builder.with_forward_rate(quote_value)
+            FXForwardCalibrationStrategy::AnchorOutrightPrice => {
+                builder.with_forward_price(quote_value)
             }
         };
-        Ok(CalibrationInstrumentType::FxForward(
+        Ok(CalibrationInstrumentType::FXForward(
             builder.build()?,
             strategy,
         ))
@@ -2639,7 +2644,7 @@ impl Quote {
         Ok(CalibrationInstrumentType::FloatFloatCrossCurrencySwap(xccy))
     }
 
-    /// European Fx Call — strike and expiry from details.
+    /// Builds a European call on the base currency.
     fn build_fx_call<T: Scalar + Default>(
         &self,
         reference_date: Date,
@@ -2647,7 +2652,7 @@ impl Quote {
         self.build_fx_option(reference_date, EuroOptionType::Call)
     }
 
-    /// European Fx Call — strike and expiry from details.
+    /// Builds a European put on the base currency.
     fn build_fx_put<T: Scalar + Default>(
         &self,
         reference_date: Date,
@@ -2674,8 +2679,8 @@ impl Quote {
         let quote_currency = d
             .receive_currency()
             .ok_or_else(|| QSError::ValueNotSetErr("Quote currency on FX option quote".into()))?;
-        let pair = crate::indices::fxpair::FxPair::new(base_currency, quote_currency)?;
-        let option = MakeFxEuropeanOption::default()
+        let pair = crate::indices::fxpair::FXPair::new(base_currency, quote_currency)?;
+        let option = MakeFXEuropeanOption::default()
             .with_identifier(d.identifier())
             .with_expiry_date(reference_date + tenor)
             .with_strike_spec(strike)
@@ -2686,8 +2691,8 @@ impl Quote {
             .build()?;
 
         Ok(match option_type {
-            EuroOptionType::Call => CalibrationInstrumentType::FxCall(option),
-            EuroOptionType::Put => CalibrationInstrumentType::FxPut(option),
+            EuroOptionType::Call => CalibrationInstrumentType::FXCall(option),
+            EuroOptionType::Put => CalibrationInstrumentType::FXPut(option),
         })
     }
 
@@ -2738,10 +2743,8 @@ impl Quote {
         })
     }
 
-    /// Builds a single `CapletFloorlet` from a vol quote.
-    ///
-    /// The quote value is the market vol; the strike, expiry, and index tenor
-    /// are extracted from the parsed `QuoteDetails`.
+    /// Builds a caplet from the quoted strike, expiry and index tenor.
+    /// The observed volatility remains a calibration input.
     fn build_caplet_floorlet(&self, reference_date: Date) -> Result<CalibrationInstrumentType> {
         use crate::instruments::rates::capletfloorlet::{
             CapletFloorlet as CFL, CapletFloorletType,
@@ -2759,7 +2762,7 @@ impl Quote {
         let start = reference_date + option_expiry;
         let end = start + index_tenor;
 
-        let strike = d.strike().unwrap_or(Strike::Atm);
+        let strike = d.strike().unwrap_or(Strike::ATM);
 
         let mut cfl = CFL::new(
             d.identifier(),
@@ -2780,13 +2783,11 @@ impl Quote {
         Ok(CalibrationInstrumentType::CapletFloorlet(cfl))
     }
 
-    /// Interest rate Cap or Floor — strike and tenor from details.
-    /// The quote value is used as the strike when the details don't carry one.
+    /// Builds a cap, falling back to the quote level only if no strike is set.
     fn build_cap_floor<T: Scalar + Default>(
         &self,
         value: f64,
         reference_date: Date,
-        notional: f64,
     ) -> Result<CalibrationInstrumentType<T>> {
         let d = &self.details;
         let tenor = d
@@ -2797,8 +2798,6 @@ impl Quote {
         let rd = market_index.rate_index_details()?.rate_definition();
         let rd = d.day_counter().map_or(rd, |dc| rd.with_day_counter(dc));
 
-        // The quote value is treated as the strike. If the details already
-        // carry a parsed strike, prefer that.
         let strike = d.strike().unwrap_or(Strike::Absolute(value)).resolve(0.0);
 
         // Default to Cap for the quote-driven builder.
@@ -2809,7 +2808,6 @@ impl Quote {
             .with_start_date(reference_date)
             .with_maturity_date(maturity)
             .with_strike(strike)
-            .with_notional(notional)
             .with_rate_definition(rd)
             .with_market_index(market_index)
             .with_currency(
@@ -2825,9 +2823,8 @@ impl Quote {
         Ok(CalibrationInstrumentType::CapFloor(cf))
     }
 
-    /// European swaption — builds the underlying swap and wraps it.
-    /// The quote value is used as the strike (fixed rate) when the details
-    /// don't carry one.
+    /// Builds a payer swaption with the underlying swap starting at expiry.
+    /// The quote level supplies the fixed rate only if no strike is set.
     fn build_swaption<T: Scalar + Default>(
         &self,
         value: f64,
@@ -2892,20 +2889,33 @@ mod tests {
         Date::new(2026, 2, 24)
     }
 
-    // -- FromStr round-trips ------------------------------------------------
-
     #[test]
-    fn parse_ois_identifier() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
-        assert_eq!(det.identifier(), "OIS_USD_SOFR_1Y");
-        assert_eq!(*det.instrument(), QuoteInstrument::OIS);
-        assert_eq!(det.currency(), Some(Currency::USD));
+    fn ois_frequencies_specify_fixed_and_overnight_payment_schedules() -> Result<()> {
+        for (identifier, fixed, overnight) in [
+            ("OIS_USD_SOFR_1Y", None, None),
+            ("OIS_USD_SOFR_1Y_Annual", Some(Frequency::Annual), None),
+            (
+                "OIS_USD_SOFR_1Y_Semiannual_Quarterly",
+                Some(Frequency::Semiannual),
+                Some(Frequency::Quarterly),
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(details.identifier(), identifier);
+            assert_eq!(*details.instrument(), QuoteInstrument::OIS);
+            assert_eq!(details.currency(), Some(Currency::USD));
+            assert_eq!(details.market_index(), Some(&MarketIndex::SOFR));
+            assert_eq!(details.pay_leg_frequency(), fixed, "{identifier}");
+            assert_eq!(details.receive_leg_frequency(), overnight, "{identifier}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn parse_deposit_identifier() {
-        let det: QuoteDetails = "FixedRateDeposit_USD_SOFR_6M".parse().unwrap();
+    fn parse_deposit_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "FixedRateDeposit_USD_SOFR_6M".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::FixedRateDeposit);
+        Ok(())
     }
 
     #[test]
@@ -2916,10 +2926,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_price_anchored_bond_identifier() {
-        let det: QuoteDetails = "FixedRateBond_USD_OTHER:CORP_5Y_Semiannual_0.04_AnchorPrice"
-            .parse()
-            .unwrap();
+    fn parse_price_anchored_bond_identifier() -> crate::TestResult {
+        let det: QuoteDetails =
+            "FixedRateBond_USD_OTHER:CORP_5Y_Semiannual_0.04_AnchorPrice".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::FixedRateBond);
         assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
         assert_eq!(det.coupon_rate(), Some(0.04));
@@ -2927,6 +2936,7 @@ mod tests {
             det.bond_calibration_strategy(),
             Some(BondCalibrationStrategy::AnchorPrice)
         );
+        Ok(())
     }
 
     #[test]
@@ -2951,86 +2961,150 @@ mod tests {
     }
 
     #[test]
-    fn parse_basis_swap_identifier() {
-        let det: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y".parse().unwrap();
+    fn parse_basis_swap_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::BasisSwap);
         assert!(det.secondary_market_index().is_some());
+        Ok(())
     }
 
     #[test]
-    fn parse_future_identifier() {
-        let det: QuoteDetails = "Future_USD_SOFR_H6".parse().unwrap();
+    fn parse_future_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "Future_USD_SOFR_H6".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::Future);
         assert_eq!(det.contract_code(), Some("H6"));
+        Ok(())
     }
 
     #[test]
-    fn parse_convexity_adjustment_identifier() {
-        let det: QuoteDetails = "ConvexityAdjustment_USD_SOFR_M6".parse().unwrap();
+    fn parse_convexity_adjustment_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "ConvexityAdjustment_USD_SOFR_M6".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::ConvexityAdjustment);
+        Ok(())
     }
 
     #[test]
-    fn parse_cap_floor_identifier() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_Black".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::CapFloor);
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.0)));
-
-        let det2: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_0.03_Black".parse().unwrap();
-        assert_eq!(det2.strike(), Some(Strike::Absolute(0.03)));
+    fn cap_frequency_and_strike_are_independent() -> Result<()> {
+        for (identifier, frequency, strike) in [
+            ("CapFloor_USD_SOFR_1Y_Absolute_Black", None, 0.0),
+            ("CapFloor_USD_SOFR_1Y_Absolute_0.03_Black", None, 0.03),
+            (
+                "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_Black",
+                Some(Frequency::Quarterly),
+                0.0,
+            ),
+            (
+                "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black",
+                Some(Frequency::Quarterly),
+                0.03,
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(*details.instrument(), QuoteInstrument::CapFloor);
+            assert_eq!(details.pay_leg_frequency(), frequency, "{identifier}");
+            assert_eq!(
+                details.strike(),
+                Some(Strike::Absolute(strike)),
+                "{identifier}"
+            );
+            assert_eq!(
+                details.vol_type(),
+                Some(&VolatilityType::Black),
+                "{identifier}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn parse_caplet_floorlet_identifier() {
-        let det: QuoteDetails = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black"
-            .parse()
-            .unwrap();
+    fn parse_caplet_floorlet_identifier() -> crate::TestResult {
+        let det: QuoteDetails =
+            "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::CapletFloorlet);
         assert_eq!(det.strike(), Some(Strike::Absolute(0.010)));
+        Ok(())
     }
 
     #[test]
-    fn parse_swaption_identifier() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_Black".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::EuropeanSwaption);
+    fn swaption_expiry_and_tenor_precede_optional_leg_frequencies() -> Result<()> {
+        for (identifier, fixed, floating, strike) in [
+            (
+                "Swaption_USD_SOFR_3M_2Y_Absolute_Black",
+                None,
+                None,
+                Strike::Absolute(0.0),
+            ),
+            (
+                "Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_0.04_Black",
+                Some(Frequency::Semiannual),
+                Some(Frequency::Semiannual),
+                Strike::Absolute(0.04),
+            ),
+            (
+                "Swaption_USD_SOFR_3M_2Y__Quarterly_ATM_Black",
+                None,
+                Some(Frequency::Quarterly),
+                Strike::ATM,
+            ),
+        ] {
+            let details: QuoteDetails = identifier.parse()?;
+            assert_eq!(*details.instrument(), QuoteInstrument::EuropeanSwaption);
+            assert_eq!(
+                details.option_expiry(),
+                Some(Period::new(3, TimeUnit::Months))
+            );
+            assert_eq!(details.tenor(), Some(Period::new(2, TimeUnit::Years)));
+            assert_eq!(details.pay_leg_frequency(), fixed, "{identifier}");
+            assert_eq!(details.receive_leg_frequency(), floating, "{identifier}");
+            assert_eq!(details.strike(), Some(strike), "{identifier}");
+            assert_eq!(
+                details.vol_type(),
+                Some(&VolatilityType::Black),
+                "{identifier}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn parse_outright_forward_identifier() {
-        let det: QuoteDetails = "FxForward_EURUSD_1M_AnchorOutrightPrice".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::FxForward);
+    fn parse_outright_forward_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "FxForward_EURUSD_1M_AnchorOutrightPrice".parse()?;
+        assert_eq!(*det.instrument(), QuoteInstrument::FXForward);
         assert_eq!(det.pay_currency(), Some(Currency::EUR));
         assert_eq!(det.receive_currency(), Some(Currency::USD));
         assert_eq!(
             det.fx_forward_calibration_strategy(),
-            Some(FxForwardCalibrationStrategy::AnchorOutrightPrice)
+            Some(FXForwardCalibrationStrategy::AnchorOutrightPrice)
         );
+        Ok(())
     }
 
     #[test]
-    fn parse_forward_points_identifier() {
-        let det: QuoteDetails = "FxForward_EURUSD_1Y_AnchorForwardPoints".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::FxForward);
+    fn parse_forward_points_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "FxForward_EURUSD_1Y_AnchorForwardPoints".parse()?;
+        assert_eq!(*det.instrument(), QuoteInstrument::FXForward);
         assert_eq!(
             det.fx_forward_calibration_strategy(),
-            Some(FxForwardCalibrationStrategy::AnchorForwardPoints)
+            Some(FXForwardCalibrationStrategy::AnchorForwardPoints)
         );
+        Ok(())
     }
 
     #[test]
-    fn parse_cross_currency_swap_identifier() {
-        let det: QuoteDetails = "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y".parse().unwrap();
+    fn parse_cross_currency_swap_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y".parse()?;
         assert_eq!(
             *det.instrument(),
             QuoteInstrument::FixFloatCrossCurrencySwap
         );
         assert_eq!(det.pay_currency(), Some(Currency::USD));
         assert_eq!(det.receive_currency(), Some(Currency::CLP));
+        Ok(())
     }
 
     #[test]
-    fn parse_call_identifier() {
-        let det: QuoteDetails = "EquityCall_USD_SPX_1Y_Absolute_5000".parse().unwrap();
+    fn parse_call_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "EquityCall_USD_SPX_1Y_Absolute_5000".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::EquityCall);
         assert_eq!(
             det.market_index(),
@@ -3038,43 +3112,45 @@ mod tests {
         );
         assert_eq!(det.option_expiry(), Some(Period::new(1, TimeUnit::Years)));
         assert_eq!(det.strike(), Some(Strike::Absolute(5000.0)));
+        Ok(())
     }
 
     #[test]
-    fn parse_put_identifier() {
-        let det: QuoteDetails = "EquityPut_USD_SPX_1Y_Relative_0.05".parse().unwrap();
+    fn parse_put_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "EquityPut_USD_SPX_1Y_Relative_0.05".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::EquityPut);
         assert_eq!(det.strike(), Some(Strike::Relative(0.05)));
+        Ok(())
     }
 
     #[test]
-    fn parse_fx_call_identifier() {
-        let det: QuoteDetails = "FxCall_EURUSD_1Y_Relative_0.05".parse().unwrap();
-        assert!(matches!(det.market_index(), Some(MarketIndex::FxPair(_))));
+    fn parse_fx_call_identifier() -> crate::TestResult {
+        let det: QuoteDetails = "FxCall_EURUSD_1Y_Relative_0.05".parse()?;
+        assert!(matches!(det.market_index(), Some(MarketIndex::FXPair(_))));
         assert_eq!(det.option_expiry(), Some(Period::new(1, TimeUnit::Years)));
-        assert_eq!(*det.instrument(), QuoteInstrument::FxCall);
+        assert_eq!(*det.instrument(), QuoteInstrument::FXCall);
         assert_eq!(det.pay_currency(), Some(Currency::EUR));
         assert_eq!(det.receive_currency(), Some(Currency::USD));
         assert_eq!(det.strike(), Some(Strike::Relative(0.05)));
+        Ok(())
     }
 
     #[test]
-    fn parse_with_custom_separator() {
-        let det = QuoteDetails::parse("EquityCall|USD|SPX|1Y|Absolute|5000", '|').unwrap();
+    fn parse_with_custom_separator() -> crate::TestResult {
+        let det = QuoteDetails::parse("EquityCall|USD|SPX|1Y|Absolute|5000", '|')?;
         assert_eq!(*det.instrument(), QuoteInstrument::EquityCall);
         assert_eq!(det.currency(), Some(Currency::USD));
         assert_eq!(det.strike(), Some(Strike::Absolute(5000.0)));
+        Ok(())
     }
 
     // -- build_instrument ---------------------------------------------------
 
     #[test]
-    fn build_ois_swap() {
-        let details: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
+    fn build_ois_swap() -> crate::TestResult {
+        let details: QuoteDetails = "OIS_USD_SOFR_1Y".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.0484));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         let CalibrationInstrumentType::OIS(swap) = inst else {
             panic!("expected OIS swap")
         };
@@ -3086,204 +3162,169 @@ mod tests {
             panic!("expected overnight coupon")
         };
         assert!(coupon.overnight_conventions().is_some());
+        Ok(())
     }
 
     #[test]
-    fn build_deposit() {
-        let details: QuoteDetails = "FixedRateDeposit_USD_SOFR_6M".parse().unwrap();
+    fn build_deposit() -> crate::TestResult {
+        let details: QuoteDetails = "FixedRateDeposit_USD_SOFR_6M".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.05));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
             CalibrationInstrumentType::FixedRateDeposit(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_price_anchored_bond() {
-        let details: QuoteDetails = "FixedRateBond_USD_OTHER:CORP_5Y_Semiannual_0.04_AnchorPrice"
-            .parse()
-            .unwrap();
+    fn build_price_anchored_bond() -> crate::TestResult {
+        let details: QuoteDetails =
+            "FixedRateBond_USD_OTHER:CORP_5Y_Semiannual_0.04_AnchorPrice".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(99.5));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
             CalibrationInstrumentType::FixedRateBond(_, BondCalibrationStrategy::AnchorPrice)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_basis_swap() {
-        let details: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y".parse().unwrap();
+    fn build_basis_swap() -> crate::TestResult {
+        let details: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.0003));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(inst, CalibrationInstrumentType::BasisSwap(_)));
+        Ok(())
     }
 
     #[test]
-    fn build_rate_futures() {
-        let details: QuoteDetails = "Future_USD_SOFR_H6".parse().unwrap();
+    fn build_rate_futures() -> crate::TestResult {
+        let details: QuoteDetails = "Future_USD_SOFR_H6".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(94.75));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(inst, CalibrationInstrumentType::RateFutures(_)));
+        Ok(())
     }
 
     #[test]
-    fn build_fx_forward() {
-        let details: QuoteDetails = "FxForward_EURUSD_1M_AnchorOutrightPrice".parse().unwrap();
+    fn build_fx_forward() -> crate::TestResult {
+        let details: QuoteDetails = "FxForward_EURUSD_1M_AnchorOutrightPrice".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(1.08));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
-            CalibrationInstrumentType::FxForward(
+            CalibrationInstrumentType::FXForward(
                 _,
-                FxForwardCalibrationStrategy::AnchorOutrightPrice
+                FXForwardCalibrationStrategy::AnchorOutrightPrice
             )
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_cross_currency_swap() {
-        let details: QuoteDetails = "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y".parse().unwrap();
+    fn build_cross_currency_swap() -> crate::TestResult {
+        let details: QuoteDetails = "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.05));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
             CalibrationInstrumentType::FixFloatCrossCurrencySwap(_)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_call_option() {
-        let details: QuoteDetails = "EquityCall_USD_SPX_1Y_Absolute_5000".parse().unwrap();
+    fn build_call_option() -> crate::TestResult {
+        let details: QuoteDetails = "EquityCall_USD_SPX_1Y_Absolute_5000".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(150.0));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
             CalibrationInstrumentType::EquityCall(option)
                 if option.strike() == Strike::Absolute(5000.0)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_put_option() {
-        let details: QuoteDetails = "EquityPut_USD_SPX_1Y_Relative_0.05".parse().unwrap();
+    fn build_put_option() -> crate::TestResult {
+        let details: QuoteDetails = "EquityPut_USD_SPX_1Y_Relative_0.05".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(100.0));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(
             inst,
             CalibrationInstrumentType::EquityPut(option)
                 if option.strike() == Strike::Relative(0.05)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_fx_options() {
+    fn build_fx_options() -> crate::TestResult {
         let call = Quote::new(
-            "FxCall_EURUSD_1Y_Absolute_1.10".parse().unwrap(),
+            "FxCall_EURUSD_1Y_Absolute_1.10".parse()?,
             QuoteLevels::with_mid(0.12),
         )
-        .build_instrument(ref_date(), Level::Mid, None)
-        .unwrap();
+        .build_instrument(ref_date(), Level::Mid, None)?;
         let put = Quote::new(
-            "FxPut_EURUSD_1Y_Relative_0.05".parse().unwrap(),
+            "FxPut_EURUSD_1Y_Relative_0.05".parse()?,
             QuoteLevels::with_mid(0.11),
         )
-        .build_instrument(ref_date(), Level::Mid, None)
-        .unwrap();
+        .build_instrument(ref_date(), Level::Mid, None)?;
 
         assert!(matches!(
             call,
-            CalibrationInstrumentType::FxCall(option)
+            CalibrationInstrumentType::FXCall(option)
                 if option.strike() == Strike::Absolute(1.10)
         ));
         assert!(matches!(
             put,
-            CalibrationInstrumentType::FxPut(option)
+            CalibrationInstrumentType::FXPut(option)
                 if option.strike() == Strike::Relative(0.05)
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_swaption() {
-        let details: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_0.04_Black"
-            .parse()
-            .unwrap();
+    fn build_swaption() -> crate::TestResult {
+        let details: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_0.04_Black".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.33));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
-        assert!(matches!(
-            inst,
-            CalibrationInstrumentType::EuropeanSwaption(_)
-        ));
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
+        let CalibrationInstrumentType::EuropeanSwaption(option) = inst else {
+            panic!("expected a European swaption");
+        };
+        assert!(matches!(option.underlying_type(), SwaptionType::Payer));
+        assert!((option.strike() - 0.04).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
-    fn build_cap_floor() {
-        let details: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_0.03_Black".parse().unwrap();
+    fn build_cap_floor() -> crate::TestResult {
+        let details: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_0.03_Black".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.005));
-        let inst = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
-        assert!(matches!(inst, CalibrationInstrumentType::CapFloor(_)));
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
+        let CalibrationInstrumentType::CapFloor(cap) = inst else {
+            panic!("expected a cap");
+        };
+        assert!(matches!(cap.payoff_type(), CapFloorType::Cap));
+        assert_eq!(cap.strike(), Strike::Absolute(0.03));
+        Ok(())
     }
 
     #[test]
-    fn vol_quote_builds_caplet_floorlet() {
+    fn vol_quote_builds_caplet_floorlet() -> crate::TestResult {
         let details: QuoteDetails =
-            "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black"
-                .parse()
-                .unwrap();
+            "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black".parse()?;
         let quote = Quote::new(details, QuoteLevels::with_mid(0.33));
-        let result = quote.build_instrument(ref_date(), Level::Mid, None);
-        assert!(result.is_ok());
-        let inst = result.unwrap();
+        let inst = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(inst, CalibrationInstrumentType::CapletFloorlet(_)));
-    }
-
-    // -- frequency parsing --------------------------------------------------
-
-    #[test]
-    fn parse_ois_with_frequencies() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y_Semiannual_Quarterly".parse().unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::OIS);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.receive_leg_frequency(), Some(Frequency::Quarterly));
+        Ok(())
     }
 
     #[test]
-    fn parse_ois_with_single_frequency() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y_Annual".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Annual));
-        assert_eq!(det.receive_leg_frequency(), None);
-    }
-
-    #[test]
-    fn parse_ois_without_frequency_still_works() {
-        let det: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-        assert_eq!(det.receive_leg_frequency(), None);
-    }
-
-    #[test]
-    fn parse_regular_swap_quote_fields() {
+    fn parse_regular_swap_quote_fields() -> crate::TestResult {
         for (identifier, fixed, floating) in [
             ("Swap_USD_TermSOFR3m_5Y", None, None),
             (
@@ -3302,13 +3343,12 @@ mod tests {
                 Some(Frequency::Quarterly),
             ),
         ] {
-            let details: QuoteDetails = identifier.parse().unwrap();
+            let details: QuoteDetails = identifier.parse()?;
             assert_eq!(*details.instrument(), QuoteInstrument::Swap);
             assert_eq!(details.pay_leg_frequency(), fixed);
             assert_eq!(details.receive_leg_frequency(), floating);
             assert!(details.ois_conventions().is_err());
-            let restored: QuoteDetails =
-                serde_json::from_value(serde_json::to_value(&details).unwrap()).unwrap();
+            let restored: QuoteDetails = serde_json::from_value(serde_json::to_value(&details)?)?;
             assert_eq!(*restored.instrument(), QuoteInstrument::Swap);
         }
         for identifier in [
@@ -3319,10 +3359,11 @@ mod tests {
         ] {
             assert!(identifier.parse::<QuoteDetails>().is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn regular_swap_settlement_days_parse_and_round_trip() -> Result<()> {
+    fn regular_swap_settlement_days_parse_and_round_trip() -> crate::TestResult {
         for (identifier, expected) in [
             ("Swap_EUR_EURIBOR6m_5Y", None),
             ("Swap_EUR_EURIBOR6m_5Y___", None),
@@ -3332,12 +3373,12 @@ mod tests {
         ] {
             let details: QuoteDetails = identifier.parse()?;
             assert_eq!(details.settlement_days(), expected);
-            let serialized = serde_json::to_value(&details).unwrap();
+            let serialized = serde_json::to_value(&details)?;
             assert_eq!(
                 serialized.get("settlement_days").is_some(),
                 expected.is_some()
             );
-            let restored: QuoteDetails = serde_json::from_value(serialized).unwrap();
+            let restored: QuoteDetails = serde_json::from_value(serialized)?;
             assert_eq!(restored.settlement_days(), expected);
             assert_eq!(restored.identifier(), identifier);
         }
@@ -3352,7 +3393,7 @@ mod tests {
     }
 
     #[test]
-    fn regular_swap_fixed_day_counter_parse_and_round_trip() -> Result<()> {
+    fn regular_swap_fixed_day_counter_parse_and_round_trip() -> crate::TestResult {
         for (identifier, expected) in [
             ("Swap_EUR_EURIBOR3m_1Y", None),
             ("Swap_EUR_EURIBOR3m_1Y____", None),
@@ -3367,12 +3408,12 @@ mod tests {
         ] {
             let details: QuoteDetails = identifier.parse()?;
             assert_eq!(details.fixed_day_counter(), expected);
-            let serialized = serde_json::to_value(&details).unwrap();
+            let serialized = serde_json::to_value(&details)?;
             assert_eq!(
                 serialized.get("fixed_day_counter").is_some(),
                 expected.is_some()
             );
-            let restored: QuoteDetails = serde_json::from_value(serialized).unwrap();
+            let restored: QuoteDetails = serde_json::from_value(serialized)?;
             assert_eq!(restored.fixed_day_counter(), expected);
             assert_eq!(restored.identifier(), identifier);
         }
@@ -3388,7 +3429,7 @@ mod tests {
     }
 
     #[test]
-    fn euribor_swap_defaults_separate_fixed_and_floating_conventions() -> Result<()> {
+    fn euribor_swap_defaults_separate_fixed_and_floating_conventions() -> crate::TestResult {
         use crate::instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType};
 
         let reference = Date::new(2026, 10, 2);
@@ -3447,7 +3488,9 @@ mod tests {
                 .all(|coupon| coupon.day_counter() == DayCounter::Actual360));
             for coupon in floating {
                 coupon.set_fixing(0.03);
-                let actual_days = (coupon.accrual_end_date() - coupon.accrual_start_date()) as f64;
+                let actual_days = f64::from(i32::try_from(
+                    coupon.accrual_end_date() - coupon.accrual_start_date(),
+                )?);
                 let normalized_amount = coupon.amount()? / fixed[0].notional();
                 assert!((normalized_amount - 0.03 * actual_days / 360.0).abs() < 1e-14);
             }
@@ -3455,105 +3498,86 @@ mod tests {
         Ok(())
     }
 
+    fn assert_swap_coupon_terms(
+        identifier: &str,
+        swap: &Swap<f64>,
+        (fixed_count, fixed_basis): (usize, DayCounter),
+        (floating_count, floating_basis): (usize, DayCounter),
+    ) -> Result<()> {
+        let fixed_coupons = swap
+            .fixed_leg()
+            .cashflows()
+            .iter()
+            .filter(|cashflow| matches!(cashflow, CashflowType::FixedRateCoupon(_)))
+            .count();
+        let floating_coupons = swap
+            .floating_leg()
+            .cashflows()
+            .iter()
+            .filter(|cashflow| matches!(cashflow, CashflowType::FloatingRateCoupon(_)))
+            .count();
+        assert_eq!(fixed_coupons, fixed_count, "fixed coupons on {identifier}");
+        assert_eq!(
+            floating_coupons, floating_count,
+            "floating coupons on {identifier}"
+        );
+        assert_leg_day_count(swap.fixed_leg(), fixed_basis)?;
+        assert_leg_day_count(swap.floating_leg(), floating_basis)
+    }
+
     #[test]
-    fn swap_defaults_follow_each_index_and_preserve_partial_overrides() -> Result<()> {
+    fn swap_defaults_follow_each_index_and_preserve_partial_overrides() -> crate::TestResult {
+        use DayCounter::{Actual360, Actual365, Thirty360};
+
         let reference = Date::new(2026, 10, 2);
-        for (identifier, fixed_count, floating_count, fixed_dc, floating_dc, start) in [
-            (
-                "Swap_JPY_TIBOR6m_1Y",
-                2,
-                2,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
-            (
-                "Swap_NOK_NIBOR6m_1Y",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
-            ),
+        let spot = Date::new(2026, 10, 6);
+        for (identifier, fixed, floating, start) in [
+            ("Swap_JPY_TIBOR6m_1Y", (2, Actual365), (2, Actual365), spot),
+            ("Swap_NOK_NIBOR6m_1Y", (1, Thirty360), (2, Actual360), spot),
             (
                 "Swap_NZD_BKBM3m_1Y",
-                2,
-                4,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (2, Actual365),
+                (4, Actual365),
                 reference,
             ),
-            (
-                "Swap_AUD_BBSW3m_1Y",
-                4,
-                4,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
-            (
-                "Swap_AUD_BBSW6m_5Y",
-                10,
-                10,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
-            ),
+            ("Swap_AUD_BBSW3m_1Y", (4, Actual365), (4, Actual365), spot),
+            ("Swap_AUD_BBSW6m_5Y", (10, Actual365), (10, Actual365), spot),
             (
                 "Swap_GBP_SONIA_1Y",
-                1,
-                1,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (1, Actual365),
+                (1, Actual365),
                 reference,
             ),
-            (
-                "Swap_USD_SOFR_1Y",
-                1,
-                1,
-                DayCounter::Actual360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
-            ),
-            // Each supplied positional field leaves every other index default intact.
+            ("Swap_USD_SOFR_1Y", (1, Actual360), (1, Actual360), spot),
+            // Override one convention at a time, keeping the other NIBOR defaults.
             (
                 "Swap_NOK_NIBOR6m_1Y_Monthly",
-                12,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (12, Thirty360),
+                (2, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y__Quarterly",
-                1,
-                4,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (1, Thirty360),
+                (4, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y____Actual365",
-                1,
-                2,
-                DayCounter::Actual365,
-                DayCounter::Actual360,
-                Date::new(2026, 10, 6),
+                (1, Actual365),
+                (2, Actual360),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y_____Actual365",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual365,
-                Date::new(2026, 10, 6),
+                (1, Thirty360),
+                (2, Actual365),
+                spot,
             ),
             (
                 "Swap_NOK_NIBOR6m_1Y___0",
-                1,
-                2,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
+                (1, Thirty360),
+                (2, Actual360),
                 reference,
             ),
         ] {
@@ -3562,91 +3586,48 @@ mod tests {
             else {
                 panic!("expected swap for {identifier}");
             };
-            assert_eq!(
-                swap.fixed_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FixedRateCoupon(_)))
-                    .count(),
-                fixed_count,
-                "{identifier}"
-            );
-            assert_eq!(
-                swap.floating_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FloatingRateCoupon(_)))
-                    .count(),
-                floating_count,
-                "{identifier}"
-            );
+            assert_swap_coupon_terms(identifier, &swap, fixed, floating)?;
             let first = swap
                 .fixed_leg()
                 .cashflows()
                 .iter()
-                .find_map(|cf| match cf {
+                .find_map(|cashflow| match cashflow {
                     CashflowType::FixedRateCoupon(coupon) => Some(coupon),
                     _ => None,
                 })
-                .expect("fixed coupon");
+                .ok_or("first fixed coupon")?;
             assert_eq!(first.accrual_start_date(), start, "{identifier}");
-            assert_leg_day_count(swap.fixed_leg(), fixed_dc)?;
-            assert_leg_day_count(swap.floating_leg(), floating_dc)?;
         }
         Ok(())
     }
 
     #[test]
     fn swaption_underlying_uses_index_swap_defaults() -> Result<()> {
-        for (identifier, fixed_count, floating_count, fixed_dc, floating_dc) in [
+        use DayCounter::{Actual360, Actual365, Thirty360};
+
+        for (identifier, fixed, floating) in [
             (
                 "Swaption_EUR_EURIBOR6m_1Y_2Y_ATM_Black",
-                2,
-                4,
-                DayCounter::Thirty360,
-                DayCounter::Actual360,
+                (2, Thirty360),
+                (4, Actual360),
             ),
             (
                 "Swaption_JPY_TIBOR3m_1Y_2Y_ATM_Black",
-                4,
-                8,
-                DayCounter::Actual365,
-                DayCounter::Actual365,
+                (4, Actual365),
+                (8, Actual365),
             ),
             (
                 "Swaption_NOK_NIBOR6m_1Y_2Y__Quarterly_ATM_Black__Actual365",
-                2,
-                8,
-                DayCounter::Thirty360,
-                DayCounter::Actual365,
+                (2, Thirty360),
+                (8, Actual365),
             ),
         ] {
             let CalibrationInstrumentType::EuropeanSwaption(option) =
                 day_count_quote(identifier)?.build_instrument(ref_date(), Level::Mid, None)?
             else {
-                panic!("expected swaption");
+                panic!("expected swaption for {identifier}");
             };
-            let swap = option.underlying();
-            assert_eq!(
-                swap.fixed_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FixedRateCoupon(_)))
-                    .count(),
-                fixed_count,
-                "{identifier}"
-            );
-            assert_eq!(
-                swap.floating_leg()
-                    .cashflows()
-                    .iter()
-                    .filter(|cf| matches!(cf, CashflowType::FloatingRateCoupon(_)))
-                    .count(),
-                floating_count,
-                "{identifier}"
-            );
-            assert_leg_day_count(swap.fixed_leg(), fixed_dc)?;
-            assert_leg_day_count(swap.floating_leg(), floating_dc)?;
+            assert_swap_coupon_terms(identifier, option.underlying(), fixed, floating)?;
         }
         Ok(())
     }
@@ -3784,7 +3765,7 @@ mod tests {
     }
 
     #[test]
-    fn regular_swap_settlement_overrides_and_explicit_maturity() -> Result<()> {
+    fn regular_swap_settlement_overrides_and_explicit_maturity() -> crate::TestResult {
         use crate::instruments::cashflows::cashflowtype::CashflowType;
 
         let reference = Date::new(2026, 4, 2);
@@ -3815,7 +3796,7 @@ mod tests {
                         None
                     }
                 })
-                .unwrap();
+                .ok_or("missing fixed coupon")?;
             assert_eq!(first.accrual_start_date(), expected);
             assert_eq!(swap.fixed_leg().last_payment_date(), maturity);
         }
@@ -3832,7 +3813,7 @@ mod tests {
     }
 
     #[test]
-    fn build_regular_swap_keeps_single_fixing_coupons() {
+    fn build_regular_swap_keeps_single_fixing_coupons() -> crate::TestResult {
         use crate::instruments::cashflows::cashflowtype::CashflowType;
 
         let reference = ref_date();
@@ -3841,12 +3822,12 @@ mod tests {
             ("Swap_USD_TermSOFR3m_1Y_Annual_Semiannual", 1, 2),
             ("Swap_USD_SOFR_1Y", 1, 1),
         ] {
-            let details: QuoteDetails = identifier.parse().unwrap();
+            let details: QuoteDetails = identifier.parse()?;
             let quote = Quote::new(
                 details,
                 QuoteLevels::new(Some(0.04), Some(0.03), Some(0.05)),
             );
-            let built = quote.build_instrument(reference, Level::Ask, None).unwrap();
+            let built = quote.build_instrument(reference, Level::Ask, None)?;
             let CalibrationInstrumentType::Swap(swap) = &built else {
                 panic!("expected regular swap")
             };
@@ -3881,73 +3862,72 @@ mod tests {
             assert!(floating
                 .iter()
                 .all(|coupon| coupon.overnight_conventions().is_none()));
-            assert_eq!(
-                quote.calibration_pillar_date(&built).unwrap(),
-                built.pillar_date().unwrap()
-            );
+            assert_eq!(quote.calibration_pillar_date(&built)?, built.pillar_date()?);
         }
         let mismatched = Quote::new(
-            "Swap_EUR_TermSOFR3m_1Y".parse().unwrap(),
+            "Swap_EUR_TermSOFR3m_1Y".parse()?,
             QuoteLevels::with_mid(0.04),
         );
         assert!(mismatched
             .build_instrument(reference, Level::Mid, None)
             .is_err());
         let term_ois = Quote::new(
-            "OIS_USD_TermSOFR3m_1Y".parse().unwrap(),
+            "OIS_USD_TermSOFR3m_1Y".parse()?,
             QuoteLevels::with_mid(0.04),
         );
         assert!(term_ois
             .build_instrument(reference, Level::Mid, None)
             .is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_quote_parameters_preserve_index_defaults() {
-        let default: QuoteDetails = "OIS_USD_SOFR_1Y".parse().unwrap();
-        assert_eq!(default.ois_conventions().unwrap().settlement_days(), 2);
-        assert_eq!(default.ois_conventions().unwrap().payment_lag(), 2);
-        let overridden: QuoteDetails = "OIS_USD_SOFR_1Y_Annual_Annual_0".parse().unwrap();
-        let conventions = overridden.ois_conventions().unwrap();
+    fn ois_quote_parameters_preserve_index_defaults() -> crate::TestResult {
+        let default: QuoteDetails = "OIS_USD_SOFR_1Y".parse()?;
+        assert_eq!(default.ois_conventions()?.settlement_days(), 2);
+        assert_eq!(default.ois_conventions()?.payment_lag(), 2);
+        let overridden: QuoteDetails = "OIS_USD_SOFR_1Y_Annual_Annual_0".parse()?;
+        let conventions = overridden.ois_conventions()?;
         assert_eq!(conventions.settlement_days(), 0);
         assert_eq!(conventions.payment_lag(), 2);
-        assert!(matches!(conventions.pillar(), OisPillar::LastRelevantDate));
-        let serialized = serde_json::to_string(&overridden).unwrap();
+        assert!(matches!(conventions.pillar(), OISPillar::LastRelevantDate));
+        let serialized = serde_json::to_string(&overridden)?;
         assert!(!serialized.contains("ois_conventions"));
-        let restored: QuoteDetails = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(restored.ois_conventions().unwrap().settlement_days(), 0);
-        assert_eq!(restored.ois_conventions().unwrap().payment_lag(), 2);
+        let restored: QuoteDetails = serde_json::from_str(&serialized)?;
+        assert_eq!(restored.ois_conventions()?.settlement_days(), 0);
+        assert_eq!(restored.ois_conventions()?.payment_lag(), 2);
+        Ok(())
     }
 
     #[test]
-    fn ois_quote_optional_positions_do_not_shift_when_empty() {
-        let details: QuoteDetails = "OIS_USD_SOFR_1Y___0_3".parse().unwrap();
+    fn ois_quote_optional_positions_do_not_shift_when_empty() -> crate::TestResult {
+        let details: QuoteDetails = "OIS_USD_SOFR_1Y___0_3".parse()?;
         assert_eq!(details.pay_leg_frequency(), None);
         assert_eq!(details.receive_leg_frequency(), None);
-        let conventions = details.ois_conventions().unwrap();
+        let conventions = details.ois_conventions()?;
         assert_eq!(conventions.fixed_frequency(), Frequency::Annual);
         assert_eq!(conventions.overnight_frequency(), Frequency::Annual);
         assert_eq!(conventions.settlement_days(), 0);
         assert_eq!(conventions.payment_lag(), 3);
-        let details: QuoteDetails = "OIS_USD_SOFR_1Y__Quarterly".parse().unwrap();
+        let details: QuoteDetails = "OIS_USD_SOFR_1Y__Quarterly".parse()?;
         assert_eq!(details.pay_leg_frequency(), None);
         assert_eq!(details.receive_leg_frequency(), Some(Frequency::Quarterly));
-        assert_eq!(details.ois_conventions().unwrap().payment_lag(), 2);
+        assert_eq!(details.ois_conventions()?.payment_lag(), 2);
         let excess = format!("OIS_USD_SOFR_1Y_{}", [""; 25].join("_"));
         assert!(excess.parse::<QuoteDetails>().is_err());
+        Ok(())
     }
 
     #[test]
-    fn ois_quote_parameters_parse_contract_and_observations() {
+    fn ois_quote_parameters_parse_contract_and_observations() -> crate::TestResult {
         let details: QuoteDetails = concat!(
             "OIS_USD_SOFR_5Y_Semiannual_Quarterly_1_3_Actual365",
-            "_UnitedStates(Sofr)_WeekendsOnly_UnitedStates(Sofr)_UnitedStates(Settlement)",
+            "_UnitedStates(SOFR)_WeekendsOnly_UnitedStates(SOFR)_UnitedStates(Settlement)",
             "_Following_Preceding_ModifiedFollowing_Forward_false_1M",
             "_2027-01-05_2030-01-05_Simple_2_1_true_true_CustomDate(2030-01-05)"
         )
-        .parse()
-        .unwrap();
-        let conventions = details.ois_conventions().unwrap();
+        .parse()?;
+        let conventions = details.ois_conventions()?;
         assert_eq!(conventions.settlement_days(), 1);
         assert_eq!(conventions.payment_lag(), 3);
         assert_eq!(conventions.fixed_frequency(), Frequency::Semiannual);
@@ -3968,9 +3948,15 @@ mod tests {
         assert!(conventions.overnight().observation_shift());
         assert!(conventions.overnight().compound_spread_daily());
         assert_eq!(
-            String::from(conventions.payment_calendar().unwrap().clone()),
+            String::from(
+                conventions
+                    .payment_calendar()
+                    .ok_or("missing payment calendar")?
+                    .clone()
+            ),
             "UnitedStates(Settlement)"
         );
+        Ok(())
     }
 
     #[test]
@@ -3981,7 +3967,7 @@ mod tests {
             "Annual_Annual_-1",
             "Annual_Annual_2_-1",
             "Annual_Annual_2_abc",
-            "Annual_Annual_2_2_UnitedStates(Sofr)",
+            "Annual_Annual_2_2_UnitedStates(SOFR)",
             "Annual_Annual_2_2_Actual360_UnitedStates",
             "Annual_garbage",
             "garbage",
@@ -3996,103 +3982,71 @@ mod tests {
     }
 
     #[test]
-    fn ois_quote_parameters_follow_the_identifier_separator() {
+    fn ois_quote_parameters_follow_the_identifier_separator() -> crate::TestResult {
         let identifier = "OIS|USD|SOFR|1Y|Annual|Annual|0|3";
-        let details = QuoteDetails::parse(identifier, '|').unwrap();
+        let details = QuoteDetails::parse(identifier, '|')?;
         assert_eq!(details.identifier(), identifier);
-        assert_eq!(details.ois_conventions().unwrap().settlement_days(), 0);
-        assert_eq!(details.ois_conventions().unwrap().payment_lag(), 3);
-        let serialized = serde_json::to_value(&details).unwrap();
-        let restored: QuoteDetails = serde_json::from_value(serialized.clone()).unwrap();
-        assert_eq!(restored.ois_conventions().unwrap().payment_lag(), 3);
+        assert_eq!(details.ois_conventions()?.settlement_days(), 0);
+        assert_eq!(details.ois_conventions()?.payment_lag(), 3);
+        let serialized = serde_json::to_value(&details)?;
+        let restored: QuoteDetails = serde_json::from_value(serialized.clone())?;
+        assert_eq!(restored.ois_conventions()?.payment_lag(), 3);
         let quote = Quote::new(restored, QuoteLevels::with_mid(0.04));
-        let built = quote
-            .build_instrument(ref_date(), Level::Mid, None)
-            .unwrap();
+        let built = quote.build_instrument(ref_date(), Level::Mid, None)?;
         assert!(matches!(built, CalibrationInstrumentType::OIS(_)));
         let mut conflicting = serialized;
         conflicting["ois_conventions"] = serde_json::json!({"payment_lag": 0});
         assert!(serde_json::from_value::<QuoteDetails>(conflicting).is_err());
+        Ok(())
     }
 
     #[test]
-    fn parse_basis_swap_with_frequencies() {
-        let det: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y_Quarterly_Monthly"
-            .parse()
-            .unwrap();
+    fn parse_basis_swap_with_frequencies() -> crate::TestResult {
+        let det: QuoteDetails = "BasisSwap_USD_SOFR_TermSOFR3m_1Y_Quarterly_Monthly".parse()?;
         assert_eq!(*det.instrument(), QuoteInstrument::BasisSwap);
         assert_eq!(det.pay_leg_frequency(), Some(Frequency::Quarterly));
         assert_eq!(det.receive_leg_frequency(), Some(Frequency::Monthly));
+        Ok(())
     }
 
     #[test]
-    fn parse_fix_float_xccy_with_frequencies() {
-        let det: QuoteDetails = "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y_Semiannual_Quarterly"
-            .parse()
-            .unwrap();
+    fn parse_fix_float_xccy_with_frequencies() -> crate::TestResult {
+        let det: QuoteDetails =
+            "FixFloatCrossCurrencySwap_USD_ICP_CLP_1Y_Semiannual_Quarterly".parse()?;
         assert_eq!(
             *det.instrument(),
             QuoteInstrument::FixFloatCrossCurrencySwap
         );
         assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
         assert_eq!(det.receive_leg_frequency(), Some(Frequency::Quarterly));
+        Ok(())
     }
 
     #[test]
-    fn parse_float_float_xccy_with_frequencies() {
+    fn parse_float_float_xccy_with_frequencies() -> crate::TestResult {
         let det: QuoteDetails =
-            "FloatFloatCrossCurrencySwap_CLP_ICP_SOFR_USD_1Y_Quarterly_Quarterly"
-                .parse()
-                .unwrap();
+            "FloatFloatCrossCurrencySwap_CLP_ICP_SOFR_USD_1Y_Quarterly_Quarterly".parse()?;
         assert_eq!(
             *det.instrument(),
             QuoteInstrument::FloatFloatCrossCurrencySwap
         );
         assert_eq!(det.pay_leg_frequency(), Some(Frequency::Quarterly));
         assert_eq!(det.receive_leg_frequency(), Some(Frequency::Quarterly));
+        Ok(())
     }
 
-    #[test]
-    fn parse_swaption_with_frequencies() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Semiannual_Semiannual_Absolute_0.04_Black"
-            .parse()
-            .unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::EuropeanSwaption);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.receive_leg_frequency(), Some(Frequency::Semiannual));
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.04)));
-    }
-
-    #[test]
-    fn parse_swaption_without_frequencies_still_works() {
-        let det: QuoteDetails = "Swaption_USD_SOFR_3M_2Y_Absolute_Black".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-        assert_eq!(det.receive_leg_frequency(), None);
-    }
-
-    #[test]
-    fn parse_cap_floor_with_frequency() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Quarterly_Absolute_0.03_Black"
-            .parse()
-            .unwrap();
-        assert_eq!(*det.instrument(), QuoteInstrument::CapFloor);
-        assert_eq!(det.pay_leg_frequency(), Some(Frequency::Quarterly));
-        assert_eq!(det.strike(), Some(Strike::Absolute(0.03)));
-    }
-
-    #[test]
-    fn parse_cap_floor_without_frequency_still_works() {
-        let det: QuoteDetails = "CapFloor_USD_SOFR_1Y_Absolute_Black".parse().unwrap();
-        assert_eq!(det.pay_leg_frequency(), None);
-    }
     fn day_count_quote(identifier: &str) -> Result<Quote> {
         Ok(Quote::new(identifier.parse()?, QuoteLevels::with_mid(0.03)))
     }
 
     fn day_count_single_curve(identifier: &str, value: f64) -> Result<DiscountCurveElement> {
         let details: QuoteDetails = identifier.parse()?;
-        let index = details.market_index().cloned().unwrap();
-        let currency = details.currency().unwrap();
+        let index = details.market_index().cloned().ok_or_else(|| {
+            crate::utils::errors::QSError::NotFoundErr("missing market index".into())
+        })?;
+        let currency = details
+            .currency()
+            .ok_or_else(|| crate::utils::errors::QSError::NotFoundErr("missing currency".into()))?;
         let mut store = QuoteStore::new(Date::new(2026, 10, 2));
         store.add_quote(Quote::new(details, QuoteLevels::with_mid(value)));
         let configuration = CurveConfiguration::new(
@@ -4102,17 +4056,19 @@ mod tests {
             true,
             vec![identifier.into()],
         );
-        Ok(MultiCurveBootstrapper::new(
+        MultiCurveBootstrapper::new(
             vec![configuration],
             BootstrapDiscountPolicy::new(index.clone(), currency),
         )
         .bootstrap(&store, Level::Mid)?
         .remove(&index)
-        .unwrap())
+        .ok_or_else(|| {
+            crate::utils::errors::QSError::NotFoundErr("missing bootstrapped curve".into())
+        })
     }
 
     #[test]
-    fn positional_day_counts_parse_and_round_trip_across_products() -> Result<()> {
+    fn positional_day_counts_parse_and_round_trip_across_products() -> crate::TestResult {
         for (identifier, field) in [
             ("FixedRateDeposit_USD_SOFR_6M_Actual365", "day_counter"),
             (
@@ -4158,15 +4114,15 @@ mod tests {
             ("ZeroRate_USD_SOFR_1Y___Actual365", "day_counter"),
         ] {
             let details: QuoteDetails = identifier.parse()?;
-            let json = serde_json::to_value(&details).unwrap();
+            let json = serde_json::to_value(&details)?;
             let conventions = if details.instrument() == &QuoteInstrument::OIS {
-                serde_json::to_value(details.ois_conventions()?).unwrap()
+                serde_json::to_value(details.ois_conventions()?)?
             } else {
                 json.clone()
             };
             assert_eq!(conventions[field], "Actual365", "{identifier}");
-            let restored: QuoteDetails = serde_json::from_value(json.clone()).unwrap();
-            assert_eq!(serde_json::to_value(restored).unwrap(), json);
+            let restored: QuoteDetails = serde_json::from_value(json.clone())?;
+            assert_eq!(serde_json::to_value(restored)?, json);
             assert_eq!(details.identifier(), identifier);
         }
         let custom = QuoteDetails::parse("Swap|USD|TermSOFR3m|1Y||||actual365", '|')?;
@@ -4203,8 +4159,12 @@ mod tests {
                     let accrual =
                         dc.year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
                     assert!(
-                        (coupon.amount()? / coupon.notional() - coupon.rate().rate() * accrual)
-                            .abs()
+                        f64::mul_add(
+                            coupon.rate().rate(),
+                            -accrual,
+                            coupon.amount()? / coupon.notional()
+                        )
+                        .abs()
                             < 1e-14
                     );
                 }
@@ -4215,8 +4175,12 @@ mod tests {
                     let accrual =
                         dc.year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
                     assert!(
-                        (coupon.amount()? / coupon.notional() - (0.03 + coupon.spread()) * accrual)
-                            .abs()
+                        f64::mul_add(
+                            0.03 + coupon.spread(),
+                            -accrual,
+                            coupon.amount()? / coupon.notional()
+                        )
+                        .abs()
                             < 1e-14
                     );
                 }
@@ -4263,7 +4227,7 @@ mod tests {
     }
 
     #[test]
-    fn single_leg_and_option_quotes_retain_accrual_day_counts() -> Result<()> {
+    fn single_leg_and_option_quotes_retain_accrual_day_counts() -> crate::TestResult {
         let reference = Date::new(2026, 10, 2);
         for identifier in [
             "FixedRateDeposit_USD_SOFR_6M_Actual365",
@@ -4274,10 +4238,13 @@ mod tests {
         ] {
             match day_count_quote(identifier)?.build_instrument(reference, Level::Mid, None)? {
                 CalibrationInstrumentType::FixedRateDeposit(deposit) => {
-                    assert_eq!(deposit.rate().unwrap().day_counter(), DayCounter::Actual365)
+                    assert_eq!(
+                        deposit.rate().ok_or("missing rate")?.day_counter(),
+                        DayCounter::Actual365
+                    );
                 }
                 CalibrationInstrumentType::FixedRateBond(bond, _) => {
-                    assert_leg_day_count(bond.leg(), DayCounter::Actual365)?
+                    assert_leg_day_count(bond.leg(), DayCounter::Actual365)?;
                 }
                 CalibrationInstrumentType::RateFutures(future) => assert_eq!(
                     future.rate_definition().day_counter(),
@@ -4288,7 +4255,7 @@ mod tests {
                     .iter()
                     .all(|caplet| caplet.day_counter() == Some(DayCounter::Actual365))),
                 CalibrationInstrumentType::CapletFloorlet(caplet) => {
-                    assert_eq!(caplet.day_counter(), Some(DayCounter::Actual365))
+                    assert_eq!(caplet.day_counter(), Some(DayCounter::Actual365));
                 }
                 _ => panic!("unexpected quote product {identifier}"),
             }
@@ -4305,7 +4272,7 @@ mod tests {
             (
                 "FixedRateDeposit_USD_SOFR_6M_Actual365",
                 0.03,
-                1.0 / (1.0 + 0.03 * accrual),
+                1.0 / 0.03f64.mul_add(accrual, 1.0),
             ),
             (
                 "FixedRateBond_USD_SOFR_6M_Annual_0_AnchorYield_Thirty360_Actual365",
@@ -4345,7 +4312,7 @@ mod case_insensitive_tests {
     use super::*;
 
     #[test]
-    fn products_and_typed_fields_accept_lower_upper_and_mixed_case() {
+    fn products_and_typed_fields_accept_lower_upper_and_mixed_case() -> crate::TestResult {
         for identifier in [
             "OIS_USD_SOFR_1Y_Annual_Annual_2_0_Actual360_TARGET_TARGET_TARGET_TARGET_ModifiedFollowing_ModifiedFollowing_ModifiedFollowing_Backward_FALSE_0D",
             "Swap_USD_SOFR_5Y_Annual_Quarterly",
@@ -4371,12 +4338,13 @@ mod case_insensitive_tests {
                 assert_eq!(parsed.instrument(), canonical.instrument());
             }
         }
-        let custom = QuoteDetails::parse("oIs|uSd|sOfR|1y|aNnUaL", '|').unwrap();
-        custom.ois_conventions().unwrap();
-        let equity: QuoteDetails = "equitycall_usd_MyTicker_1y_absolute_10".parse().unwrap();
+        let custom = QuoteDetails::parse("oIs|uSd|sOfR|1y|aNnUaL", '|')?;
+        custom.ois_conventions()?;
+        let equity: QuoteDetails = "equitycall_usd_MyTicker_1y_absolute_10".parse()?;
         assert_eq!(
             equity.market_index(),
             Some(MarketIndex::Equity("MyTicker".into())).as_ref()
         );
+        Ok(())
     }
 }

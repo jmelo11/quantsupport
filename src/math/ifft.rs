@@ -1,22 +1,24 @@
 //! Inverse Fast Fourier Transform (with 1/N normalisation).
 //!
-//! Operates **in-place** on slices of [`Complex<T>`](num_complex::Complex) whose length
-//! is a power of two; empty and singleton slices are accepted as no-ops.
+//! The inverse transform recovers the original samples from their Fourier
+//! coefficients and divides each result by the sample count. It updates the
+//! [complex numbers](crate::math::fft::Complex) in place. The number of samples
+//! must be a power of two. Empty and single-element slices remain unchanged.
 //!
 //! # Example
 //! ```
-//! use quantsupport::math::fft::{fft, Complex};
+//! use quantsupport::math::fft::Complex;
 //! use quantsupport::math::ifft::ifft;
 //!
-//! let mut data: Vec<Complex<f64>> = (0..4)
-//!     .map(|i| Complex::new(i as f64, 0.0))
-//!     .collect();
-//! let original = data.clone();
-//! fft(&mut data).unwrap();
-//! ifft(&mut data).unwrap();
-//! for (a, b) in data.iter().zip(&original) {
-//!     assert!((a.re - b.re).abs() < 1e-12);
+//! // Only the zero-frequency coefficient is nonzero, so the signal is constant.
+//! let mut samples = [Complex::new(0.0, 0.0); 4];
+//! samples[0] = Complex::new(8.0, 0.0);
+//! ifft(&mut samples)?;
+//! for sample in samples {
+//!     assert!((sample.re() - 2.0_f64).abs() < 1e-12);
+//!     assert!(sample.im().abs() < 1e-12);
 //! }
+//! # Ok::<(), quantsupport::prelude::QSError>(())
 //! ```
 
 use crate::ad::scalar::Scalar;
@@ -62,44 +64,27 @@ mod tests {
     use super::*;
     use crate::math::fft::fft;
 
-    const EPS: f64 = 1e-10;
-
-    fn approx(a: f64, b: f64) -> bool {
-        (a - b).abs() < EPS
-    }
-
-    // FFT then IFFT recovers the original.
     #[test]
-    fn roundtrip() {
-        let original: Vec<Complex<f64>> = (0..8).map(|i| Complex::new(i as f64, 0.0)).collect();
-        let mut data = original.clone();
-        fft(&mut data).expect("fft");
-        ifft(&mut data).expect("ifft");
-        for (a, b) in data.iter().zip(&original) {
-            assert!(approx(a.re, b.re));
-            assert!(approx(a.im, b.im));
+    fn inverse_transform_recovers_real_and_complex_samples() -> Result<()> {
+        for (length, imaginary_scale) in [(8, 0.0), (4, 0.5)] {
+            let original: Vec<_> = (0..length)
+                .map(f64::from)
+                .map(|sample| Complex::new(sample, sample * imaginary_scale))
+                .collect();
+            let mut recovered = original.clone();
+            fft(&mut recovered)?;
+            ifft(&mut recovered)?;
+            for (actual, expected) in recovered.iter().zip(&original) {
+                assert!((actual.re() - expected.re()).abs() < 1e-10);
+                assert!((actual.im() - expected.im()).abs() < 1e-10);
+            }
         }
+        Ok(())
     }
 
-    // Round-trip with complex input.
     #[test]
-    fn roundtrip_complex() {
-        let original: Vec<Complex<f64>> = (0..4)
-            .map(|i| Complex::new(i as f64, (i as f64) * 0.5))
-            .collect();
-        let mut data = original.clone();
-        fft(&mut data).expect("fft");
-        ifft(&mut data).expect("ifft");
-        for (a, b) in data.iter().zip(&original) {
-            assert!(approx(a.re, b.re));
-            assert!(approx(a.im, b.im));
-        }
-    }
-
-    // Non-power-of-two should error.
-    #[test]
-    fn non_power_of_two() {
-        let mut data: Vec<Complex<f64>> = vec![Complex::new(0.0, 0.0); 6];
-        assert!(ifft(&mut data).is_err());
+    fn inverse_transform_rejects_six_samples() {
+        let mut data = [Complex::new(0.0, 0.0); 6];
+        assert!(matches!(ifft(&mut data), Err(QSError::InvalidValueErr(_))));
     }
 }

@@ -1,27 +1,26 @@
 use crate::{core::instrument::Instrument, time::date::Date};
 
-/// A [`Side`] representing the direction of the cashflows.
+/// Direction of a position or cashflow leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
-    /// Paying or shorting a position.
-    PayShort,
-    /// Receive or being long a position.
+    /// Short position or paying leg.
+    ShortPay,
+    /// Long position or receiving leg.
     LongReceive,
 }
 
 impl Side {
-    /// Returns the sign associated with the side: `LongReceive` (incoming cashflows) is positive,
-    /// `PayShort` (outgoing cashflows) is negative.
+    /// Returns +1 for a long position or receiving leg and −1 for a short position or paying leg.
     #[must_use]
     pub const fn sign(&self) -> f64 {
         match self {
-            Self::PayShort => -1.0,
+            Self::ShortPay => -1.0,
             Self::LongReceive => 1.0,
         }
     }
 }
 
-/// A [`Trade<I>`] represent a position taken on a particular instrument.
+/// A position in a particular instrument.
 pub trait Trade<I: Instrument>: Send + Sync {
     /// Returns the associated instrument of the trade.
     fn instrument(&self) -> &I;

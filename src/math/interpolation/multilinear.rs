@@ -1,62 +1,83 @@
 use super::{bilinear::BilinearValue, extrapolation::ExtrapolationPolicy};
 
-// The outer axes select slices; each slice owns its inner coordinates. This
-// gives ordinary multilinear interpolation on rectangular grids and supports
-// different strike sets at each expiry/tenor without inventing missing nodes.
-/// Interpolates a multidimensional grid, returning no value for invalid or incomplete inputs.
-pub fn interpolate<T: BilinearValue, const N: usize>(
-    query: [f64; N],
-    mut points: Vec<([f64; N], T)>,
-    extrapolation: ExtrapolationPolicy,
-) -> Option<T> {
-    if query.iter().any(|coordinate| !coordinate.is_finite())
-        || points.is_empty()
-        || points.iter().any(|(coordinates, value)| {
-            coordinates.iter().any(|coordinate| !coordinate.is_finite())
-                || !value.value().is_finite()
-        })
-    {
-        return None;
-    }
+/// Sorted, validated coordinates with a caller-defined key at each node.
+/// Volatility grids store market keys here, never a copy of an active AD value.
+#[derive(Clone)]
+pub struct PreparedGrid<Key, const N: usize> {
+    nodes: Vec<([f64; N], Key)>,
+}
 
-    // Signed zero denotes the same interpolation coordinate.
-    for (coordinates, _) in &mut points {
-        for coordinate in coordinates {
-            if *coordinate == 0.0 {
-                *coordinate = 0.0;
+impl<Key, const N: usize> PreparedGrid<Key, N> {
+    /// Validates and sorts the grid once, retaining distinct inner axes per slice.
+    pub fn new(mut nodes: Vec<([f64; N], Key)>) -> Option<Self> {
+        if nodes.is_empty() {
+            return None;
+        }
+        // Signed zero denotes the same interpolation coordinate.
+        for (coordinates, _) in &mut nodes {
+            for coordinate in coordinates {
+                if !coordinate.is_finite() {
+                    return None;
+                }
+                if *coordinate == 0.0 {
+                    *coordinate = 0.0;
+                }
             }
         }
-    }
-    points.sort_by(|(left, _), (right, _)| {
-        left.iter()
-            .zip(right)
-            .map(|(a, b)| a.total_cmp(b))
-            .find(|ordering| !ordering.is_eq())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    if points.windows(2).any(|pair| {
-        pair[0]
-            .0
-            .iter()
-            .zip(&pair[1].0)
-            .all(|(left, right)| left.total_cmp(right).is_eq())
-    }) {
-        return None;
+        let compare = |left: &[f64; N], right: &[f64; N]| {
+            left.iter()
+                .zip(right)
+                .map(|(left_axis, right_axis)| left_axis.total_cmp(right_axis))
+                .find(|ordering| !ordering.is_eq())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        };
+        nodes.sort_by(|(left, _), (right, _)| compare(left, right));
+        if nodes
+            .windows(2)
+            .any(|pair| compare(&pair[0].0, &pair[1].0).is_eq())
+        {
+            return None;
+        }
+        Some(Self { nodes })
     }
 
-    interpolate_slice(&query, &points, 0, extrapolation)
+    /// Reads only the relevant corners from the current valuation's values.
+    pub fn interpolate<T: BilinearValue>(
+        &self,
+        query: [f64; N],
+        extrapolation: ExtrapolationPolicy,
+        lookup: impl Fn(&Key) -> Option<T>,
+    ) -> Option<T> {
+        if query.iter().any(|coordinate| !coordinate.is_finite()) {
+            return None;
+        }
+        interpolate_slice(&query, &self.nodes, 0, extrapolation, &lookup)
+    }
+}
+
+/// One-shot interpolation for callers supplying values alongside their coordinates.
+pub fn interpolate<T: BilinearValue, const N: usize>(
+    query: [f64; N],
+    points: Vec<([f64; N], T)>,
+    extrapolation: ExtrapolationPolicy,
+) -> Option<T> {
+    if points.iter().any(|(_, value)| !value.value().is_finite()) {
+        return None;
+    }
+    PreparedGrid::new(points)?.interpolate(query, extrapolation, |&value| Some(value))
 }
 
 /// Recursively interpolates one grid axis using the configured extrapolation policy.
-fn interpolate_slice<T: BilinearValue, const N: usize>(
+fn interpolate_slice<T: BilinearValue, Key, const N: usize>(
     query: &[f64; N],
-    points: &[([f64; N], T)],
+    points: &[([f64; N], Key)],
     axis: usize,
     extrapolation: ExtrapolationPolicy,
+    lookup: &impl Fn(&Key) -> Option<T>,
 ) -> Option<T> {
-    let &(first_coordinates, first_value) = points.first()?;
+    let (first_coordinates, first_key) = points.first()?;
     if axis == N {
-        return Some(first_value);
+        return lookup(first_key);
     }
 
     let coordinate = query[axis];
@@ -69,13 +90,14 @@ fn interpolate_slice<T: BilinearValue, const N: usize>(
         let boundary = if coordinate < first { first } else { last };
         let start = points.partition_point(|(coordinates, _)| coordinates[axis] < boundary);
         let end = points.partition_point(|(coordinates, _)| coordinates[axis] <= boundary);
-        return interpolate_slice(query, &points[start..end], axis + 1, extrapolation);
+        return interpolate_slice(query, &points[start..end], axis + 1, extrapolation, lookup);
     }
 
     let end = points.partition_point(|(coordinates, _)| coordinates[axis] <= coordinate);
     let lower = points.get(end.checked_sub(1)?)?.0[axis];
     let start = points.partition_point(|(coordinates, _)| coordinates[axis] < lower);
-    let lower_value = interpolate_slice(query, &points[start..end], axis + 1, extrapolation)?;
+    let lower_value =
+        interpolate_slice(query, &points[start..end], axis + 1, extrapolation, lookup)?;
 
     // Exact nodes and boundaries use only their own slice. Neighboring sparse
     // slices need not contain the queried inner coordinates.
@@ -88,7 +110,13 @@ fn interpolate_slice<T: BilinearValue, const N: usize>(
 
     let upper = points.get(end)?.0[axis];
     let upper_end = points.partition_point(|(coordinates, _)| coordinates[axis] <= upper);
-    let upper_value = interpolate_slice(query, &points[end..upper_end], axis + 1, extrapolation)?;
+    let upper_value = interpolate_slice(
+        query,
+        &points[end..upper_end],
+        axis + 1,
+        extrapolation,
+        lookup,
+    )?;
     Some(T::lerp(
         lower_value,
         upper_value,

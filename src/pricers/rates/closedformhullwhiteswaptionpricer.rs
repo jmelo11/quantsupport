@@ -6,7 +6,7 @@ use crate::{
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FxRequest,
+            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
         },
         pricer::Pricer,
@@ -31,7 +31,7 @@ use crate::{
     utils::errors::{QSError, Result},
     volatility::modelcalibration::CalibrationSource,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Prices European payer and receiver swaptions in the one-factor Hull-White model.
 ///
@@ -41,27 +41,33 @@ use std::collections::HashSet;
 /// per square-root year. Volatility can be supplied directly or resolved by
 /// the shared Hull-White calibration from a surface or cube.
 ///
-/// Curve inputs remain on the AD capture throughout the decomposition, including
-/// the implicit critical-rate solve, so [`Request::Sensitivities`] returns
-/// sensitivities to the requested curve and calibration volatility pillars.
+/// The model measures time to option expiry and each underlying payment
+/// from the projection curve's reference date. It uses the calibration curve's
+/// day count when available, otherwise the projection curve's day count,
+/// falling back to the index convention. Each fixed coupon uses its own
+/// day count to calculate its accrual fraction.
+///
+/// [`Request::Sensitivities`] includes curve risk through the critical-rate
+/// solve and, for calibrated volatility, exposure to the calibration quotes.
 ///
 /// When a [`DiscountPolicy`] selects a curve different from the swap's forward
-/// curve, each bond-option component receives the same deterministic
-/// payment-date discount-factor ratio adjustment used by the Hull-White cap
-/// and caplet pricers.
+/// curve, the ratio of projected to collateralized gross forward rates is
+/// deterministic for each floating coupon. Both legs enter the exercise
+/// condition. The model assumes a single exercise boundary and floating
+/// payments at the end of each accrual period. The floating index must
+/// quote simple interest.
 pub struct ClosedFormHullWhiteSwaptionPricer {
     alpha: f64,
     parameter_source: GaussianRateParameterSource,
     discount_policy: Option<Box<dyn DiscountPolicy>>,
 }
 
-/// One fixed-leg payment used by the Jamshidian decomposition.
+/// Net weight and bond price at one payment date, in units of the start bond.
 struct JamshidianTerm {
-    payment_date: Date,
-    coefficient: f64,
+    coefficient: Recorded,
     b: f64,
     affine_a: Recorded,
-    forward_df: Recorded,
+    bond_df: Recorded,
 }
 
 impl ClosedFormHullWhiteSwaptionPricer {
@@ -126,28 +132,80 @@ impl ClosedFormHullWhiteSwaptionPricer {
 
     /// Computes `B(t,T) = (1 - exp(-alpha * (T-t))) / alpha`.
     fn b(&self, option_time: f64, bond_time: f64) -> f64 {
-        (1.0 - (-self.alpha * (bond_time - option_time)).exp()) / self.alpha
+        -(-self.alpha * (bond_time - option_time)).exp_m1() / self.alpha
     }
 
-    /// AD-enabled `A(t,T)` for `P(t,T|r) = A(t,T) * exp(-B(t,T) * r)`.
-    fn affine_a(
-        &self,
-        option_time: f64,
-        bond_time: f64,
-        state_variance: Recorded,
-        curve: &dyn InterestRatesTermStructure<Recorded>,
-    ) -> Result<Recorded> {
-        let b = self.b(option_time, bond_time);
-        let option_df = curve.discount_factor_from_time(option_time)?;
-        let bond_df = curve.discount_factor_from_time(bond_time)?;
+    /// Express the receiver swap as a portfolio of discount bonds. For a
+    /// floating period (S,T), the payer receives basis * P(S) - P(T), where
+    /// basis is the ratio of today's projected and discount growth factors.
+    /// On a single curve consecutive floating payments cancel at shared dates.
+    fn receiver_weights(
+        trade: &EuropeanSwaptionTrade<Recorded>,
+        projection: &dyn InterestRatesTermStructure<Recorded>,
+        discount: &dyn InterestRatesTermStructure<Recorded>,
+        single_curve: bool,
+    ) -> Result<BTreeMap<Date, Recorded>> {
+        let swaption = trade.instrument();
+        let mut weights = BTreeMap::new();
+        for cashflow in swaption.underlying().fixed_leg().cashflows() {
+            let CashflowType::FixedRateCoupon(coupon) = cashflow else {
+                continue;
+            };
+            if coupon.payment_date() <= swaption.expiry_date() {
+                return Err(QSError::InvalidValueErr(
+                    "Swaption fixed-leg payments must follow expiry".into(),
+                ));
+            }
+            let accrual = coupon
+                .rate()
+                .day_counter()
+                .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
+            *weights
+                .entry(coupon.payment_date())
+                .or_insert_with(Recorded::zero) += Recorded::new(accrual * swaption.strike());
+        }
+        if weights.is_empty() {
+            return Err(QSError::InvalidValueErr(
+                "Swaption underlying fixed leg has no coupons".into(),
+            ));
+        }
 
-        let h = 1.0 / 365.0;
-        let option_df_plus = curve.discount_factor_from_time(option_time + h)?;
-        let forward_at_option: Recorded = -(option_df_plus / option_df).ln() / h;
-        let variance_adjustment: Recorded = state_variance * (0.5 * b * b);
-        let log_a: Recorded =
-            (bond_df / option_df).ln() + forward_at_option * b - variance_adjustment;
-        Ok(log_a.exp())
+        let index_day_counter = swaption
+            .market_index()
+            .rate_index_details()?
+            .rate_definition()
+            .day_counter();
+        for cashflow in swaption.underlying().floating_leg().cashflows() {
+            let CashflowType::FloatingRateCoupon(coupon) = cashflow else {
+                continue;
+            };
+            let start = coupon.accrual_start_date();
+            let end = coupon.accrual_end_date();
+            let index_accrual = index_day_counter.year_fraction(start, end);
+            if start < swaption.expiry_date()
+                || index_accrual <= 0.0
+                || coupon.payment_date() != end
+            {
+                return Err(QSError::InvalidValueErr(
+                    "Swaption floating periods must start on or after expiry and pay at accrual end".into(),
+                ));
+            }
+            let basis = if single_curve {
+                Recorded::new(1.0)
+            } else {
+                let projected_growth =
+                    projection.discount_factor(start)? / projection.discount_factor(end)?;
+                let discount_growth =
+                    discount.discount_factor(start)? / discount.discount_factor(end)?;
+                projected_growth / discount_growth
+            };
+            let accrual = coupon.day_counter().year_fraction(start, end);
+            let scale = accrual / index_accrual;
+            *weights.entry(start).or_insert_with(Recorded::zero) -= basis * scale;
+            *weights.entry(end).or_insert_with(Recorded::zero) +=
+                Recorded::new(scale) - coupon.spread() * accrual;
+        }
+        Ok(weights)
     }
 
     /// Solves the Jamshidian exercise rate by bracketing and bisection.
@@ -155,7 +213,9 @@ impl ClosedFormHullWhiteSwaptionPricer {
         let evaluate = |rate: f64| -> f64 {
             terms
                 .iter()
-                .map(|term| term.coefficient * term.affine_a.value() * (-term.b * rate).exp())
+                .map(|term| {
+                    term.coefficient.value() * term.affine_a.value() * (-term.b * rate).exp()
+                })
                 .sum()
         };
 
@@ -266,14 +326,14 @@ impl ClosedFormHullWhiteSwaptionPricer {
         } else {
             forward_index.clone()
         };
+        let rate_definition = super::simple_index_definition(&forward_index)?;
         let forward_curve = state.get_discount_curve_element(&forward_index)?.curve();
         let reference_date = forward_curve.reference_date();
-        let rate_definition = forward_index.rate_index_details()?.rate_definition();
-        let day_counter = parameters
+        let model_day_counter = parameters
             .day_counter()
             .or_else(|| forward_curve.day_counter())
             .unwrap_or_else(|| rate_definition.day_counter());
-        let option_time = day_counter.year_fraction(reference_date, swaption.expiry_date());
+        let option_time = model_day_counter.year_fraction(reference_date, swaption.expiry_date());
         if option_time < 0.0 {
             return Err(QSError::InvalidValueErr(format!(
                 "Swaption expiry {} is before curve reference date {reference_date}",
@@ -286,88 +346,73 @@ impl ClosedFormHullWhiteSwaptionPricer {
             0.0,
             option_time,
         );
-        // Avoid a singular sqrt derivative for an expired or zero-volatility option.
-        let state_std_dev = if state_variance.value() > 0.0 {
-            state_variance.sqrt()
-        } else {
-            Recorded::zero()
-        };
-
-        let fixed_coupons: Vec<_> = swaption
-            .underlying()
-            .fixed_leg()
-            .cashflows()
-            .iter()
-            .filter_map(|cashflow| match cashflow {
-                CashflowType::FixedRateCoupon(coupon) => Some(coupon),
-                _ => None,
-            })
-            .collect();
-        if fixed_coupons.is_empty() {
+        let discount_curve = state.get_discount_curve_element(&discount_index)?.curve();
+        let single_curve = discount_index == forward_index;
+        let mut weights =
+            Self::receiver_weights(trade, &*forward_curve, &*discount_curve, single_curve)?;
+        let (start, initial_weight) = weights.pop_first().ok_or_else(|| {
+            QSError::InvalidValueErr("Swaption underlying has no payments".into())
+        })?;
+        let initial_amount = -initial_weight;
+        if initial_amount.value() <= 0.0 || weights.is_empty() {
             return Err(QSError::InvalidValueErr(
-                "Swaption underlying fixed leg has no coupons".into(),
+                "Swaption requires a floating leg".into(),
             ));
         }
-
-        let last_coupon = fixed_coupons.len() - 1;
-        let mut terms = Vec::with_capacity(fixed_coupons.len());
-        for (index, coupon) in fixed_coupons.iter().enumerate() {
-            let payment_date = coupon.payment_date();
-            if payment_date <= swaption.expiry_date() {
-                return Err(QSError::InvalidValueErr(format!(
-                    "Swaption fixed-leg payment {payment_date} must be after expiry {}",
-                    swaption.expiry_date()
-                )));
+        let start_df = discount_curve.discount_factor(start)?;
+        let position = trade.notional() * trade.side().sign();
+        if state_variance.value() == 0.0 {
+            let mut payer_pv = start_df * initial_amount;
+            for (payment, weight) in weights {
+                payer_pv -= weight * discount_curve.discount_factor(payment)?;
             }
-            let accrual = coupon
-                .rate()
-                .day_counter()
-                .year_fraction(coupon.accrual_start_date(), coupon.accrual_end_date());
-            let coefficient = if index == last_coupon {
-                accrual.mul_add(swaption.strike(), 1.0)
-            } else {
-                accrual * swaption.strike()
+            let intrinsic = match swaption.underlying_type() {
+                SwaptionType::Payer => payer_pv,
+                SwaptionType::Receiver => -payer_pv,
             };
-            let bond_time = day_counter.year_fraction(reference_date, payment_date);
+            return Ok(intrinsic.max(Recorded::zero()) * position);
+        }
+
+        // At expiry use the start bond as numeraire. The log price ratio
+        // has loading B(expiry, payment) - B(expiry, start). Centering the
+        // Gaussian state avoids estimating a short rate from curve nodes.
+        let state_std_dev = state_variance.sqrt();
+        let start_time = model_day_counter.year_fraction(reference_date, start);
+        let start_loading = self.b(option_time, start_time);
+        let mut terms = Vec::with_capacity(weights.len());
+        for (payment, weight) in weights {
+            if single_curve && weight.value() == 0.0 {
+                continue;
+            }
+            let payment_time = model_day_counter.year_fraction(reference_date, payment);
+            let b = self.b(option_time, payment_time) - start_loading;
+            let bond_df = discount_curve.discount_factor(payment)?;
+            let affine_a = (bond_df / start_df) * (state_variance * (-0.5 * b * b)).exp();
             terms.push(JamshidianTerm {
-                payment_date,
-                coefficient,
-                b: self.b(option_time, bond_time),
-                affine_a: self.affine_a(option_time, bond_time, state_variance, &*forward_curve)?,
-                forward_df: forward_curve.discount_factor(payment_date)?,
+                coefficient: weight / initial_amount,
+                b,
+                affine_a,
+                bond_df,
             });
         }
 
         let scalar_rate = Self::find_critical_rate(&terms)?;
         let critical_rate = Self::implicit_critical_rate(&terms, scalar_rate)?;
-        let option_df = forward_curve.discount_factor(swaption.expiry_date())?;
-        let dual_curve = discount_index != forward_index;
-        let discount_curve = if dual_curve {
-            Some(state.get_discount_curve_element(&discount_index)?.curve())
-        } else {
-            None
-        };
-
         let mut value = Recorded::zero();
         for term in &terms {
             let exponent: Recorded = critical_rate * -term.b;
             let bond_strike: Recorded = term.affine_a * exponent.exp();
-            let mut component = Self::bond_option(
+            let component = Self::bond_option(
                 swaption.underlying_type(),
                 state_std_dev * term.b,
                 bond_strike,
-                option_df,
-                term.forward_df,
+                start_df,
+                term.bond_df,
             );
-
-            if let Some(curve) = &discount_curve {
-                let discount_df = curve.discount_factor(term.payment_date)?;
-                component = component * discount_df / term.forward_df;
-            }
             value += component * term.coefficient;
         }
 
-        Ok(value * trade.notional() * trade.side().sign())
+        Ok(value * initial_amount * position)
     }
 }
 
@@ -492,10 +537,10 @@ impl HandleSensitivities<EuropeanSwaptionTrade<Recorded>, HullWhiteSwaptionState
             exposures.push(exposure);
         }
 
-        Ok(SensitivityMap::default()
+        SensitivityMap::default()
             .with_instrument_keys(&identifiers)
             .with_exposure(&exposures)
-            .aggregate())
+            .aggregate()
     }
 }
 
@@ -581,7 +626,7 @@ impl Pricer for ClosedFormHullWhiteSwaptionPricer {
         }
         request = request.with_constructed_elements_request(elements);
         let mut fx = request.fx_request().cloned().unwrap_or_default();
-        fx.push(FxRequest::single(Discountable::currency(
+        fx.push(FXRequest::single(Discountable::currency(
             trade.instrument(),
         )));
         request = request.with_fx_request(fx);
@@ -644,13 +689,21 @@ mod tests {
     #[test]
     fn configuration_accepts_shared_fixed_and_calibrated_models() -> Result<()> {
         use crate::prelude::PricerConfiguration;
-        let parse = |model: serde_json::Value| -> Result<PricerConfiguration> {
-            serde_json::from_value(serde_json::json!({"instrument_type":"EuropeanSwaption","pricer":"HullWhiteClosedForm",
-                "models":[{"market_index":"SOFR","model":model}]})).map_err(|error|crate::prelude::QSError::InvalidValueErr(error.to_string()))
+        let configuration = |parameter_source: serde_json::Value| -> Result<PricerConfiguration> {
+            serde_json::from_value(serde_json::json!({
+                "instrument_type": "EuropeanSwaption",
+                "pricer": "HullWhiteClosedForm",
+                "models": [{
+                    "market_index": "SOFR",
+                    "model": {"HullWhite": {
+                        "alpha": 0.1,
+                        "parameter_source": parameter_source
+                    }}
+                }]
+            }))
+            .map_err(|error| crate::prelude::QSError::InvalidValueErr(error.to_string()))
         };
-        let fixed = parse(
-            serde_json::json!({"HullWhite":{"alpha":0.1,"parameter_source":{"Fixed":{"sigma":0.01}}}}),
-        )?;
+        let fixed = configuration(serde_json::json!({"Fixed": {"sigma": 0.01}}))?;
         assert!(
             ClosedFormHullWhiteSwaptionPricer::from_configuration(&fixed, &MarketIndex::SOFR)
                 .is_ok()
@@ -659,10 +712,12 @@ mod tests {
             ClosedFormHullWhiteSwaptionPricer::from_configuration(&fixed, &MarketIndex::SONIA)
                 .is_err()
         );
-        let calibrated = parse(
-            serde_json::json!({"HullWhite":{"alpha":0.1,"parameter_source":{"Calibrated":{
-            "source":{"Surface":{"market_index":"SOFR"}},"calibration_basket":{"strike":"Atm"}}}}}),
-        )?;
+        let calibrated = configuration(serde_json::json!({
+            "Calibrated": {
+                "source": {"Surface": {"market_index": "SOFR"}},
+                "calibration_basket": {"strike": "Atm"}
+            }
+        }))?;
         assert!(ClosedFormHullWhiteSwaptionPricer::from_configuration(
             &calibrated,
             &MarketIndex::SOFR
@@ -715,7 +770,7 @@ mod tests {
             }
         };
         let calibration = ModelCalibrationConfiguration::new(source)
-            .with_calibration_basket(CalibrationBasket::all().with_strike(Strike::Atm));
+            .with_calibration_basket(CalibrationBasket::all().with_strike(Strike::ATM));
         let configuration = PricerConfiguration::new(
             InstrumentType::EuropeanSwaption,
             PricerImplementation::HullWhiteClosedForm,
@@ -727,8 +782,8 @@ mod tests {
                 },
             )],
         );
-        // Deliberately differs from the SOFR index clock: calibration and pricing
-        // must both use the curve's time scale.
+        // SOFR uses ACT/360. Calibration and pricing must both use the
+        // curve's ACT/365 convention for the model year fractions.
         let curve = FlatForwardTermStructure::new(
             reference_date(),
             Recorded::from(RATE),
@@ -796,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_surface_and_cube_use_shared_piecewise_variance() -> Result<()> {
+    fn calibrated_surface_and_cube_use_shared_piecewise_variance() -> crate::TestResult {
         use crate::models::hullwhite::parameters::HullWhiteParameters;
         for cube in [false, true] {
             let (context, configuration) = calibrated_context(cube, None)?;
@@ -806,11 +861,16 @@ mod tests {
             )?;
             for option_type in [SwaptionType::Payer, SwaptionType::Receiver] {
                 let trade = calibrated_trade(option_type)?;
-                let request = pricer.market_data_request(&trade).unwrap();
+                let request = pricer
+                    .market_data_request(&trade)
+                    .ok_or("missing market data request")?;
                 assert!(request.calibration_request().is_some());
                 let market = context.handle_request(&request)?;
                 let mut parameters = HullWhiteParameters::new(
-                    configuration.model(&MarketIndex::SOFR).unwrap().clone(),
+                    configuration
+                        .model(&MarketIndex::SOFR)
+                        .ok_or("missing model")?
+                        .clone(),
                 )?;
                 parameters.resolve_calibration(&market, &MarketIndex::SOFR)?;
                 let schedule = parameters.sigma_schedule();
@@ -818,22 +878,29 @@ mod tests {
                 assert!((schedule[0].1 - schedule[1].1).abs() > 1e-3);
                 let time = DayCounter::Actual365
                     .year_fraction(reference_date(), trade.instrument().expiry_date());
-                // Independent interval integration, including the change at 2Y.
-                let boundary = schedule[1].0;
-                let variance = (schedule[0].1.powi(2)
-                    * ((-2.0 * ALPHA * (time - boundary)).exp() - (-2.0 * ALPHA * time).exp())
-                    + schedule[1].1.powi(2) * (1.0 - (-2.0 * ALPHA * (time - boundary)).exp()))
+                // The 30-month expiry spans two full annual intervals
+                // and six months of the last calibrated interval.
+                let first =
+                    DayCounter::Actual365.year_fraction(reference_date(), Date::new(2026, 1, 2));
+                let second =
+                    DayCounter::Actual365.year_fraction(reference_date(), Date::new(2027, 1, 2));
+                let decay = |date: f64| (-2.0 * ALPHA * (time - date)).exp();
+                let variance = [(0.0, first), (first, second), (second, time)]
+                    .iter()
+                    .zip(schedule)
+                    .map(|(&(start, end), &(_, sigma))| sigma.powi(2) * (decay(end) - decay(start)))
+                    .sum::<f64>()
                     / (2.0 * ALPHA);
                 let effective_sigma =
                     (variance * 2.0 * ALPHA / (1.0 - (-2.0 * ALPHA * time).exp())).sqrt();
                 let actual = pricer
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 let expected = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, effective_sigma)
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 assert!(
                     (actual - expected).abs() < 1e-8,
                     "piecewise {actual} != integrated {expected}"
@@ -841,7 +908,7 @@ mod tests {
                 let last_sigma_price = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, schedule[2].1)
                     .evaluate(&trade, &[Request::Value], &context)?
                     .price()
-                    .unwrap();
+                    .ok_or("missing price")?;
                 assert!((actual - last_sigma_price).abs() > 100.0);
             }
         }
@@ -849,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_quote_sensitivities_match_bump_and_recalibrate() -> Result<()> {
+    fn calibration_quote_sensitivities_match_bump_and_recalibrate() -> crate::TestResult {
         for cube in [false, true] {
             let (context, configuration) = calibrated_context(cube, None)?;
             let pricer = ClosedFormHullWhiteSwaptionPricer::from_configuration(
@@ -859,7 +926,7 @@ mod tests {
             let trade = calibrated_trade(SwaptionType::Payer)?;
             let results =
                 pricer.evaluate(&trade, &[Request::Value, Request::Sensitivities], &context)?;
-            let risk = results.sensitivities().unwrap();
+            let risk = results.sensitivities().ok_or("missing sensitivities")?;
             let mut nonzero_volatility_pillars = 0;
             for (label, exposure) in risk.instrument_keys().iter().zip(risk.exposure()) {
                 if !(label.starts_with("Swaption_") || label.starts_with("CapletFloorlet_")) {
@@ -873,7 +940,7 @@ mod tests {
                         pricer
                             .evaluate(&trade, &[Request::Value], &bumped)?
                             .price()
-                            .unwrap(),
+                            .ok_or("missing price")?,
                     );
                 }
                 let finite_difference = (values[0] - values[1]) / (2.0 * bump);
@@ -895,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_model_reports_missing_market_data() -> Result<()> {
+    fn calibrated_model_reports_missing_market_data() -> crate::TestResult {
         let (_, configuration) = calibrated_context(false, None)?;
         let pricer = ClosedFormHullWhiteSwaptionPricer::from_configuration(
             &configuration,
@@ -908,7 +975,7 @@ mod tests {
                 &provider(RATE),
             )
             .err()
-            .unwrap();
+            .ok_or("expected an error")?;
         assert!(error.to_string().contains("calibration quote details"));
         Ok(())
     }
@@ -1104,7 +1171,7 @@ mod tests {
     #[test]
     fn short_side_negates_price() -> Result<()> {
         let long = price(RATE, SwaptionType::Payer, Side::LongReceive)?;
-        let short = price(RATE, SwaptionType::Payer, Side::PayShort)?;
+        let short = price(RATE, SwaptionType::Payer, Side::ShortPay)?;
         assert!((long + short).abs() < 1e-12);
         Ok(())
     }
@@ -1137,7 +1204,53 @@ mod tests {
     }
 
     #[test]
-    fn dual_curve_discounting_reports_both_curve_sensitivities() -> Result<()> {
+    fn dual_curve_parity_matches_projected_coupons_discounted_at_collateral_rates(
+    ) -> crate::TestResult {
+        let payer = build_trade(SwaptionType::Payer, Side::LongReceive)?;
+        let receiver = build_trade(SwaptionType::Receiver, Side::LongReceive)?;
+        let year = |date| DayCounter::Actual360.year_fraction(reference_date(), date);
+        let discount = |date| 1.0 / 0.03f64.mul_add(year(date), 1.0);
+        for projected_rate in [0.02, 0.05] {
+            let market = dual_curve_provider(projected_rate, 0.03);
+            let projected_growth = |date| f64::mul_add(projected_rate, year(date), 1.0);
+            let mut swap_pv = 0.0;
+            for cashflow in payer.instrument().underlying().floating_leg().cashflows() {
+                if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
+                    let growth = projected_growth(coupon.accrual_end_date())
+                        / projected_growth(coupon.accrual_start_date());
+                    swap_pv = f64::mul_add(growth - 1.0, discount(coupon.payment_date()), swap_pv);
+                }
+            }
+            for (payment_time, accrual) in fixed_schedule(&payer) {
+                swap_pv -= STRIKE * accrual / 0.03f64.mul_add(payment_time, 1.0);
+            }
+            swap_pv *= NOTIONAL;
+            for sigma in [0.0, SIGMA] {
+                let mut pricer = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, sigma);
+                pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
+                    MarketIndex::ESTR,
+                    Currency::USD,
+                )));
+                let payer_pv = pricer
+                    .evaluate(&payer, &[Request::Value], &market)?
+                    .price()
+                    .ok_or("missing price")?;
+                let receiver_pv = pricer
+                    .evaluate(&receiver, &[Request::Value], &market)?
+                    .price()
+                    .ok_or("missing price")?;
+                assert!((payer_pv - receiver_pv - swap_pv).abs() < 1e-7);
+                if sigma == 0.0 {
+                    assert!((payer_pv - swap_pv.max(0.0)).abs() < 1e-7);
+                    assert!((receiver_pv - (-swap_pv).max(0.0)).abs() < 1e-7);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dual_curve_discounting_reports_both_curve_sensitivities() -> crate::TestResult {
         let trade = build_trade(SwaptionType::Payer, Side::LongReceive)?;
         let mut pricer = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, SIGMA);
         pricer.set_discount_policy(Box::new(SingleCurveCSADiscountPolicy::new(
@@ -1149,12 +1262,61 @@ mod tests {
             &[Request::Value, Request::Sensitivities],
             &dual_curve_provider(RATE, 0.03),
         )?;
-        let identifiers = results
-            .sensitivities()
-            .map(|risk| risk.instrument_keys())
-            .unwrap_or_default();
-        assert!(identifiers.iter().any(|label| label == "SOFR_flat"));
-        assert!(identifiers.iter().any(|label| label == "discount_flat"));
+        let risk = results.sensitivities().ok_or("missing sensitivities")?;
+        let bump = 1e-6;
+        for (label, forward_shift, discount_shift) in
+            [("SOFR_flat", bump, 0.0), ("discount_flat", 0.0, bump)]
+        {
+            let price = |direction: f64| -> crate::TestResult<f64> {
+                let market = dual_curve_provider(
+                    direction.mul_add(forward_shift, RATE),
+                    direction.mul_add(discount_shift, 0.03),
+                );
+                Ok(pricer
+                    .evaluate(&trade, &[Request::Value], &market)?
+                    .price()
+                    .ok_or("missing price")?)
+            };
+            let difference = (price(1.0)? - price(-1.0)?) / (2.0 * bump);
+            let pillar = risk
+                .instrument_keys()
+                .iter()
+                .position(|key| key == label)
+                .ok_or("missing risk factor")?;
+            let sensitivity = risk.exposure()[pillar];
+            assert!(
+                (sensitivity - difference).abs() < 1e-5 * difference.abs().max(1.0),
+                "{label}: sensitivity {sensitivity}, central difference {difference}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compounded_index_cannot_be_replicated_by_a_swaption_bond_portfolio() -> crate::TestResult {
+        let expiry = Date::new(2026, 2, 24);
+        let option = MakeSwaption::<Recorded>::default()
+            .with_identifier("compound".into())
+            .with_expiry(expiry)
+            .with_swap_tenor_date(Date::new(2027, 2, 24))
+            .with_strike(STRIKE)
+            .with_notional(NOTIONAL)
+            .with_market_index(MarketIndex::CDI)
+            .with_currency(Currency::BRL)
+            .with_fixed_leg_frequency(Frequency::Annual)
+            .with_floating_leg_frequency(Frequency::Annual)
+            .build()?;
+        let trade =
+            EuropeanSwaptionTrade::new(option, reference_date(), NOTIONAL, Side::LongReceive);
+        let pricer = ClosedFormHullWhiteSwaptionPricer::new(ALPHA, SIGMA);
+        let error = pricer
+            .evaluate(&trade, &[Request::Value], &provider(RATE))
+            .err()
+            .ok_or("expected an error")?;
+        assert!(
+            error.to_string().contains("simple interest index"),
+            "{error}"
+        );
         Ok(())
     }
 

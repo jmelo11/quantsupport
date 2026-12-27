@@ -68,7 +68,7 @@ struct MathRefs {
 
 /// Preserves native compiler diagnostics as a library compilation error.
 fn jit_err(e: impl Display) -> CompileError {
-    CompileError::Jit(e.to_string())
+    CompileError::JIT(e.to_string())
 }
 
 /// Declares the imported host math functions with their native numerical signatures.
@@ -281,7 +281,7 @@ fn compile_selected(
                     min_max(&mut b, values[a], values[c], false),
                     active[a] || active[c],
                 ),
-                Op::NormalCdf(a) => (call1(&mut b, refs.normal_cdf, values[a]), active[a]),
+                Op::NormalCDF(a) => (call1(&mut b, refs.normal_cdf, values[a]), active[a]),
                 Op::SelectGreater(a, c, yes, no) => {
                     let condition = b.ins().fcmp(FloatCC::GreaterThan, values[a], values[c]);
                     (
@@ -321,7 +321,7 @@ fn compile_selected(
                             accumulate(&mut b, &mut adjoints, no, contribution);
                         }
                     }
-                    Op::NormalCdf(a) => {
+                    Op::NormalCDF(a) => {
                         if active[a] {
                             let square = b.ins().fmul(values[a], values[a]);
                             let half = b.ins().f64const(-0.5);

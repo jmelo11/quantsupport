@@ -38,7 +38,7 @@ pub enum Operation {
     /// Minimum, ignoring a single NaN; both derivatives are zero at ties.
     Min(usize, usize),
     /// Standard normal CDF, with analytic Gaussian first and second derivatives.
-    NormalCdf(usize),
+    NormalCDF(usize),
     /// Select the third value when the first exceeds the second, otherwise the fourth.
     /// Comparisons have zero derivative, including at ties and unordered inputs.
     SelectGreater(usize, usize, usize, usize),
@@ -78,7 +78,7 @@ impl Operation {
             Self::Sin(a) => Self::Sin(map(a)),
             Self::Cos(a) => Self::Cos(map(a)),
             Self::Abs(a) => Self::Abs(map(a)),
-            Self::NormalCdf(a) => Self::NormalCdf(map(a)),
+            Self::NormalCDF(a) => Self::NormalCDF(map(a)),
             Self::SelectGreater(a, b, yes, no) => {
                 Self::SelectGreater(map(a), map(b), map(yes), map(no))
             }
@@ -97,7 +97,7 @@ impl Operation {
             | Self::Sin(a)
             | Self::Cos(a)
             | Self::Abs(a)
-            | Self::NormalCdf(a) => Operands::from([a]),
+            | Self::NormalCDF(a) => Operands::from([a]),
             Self::Add(a, b)
             | Self::Sub(a, b)
             | Self::Mul(a, b)

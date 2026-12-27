@@ -219,7 +219,6 @@ mod tests {
         math::probability::{norm_pdf::norm_pdf, normcdf::NormCDF},
     };
 
-    /// Checks second order polynomial and cross derivatives.
     #[test]
     fn second_order_polynomial_and_cross_derivatives() -> Result<(), CompileError> {
         let graph = Graph::trace(&[2.0, 0.4, 7.0], |x| {
@@ -238,13 +237,15 @@ mod tests {
             let mut gradient = [0.0; 3];
             let mut hessian = [0.0; 9];
             let value = second.value_grad_hessian(&inputs, &mut gradient, &mut hessian)?;
-            assert!((value - (x.powi(3) + x * y.sin() + y * y)).abs() < 1e-10);
+            assert!(
+                (value - f64::mul_add(y, y, f64::mul_add(x, y.sin(), x.powi(3)))).abs() < 1e-10
+            );
             let expected = [
                 6.0 * x,
                 y.cos(),
                 0.0,
                 y.cos(),
-                2.0 - x * y.sin(),
+                f64::mul_add(x, -y.sin(), 2.0),
                 0.0,
                 0.0,
                 0.0,
@@ -266,7 +267,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks second derivatives match changes in first derivatives.
     #[test]
     fn second_derivatives_match_changes_in_first_derivatives() -> Result<(), CompileError> {
         let graph = Graph::trace(&[1.2, 2.3], |x| {
@@ -299,10 +299,8 @@ mod tests {
         Ok(())
     }
 
-    /// Checks normal cdf and runtime selection have exact second derivatives.
     #[test]
-    fn normal_cdf_and_runtime_selection_have_exact_second_derivatives() -> Result<(), CompileError>
-    {
+    fn normal_cdf_derivatives_match_the_density_and_its_slope() -> Result<(), CompileError> {
         let graph = Graph::trace(&[1.0], |x| x[0].norm_cdf())?;
         let kernel = graph.compile_with_order(DerivativeOrder::Second)?;
         for x in [-2.0_f64, 0.0, 1.5] {
@@ -312,8 +310,13 @@ mod tests {
             let density = norm_pdf(x);
             assert!((value - x.norm_cdf()).abs() < 1e-14);
             assert!((gradient[0] - density).abs() < 1e-14);
-            assert!((hessian[0] + x * density).abs() < 1e-14);
+            assert!(f64::mul_add(x, density, hessian[0]).abs() < 1e-14);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_has_curvature_only_when_the_quadratic_branch_wins() -> Result<(), CompileError> {
         let graph = Graph::trace(&[1.0], |x| (x[0] * x[0]).max_val(Recorded::from(1.0)))?;
         let kernel = graph.compile_with_order(DerivativeOrder::Second)?;
         for (x, expected) in [(2.0, 2.0), (0.5, 0.0), (1.0, 0.0)] {
@@ -325,7 +328,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks second order buffer errors and zero power.
     #[test]
     fn second_order_buffer_errors_and_zero_power() -> Result<(), CompileError> {
         let kernel = Graph::trace(&[0.0], |x| x[0].powf(0.0))?
@@ -353,24 +355,22 @@ mod tests {
         Ok(())
     }
 
-    /// Checks value and gradient reuse.
     #[test]
-    fn value_and_gradient_reuse() -> Result<(), CompileError> {
+    fn reusing_a_kernel_recomputes_both_value_and_gradient() -> Result<(), CompileError> {
         let graph = Graph::trace(&[2.0, 3.0], |x| x[0] * x[0] + x[0] * x[1] + x[1].sin())?;
         let compiled = graph.compile()?;
         let mut gradient = vec![0.0; 2];
         for (x, y) in [(2.0, 3.0), (4.0, 5.0), (-3.0, 2.0)] {
             let value = compiled.value_and_grad(&[x, y], &mut gradient)?;
-            assert!((value - (x * x + x * y + y.sin())).abs() < 1e-10);
-            assert!((gradient[0] - (2.0 * x + y)).abs() < 1e-10);
+            assert!((value - (f64::mul_add(x, y, x * x) + y.sin())).abs() < 1e-10);
+            assert!((gradient[0] - 2.0f64.mul_add(x, y)).abs() < 1e-10);
             assert!((gradient[1] - (x + y.cos())).abs() < 1e-10);
         }
         Ok(())
     }
 
-    /// Checks scalar frontend and explicit graph agree.
     #[test]
-    fn scalar_frontend_and_explicit_graph_agree() -> Result<(), CompileError> {
+    fn scalar_frontend_and_explicit_graph_agree() -> crate::TestResult {
         let graph = Graph::trace(&[2.0, 3.0], |x| x[0] * x[1] + x[0])?;
         let compiled = graph.compile()?;
         let mut gradients = [0.0; 2];
@@ -378,25 +378,19 @@ mod tests {
         Recording::start();
         let x = Recorded::new(2.0);
         let y = Recorded::new(3.0);
-        let output: Recorded = (x * y + x).into();
-        output
-            .differentiate()
-            .expect("existing AD differentiate must succeed");
+        let output: Recorded = x * y + x;
+        output.differentiate()?;
         assert_eq!(compiled_value, output.value());
         assert_eq!(
             gradients,
-            [
-                x.derivative().expect("x derivative").value(),
-                y.derivative().expect("y derivative").value()
-            ]
+            [x.derivative()?.value(), y.derivative()?.value()]
         );
         Recording::stop();
         Ok(())
     }
 
-    /// Checks max derivative agrees with qs tie policy.
     #[test]
-    fn max_derivative_agrees_with_qs_tie_policy() -> Result<(), CompileError> {
+    fn maximum_has_zero_gradient_when_inputs_are_equal() -> Result<(), CompileError> {
         let graph = Graph::trace(&[3.0, 2.0], |x| x[0].max_val(x[1]))?;
         let compiled = graph.compile()?;
         let mut gradient = [0.0; 2];
@@ -407,23 +401,25 @@ mod tests {
         Ok(())
     }
 
-    /// Checks rayon parallel sums are correct.
     #[test]
-    fn rayon_parallel_sums_are_correct() -> Result<(), CompileError> {
+    fn parallel_paths_sum_both_payoffs_and_gradients() -> Result<(), CompileError> {
         let graph = Graph::trace(&[2.0, 3.0], |x| x[0] * x[1])?;
         let compiled = graph.compile()?;
         let sums = compiled.sum_paths(10_000, |path, inputs| {
-            inputs[0] = path as f64;
+            let path_number =
+                u32::try_from(path).map_err(|error| CompileError::Capture(error.to_string()))?;
+            inputs[0] = f64::from(path_number);
             inputs[1] = 2.0;
             Ok(())
         })?;
+        // Each payoff is path × 2, with gradient [2, path].
+        let path_sum = 9_999.0 * 10_000.0 / 2.0;
         assert_eq!(sums.count(), 10_000);
-        assert_eq!(sums.value(), 99_990_000.0);
-        assert_eq!(sums.gradients(), [20_000.0, 49_995_000.0]);
+        assert_eq!(sums.value(), 2.0 * path_sum);
+        assert_eq!(sums.gradients(), [20_000.0, path_sum]);
         Ok(())
     }
 
-    /// Checks min max ignore nan like scalar.
     #[test]
     fn min_max_ignore_nan_like_scalar() -> Result<(), CompileError> {
         for maximum in [false, true] {
@@ -443,10 +439,11 @@ mod tests {
                 };
                 let mut gradients = [1.0; 2];
                 let actual = kernel.value_and_grad(&inputs, &mut gradients)?;
-                assert!(
-                    actual == expected || (actual.is_nan() && expected.is_nan()),
-                    "max={maximum}, inputs={inputs:?}: {actual} vs {expected}"
-                );
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "max={maximum}, inputs={inputs:?}");
+                } else {
+                    assert_eq!(actual, expected, "max={maximum}, inputs={inputs:?}");
+                }
                 // Both strict comparisons are false when either side is NaN.
                 assert_eq!(gradients, [0.0; 2]);
             }
@@ -454,7 +451,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks scalar operations match finite differences.
     #[test]
     fn scalar_operations_match_finite_differences() -> Result<(), CompileError> {
         /// Provides a nonlinear scalar expression for an independent derivative check.
@@ -485,7 +481,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks cloned kernel keeps executable memory alive.
     #[test]
     fn cloned_kernel_keeps_executable_memory_alive() -> Result<(), CompileError> {
         let original = Graph::trace(&[1.0], |x| x[0] * x[0])?.compile()?;
@@ -497,7 +492,6 @@ mod tests {
         Ok(())
     }
 
-    /// Checks empty paths and buffer errors.
     #[test]
     fn empty_paths_and_buffer_errors() -> Result<(), CompileError> {
         let kernel = Graph::trace(&[1.0], |x| x[0])?.compile()?;

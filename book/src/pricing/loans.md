@@ -85,8 +85,9 @@ maturity.
 
 Day counters belong to the coupons, not to the loan:
 
-- A floating coupon uses its own day counter, or its index convention if none
-  is set.
+- A floating coupon starts with the interest rate index's day count. Creation
+  fails if the index lacks rate conventions. The contract can override the
+  accrual basis without changing how the index is quoted.
 - A fixed coupon uses the day counter of its `InterestRate`.
 
 The loan uses the same conventions to amortize principal and keeps them on each
@@ -110,7 +111,7 @@ let loan = MakeLoan::<Recorded>::default()
     .with_maturity_date(Date::new(2056, 2, 24))
     .with_notional(250_000.0)
     .with_currency(Currency::EUR)
-    .with_coupons(vec![CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)])
+    .with_coupons(vec![CashflowType::floating(MarketIndex::EURIBOR12m, 0.01, None, None)?])
     .with_initial_amortization_rate(0.05)
     .with_payment_frequency(Frequency::Monthly)
     .with_calendar(Calendar::TARGET(TARGET::new()))
@@ -118,7 +119,7 @@ let loan = MakeLoan::<Recorded>::default()
     .build()?;
 
 let contractual_cashflows = loan.contractual_leg().cashflows();
-let mut pricer = LoanPricer::new();
+let mut pricer = LoanPricer::default();
 pricer.set_discount_policy(Box::new(
     FixedIncomeDiscountPolicy::new(false)
         .with_risk_free_index(Currency::EUR, MarketIndex::ESTR),
@@ -160,7 +161,7 @@ Fixings are applied to a copy of the leg. The instrument itself is not changed.
 A `Loan<T>` holds a `PrepaymentModel<T>` separately from its contractual
 cashflows.
 
-- `PrepaymentModelConfiguration::Cpr`, `CprCurve`, and `Refinancing` provide
+- `PrepaymentModelConfiguration::CPR`, `CPRCurve`, and `Refinancing` provide
   built-in models for any supported scalar.
 - A custom model passed to `MakeLoan<T>::with_custom_prepayment_model` must use
   the same `T` as the coupon templates.
@@ -322,7 +323,7 @@ rates affect principal:
 Neither mode changes the original instrument. Both apply the French reset rule
 when projecting receipts.
 
-To rebuild, use `LoanPricer::new().with_fair_rate_amortization_rebuild(true)`.
+To rebuild, use `LoanPricer::default().with_fair_rate_amortization_rebuild(true)`.
 
 The solver searches between -5% and 50%. It lowers the upper bound if a trial
 rate would give an invalid amortization schedule. If it cannot bracket a
@@ -336,10 +337,9 @@ solution, it returns an error.
 - In both modes, keep the original coupon's day count, compounding, and
   frequency.
 
-For example, the mortgage example uses an Actual/360 fixed coupon, while
-`CashflowType::fixed(rate)` creates an Actual/365 coupon. Repricing the
-mortgage with that shortcut would change the contract and would not reproduce
-par.
+The mortgage example uses an Actual/360 fixed coupon. Reprice the loan with
+`CashflowType::fixed(rate, DayCounter::Actual360)` so the interest on each
+instalment accrues on the same basis as the original contract.
 
 ## Example and scenarios
 

@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn advance_rejects_empty_dates_and_out_of_range_offsets() {
+    fn advance_rejects_empty_dates_and_out_of_range_offsets() -> crate::TestResult {
         for units in [
             TimeUnit::Days,
             TimeUnit::Weeks,
@@ -689,7 +689,8 @@ mod tests {
             for count in [0, 1, -1] {
                 let error = Date::empty()
                     .advance(count, units)
-                    .expect_err("empty anchor must fail");
+                    .err()
+                    .ok_or("empty anchor must fail")?;
                 assert!(error.to_string().contains("empty date"));
             }
             for count in [i32::MAX, i32::MIN] {
@@ -697,9 +698,10 @@ mod tests {
             }
         }
         assert_eq!(
-            Date::new(2026, 1, 31).advance(1, TimeUnit::Months).unwrap(),
+            Date::new(2026, 1, 31).advance(1, TimeUnit::Months)?,
             Date::new(2026, 2, 28)
         );
+        Ok(())
     }
 
     #[test]

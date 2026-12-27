@@ -98,25 +98,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configuration_json_defaults_to_reject_and_round_trips_flat() {
+    fn configuration_json_defaults_to_reject_and_round_trips_flat() -> crate::TestResult {
         let input = serde_json::json!({"market_index": "SOFR", "quotes": []});
-        let configuration: VolatilitySurfaceConfiguration =
-            serde_json::from_value(input).expect("legacy configuration");
+        let configuration: VolatilitySurfaceConfiguration = serde_json::from_value(input)?;
         assert_eq!(
             configuration.extrapolation_policy(),
             ExtrapolationPolicy::Reject
         );
         let input = serde_json::json!({"market_index": "SOFR", "quotes": [], "extrapolation_policy": "Flat"});
-        let configuration: VolatilitySurfaceConfiguration =
-            serde_json::from_value(input).expect("flat configuration");
+        let configuration: VolatilitySurfaceConfiguration = serde_json::from_value(input)?;
         assert_eq!(
             configuration.extrapolation_policy(),
             ExtrapolationPolicy::Flat
         );
         assert_eq!(
-            serde_json::to_value(configuration).expect("configuration serialization")
-                ["extrapolation_policy"],
+            serde_json::to_value(configuration)?["extrapolation_policy"],
             "Flat"
         );
+        Ok(())
     }
 }

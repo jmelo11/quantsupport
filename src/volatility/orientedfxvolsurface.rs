@@ -1,8 +1,8 @@
-//! Oriented FX volatility surface adapter.
+//! Looking up FX volatility for either direction of a currency pair.
 //!
-//! Wraps a [`VolatilitySurfaceElement`](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement) and transparently applies the standard
-//! FX parity transform when the requested pair orientation differs from the
-//! stored (canonical) one.
+//! When the requested direction is the inverse of the one used by the
+//! [stored surface](crate::core::elements::volatilitysurfaceelement::VolatilitySurfaceElement), the adapter looks up the
+//! reciprocal strike.
 //!
 //! ## Vol-surface inversion symmetry
 //!
@@ -35,12 +35,12 @@ use crate::{
 /// When `inverted` is false this behaves as a transparent pass-through.
 /// When `inverted` is true, strikes are reciprocated before querying the
 /// underlying surface.
-pub struct OrientedFxVolSurface<'a> {
+pub struct OrientedFXVolSurface<'a> {
     element: &'a VolatilitySurfaceElement,
     inverted: bool,
 }
 
-impl<'a> OrientedFxVolSurface<'a> {
+impl<'a> OrientedFXVolSurface<'a> {
     /// Creates a new oriented view.
     ///
     /// * `element` — the stored volatility surface element.

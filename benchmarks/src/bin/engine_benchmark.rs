@@ -97,7 +97,7 @@ fn context(implementation: Option<PricerImplementation>) -> Result<PricingContex
         (equity.clone(), 100.0, 0.2, "equity.vol"),
         (MarketIndex::SOFR, 0.04, 0.2, "rate.vol"),
         (
-            MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?),
+            MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?),
             1.1,
             0.15,
             "fx.vol",
@@ -129,7 +129,7 @@ fn context(implementation: Option<PricerImplementation>) -> Result<PricingContex
             VolatilitySurfaceElement::new(index, Rc::new(RefCell::new(surface))),
         );
     }
-    let mut fx = FxStore::new();
+    let mut fx = FXStore::new();
     fx.add_fx_rate(Currency::EUR, Currency::USD, BenchmarkScalar::from(1.1));
     let mut fixings = FixingStore::default();
     fixings.add_fixing(&equity, reference(), 100.0);
@@ -222,9 +222,9 @@ fn fixture(kind: &str) -> Result<Valuation> {
             }))
         }
         "fx-option" => {
-            let instrument = FxEuropeanOption::new(
+            let instrument = FXEuropeanOption::new(
                 "FXO".into(),
-                MarketIndex::FxPair(FxPair::new(Currency::EUR, Currency::USD)?),
+                MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?),
                 date(1),
                 Strike::Absolute(1.1),
                 EuroOptionType::Call,
@@ -232,15 +232,15 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 Currency::USD,
                 DayCounter::Actual365,
             );
-            let trade = FxEuropeanOptionTrade::new(instrument, reference(), 1e6, Side::LongReceive);
-            let mut pricer = FxEuropeanOptionPricer::new();
+            let trade = FXEuropeanOptionTrade::new(instrument, reference(), 1e6, Side::LongReceive);
+            let mut pricer = FXEuropeanOptionPricer::new();
             pricer.set_discount_policy(policy());
             Ok(Box::new(move || {
                 pricer.evaluate(&trade, &requests, &context)
             }))
         }
         "fx-forward" => {
-            let instrument = FxForward::new(
+            let instrument = FXForward::new(
                 "FXF".into(),
                 date(1),
                 Some(1.1),
@@ -248,10 +248,10 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 Currency::EUR,
                 Currency::USD,
                 DayCounter::Actual365,
-                FxForwardSettlement::Deliverable,
+                FXForwardSettlement::Deliverable,
             );
-            let trade = FxForwardTrade::new(instrument, reference(), 1e6, Side::LongReceive);
-            let mut pricer = FxForwardPricer::new();
+            let trade = FXForwardTrade::new(instrument, reference(), 1e6, Side::LongReceive);
+            let mut pricer = FXForwardPricer::new();
             pricer.set_discount_policy(policy());
             Ok(Box::new(move || {
                 pricer.evaluate(&trade, &requests, &context)
@@ -293,12 +293,12 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 .with_notional(1e6)
                 .with_currency(Currency::USD)
                 .with_payment_frequency(Frequency::Quarterly)
-                .with_coupons(vec![CashflowType::fixed(0.05)])
+                .with_coupons(vec![CashflowType::fixed(0.05, DayCounter::Actual365)])
                 .with_repayment_structure(LoanRepaymentStructure::French)
-                .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(0.06))
+                .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.06))
                 .build()?;
             let trade = LoanTrade::new(instrument, reference(), Side::LongReceive);
-            let mut pricer = LoanPricer::new();
+            let mut pricer = LoanPricer::default();
             pricer.set_discount_policy(policy());
             Ok(Box::new(move || {
                 pricer.evaluate(&trade, &requests, &context)
@@ -338,7 +338,7 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 .with_notional_percentages(vec![1.0])
                 .with_currency(Currency::USD)
                 .with_payment_frequency(Frequency::Semiannual)
-                .with_coupons(vec![CashflowType::fixed(0.05)])
+                .with_coupons(vec![CashflowType::fixed(0.05, DayCounter::Actual365)])
                 .with_call_schedule(vec![CallScheduleEntry::window(date(1), date(2), 100.0)])
                 .build()?;
             let trade = SteppedCouponBondTrade::new(
@@ -375,8 +375,8 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 Frequency::Quarterly,
                 DayCounter::Actual360,
             )?;
-            let trade = CdsTrade::new(instrument, reference(), 1e6, Side::LongReceive);
-            let pricer = CdsPricer::new();
+            let trade = CDSTrade::new(instrument, reference(), 1e6, Side::LongReceive);
+            let pricer = CDSPricer::new();
             Ok(Box::new(move || {
                 pricer.evaluate(&trade, &requests, &context)
             }))
@@ -428,7 +428,6 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 .with_start_date(date(1))
                 .with_maturity_date(date(3))
                 .with_strike(0.04)
-                .with_notional(1e6)
                 .with_currency(Currency::USD)
                 .with_market_index(MarketIndex::SOFR)
                 .with_cap_floor_type(CapFloorType::Cap)

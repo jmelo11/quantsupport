@@ -1,5 +1,6 @@
-use std::cell::{Ref, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 
+use super::PillarSource;
 use crate::{
     ad::Recorded,
     core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
@@ -48,7 +49,8 @@ impl VolatilitySurfaceElement {
         &self.market_index
     }
 
-    /// Returns a reference to the surface associated with the volatility surface element.
+    /// Returns the shared surface. Drop this guard before pricing so the
+    /// pricer can register the volatility pillars.
     #[must_use]
     pub fn surface(&self) -> Ref<'_, dyn ADVolatilitySurfaceElement> {
         self.surface.borrow()
@@ -58,5 +60,15 @@ impl VolatilitySurfaceElement {
     #[must_use]
     pub fn surface_mut(&mut self) -> RefMut<'_, dyn ADVolatilitySurfaceElement> {
         self.surface.borrow_mut()
+    }
+}
+
+impl PillarSource for VolatilitySurfaceElement {
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>) {
+        (
+            &self.market_index,
+            "volatility surface",
+            self.surface.as_ref(),
+        )
     }
 }

@@ -157,7 +157,8 @@ impl LinearCoupon<Recorded> for FixedRateCoupon<Recorded> {
 }
 
 impl From<FixedRateCoupon<f64>> for FixedRateCoupon<Recorded> {
-    /// Converts the source data into this financial representation.
+    /// Records the annual coupon rate in decimal units, so `0.05` means 5%.
+    /// The notional, rate conventions, accrual dates and payment date stay fixed.
     fn from(value: FixedRateCoupon<f64>) -> Self {
         Self::new(
             value.notional,
@@ -170,7 +171,9 @@ impl From<FixedRateCoupon<f64>> for FixedRateCoupon<Recorded> {
 }
 
 impl From<FixedRateCoupon<Recorded>> for FixedRateCoupon<f64> {
-    /// Converts the source data into this financial representation.
+    /// Extracts the current annual coupon rate without its derivatives.
+    /// The notional, day count, compounding, frequency, accrual dates and
+    /// payment date are unchanged.
     fn from(value: FixedRateCoupon<Recorded>) -> Self {
         Self::new(
             value.notional,

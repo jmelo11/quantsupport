@@ -1,307 +1,371 @@
+//! Simulate monthly USD exposure for two swaps and a forward, plus an FX call payoff.
 mod utils;
+
+use std::{collections::HashMap, path::Path};
+
 use quantsupport::prelude::*;
-use std::collections::HashMap;
-use utils::{
-    bootstrap_curves, extract_f64_curve, load_curve_specs, load_fixings, load_model_config,
-    load_quotes, load_vol_specs,
-};
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let dc = DayCounter::Actual365;
+use utils::{load_fixings, market, read_json, LGMMarketConfig};
 
-    // ── 1. Load market data and bootstrap curves ────────────────
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data_dir = manifest_dir.join("data");
+type ExampleResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    let quote_store = load_quotes(&data_dir.join("quotes.json"))?;
-    let ref_date = quote_store.reference_date();
-    let curve_specs = load_curve_specs(&data_dir.join("curve_specs.json"))?;
+const SWAP_ID: &str = "USD_IRS_5Y";
+const FORWARD_ID: &str = "FX_FWD_EURUSD_1Y";
+const CALL_ID: &str = "FX_OPT_EURUSD_1Y";
+const CROSS_CURRENCY_ID: &str = "XCCY_USDEUR_3Y";
+const USD_NOTIONAL: f64 = 10_000_000.0;
+const EUR_SWAP_NOTIONAL: f64 = 9_200_000.0;
+const EUR_FX_NOTIONAL: f64 = 5_000_000.0;
+// The LGM model annualizes projected rates with its own day counter. Match
+// it to the floating coupon accruals for both SOFR and €STR.
+const MODEL_DAY_COUNTER: DayCounter = DayCounter::Actual360;
 
-    println!("Reference date : {ref_date}");
-
-    let curves = bootstrap_curves(&quote_store, curve_specs)?;
-
-    let sofr_elem = curves
-        .get(&MarketIndex::SOFR)
-        .expect("SOFR curve not found");
-    let estr_elem = curves
-        .get(&MarketIndex::ESTR)
-        .expect("ESTR curve not found");
-
-    let usd_curve = extract_f64_curve(sofr_elem, ref_date, 35)?;
-    let eur_curve = extract_f64_curve(estr_elem, ref_date, 35)?;
-    println!("SOFR and ESTR curves bootstrapped.");
-
-    // ── 1b. Load historical fixings ─────────────────────────────
-    let fixing_store = load_fixings(&data_dir.join("fixings.json"))?;
-    println!("Loaded SOFR fixings for fixing resolution.");
-
-    // ── 1c. Load LGM model parameters from JSON ─────────────────
-    let model_config = load_model_config(&data_dir.join("models.json"))?;
-    println!("Loaded LGM model configuration from models.json.");
-
-    // ── 1d. Build the SOFR caplet vol surface for model calibration
-    let vol_specs = load_vol_specs(&data_dir.join("vol_specs.json"))?;
-    let surfaces = VolatilitySurfaceBuilder::new(vol_specs.volatility_surfaces)
-        .build(&quote_store, Level::Mid)?;
-
-    // Constructed element store shared by model calibration.
-    let mut store = ConstructedElementStore::default();
-    for (index, element) in &curves {
-        store
-            .discount_curves_mut()
-            .insert(index.clone(), element.clone());
-    }
-    for (index, element) in surfaces {
-        store.volatility_surfaces_mut().insert(index, element);
-    }
-    println!("Built SOFR caplet vol surface for LGM calibration.");
-
-    // ── 2. Build trades ─────────────────────────────────────────
-
-    // Trade 1 — 5Y USD IRS started 6 months ago (receive fixed @ 3.78%, pay SOFR)
-    //           Some coupons are already in the past and need fixings.
-    let irs_start = ref_date.advance(-6, TimeUnit::Months)?;
+/// Receive fixed and pay SOFR. The swap started six months before valuation,
+/// so past resets must use historical fixings.
+fn seasoned_swap(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+    let start_date = reference_date.advance(-6, TimeUnit::Months)?;
     let swap = MakeSwap::<f64>::default()
-        .with_identifier("USD_IRS_5Y".to_string())
-        .with_start_date(irs_start)
-        .with_maturity_date(irs_start.advance(5, TimeUnit::Years)?)
+        .with_identifier(SWAP_ID.to_string())
+        .with_start_date(start_date)
+        .with_maturity_date(start_date.advance(5, TimeUnit::Years)?)
         .with_fixed_rate(0.0378)
-        .with_notional(10_000_000.0)
+        .with_notional(USD_NOTIONAL)
         .with_rate_definition(RateDefinition::new(
-            DayCounter::Actual360,
+            MODEL_DAY_COUNTER,
             Compounding::Simple,
             Frequency::Semiannual,
         ))
         .with_currency(Currency::USD)
         .with_market_index(MarketIndex::SOFR)
+        .with_floating_day_counter(MODEL_DAY_COUNTER)
         .with_side(Side::LongReceive)
         .with_fixed_leg_frequency(Frequency::Quarterly)
         .with_floating_leg_frequency(Frequency::Semiannual)
-        .build()
-        .expect("Failed to build swap");
-    let irs_trade = SwapTrade::new(swap, irs_start, 10_000_000.0, Side::LongReceive);
+        .build()?;
+    let swap_trade = SwapTrade::new(swap, start_date, USD_NOTIONAL, Side::LongReceive);
 
-    // Trade 2 — 1Y EUR/USD FX Forward (buy EUR / sell USD at 1.10)
-    let fx_fwd = MakeFxForward::default()
-        .with_identifier("FX_FWD_EURUSD_1Y".to_string())
-        .with_delivery_date(ref_date.advance(1, TimeUnit::Years)?)
+    Ok(swap_trade.into_contingent_claims()?)
+}
+
+/// Buy EUR 5 million for USD at 1.10 USD per EUR.
+fn fx_forward(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+    let forward = MakeFXForward::default()
+        .with_identifier(FORWARD_ID.to_string())
+        .with_delivery_date(reference_date.advance(1, TimeUnit::Years)?)
         .with_forward_price(1.10)
         .with_base_currency(Currency::EUR)
         .with_quote_currency(Currency::USD)
         .as_deliverable()
-        .build()
-        .expect("Failed to build FX forward");
-    let fxfwd_trade = FxForwardTrade::new(fx_fwd, ref_date, 5_000_000.0, Side::LongReceive);
+        .build()?;
+    let forward_trade =
+        FXForwardTrade::new(forward, reference_date, EUR_FX_NOTIONAL, Side::LongReceive);
 
-    // Trade 3 — 1Y EUR/USD FX call option (buy EUR call, strike 1.12)
-    let fx_pair = FxPair::new(Currency::EUR, Currency::USD)?;
-    let fx_spot_index: MarketIndex = MarketIndex::FxPair(fx_pair);
-    let fx_opt = MakeFxEuropeanOption::default()
-        .with_identifier("FX_OPT_EURUSD_1Y".to_string())
-        .with_expiry_date(ref_date.advance(1, TimeUnit::Years)?)
+    Ok(forward_trade.into_contingent_claims()?)
+}
+
+/// Long EUR call with a strike of 1.12 USD per EUR.
+fn fx_call(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+    let fx_pair = FXPair::new(Currency::EUR, Currency::USD)?;
+    let option = MakeFXEuropeanOption::default()
+        .with_identifier(CALL_ID.to_string())
+        .with_expiry_date(reference_date.advance(1, TimeUnit::Years)?)
         .with_strike(1.12)
         .with_option_type(EuroOptionType::Call)
         .with_base_currency(Currency::EUR)
         .with_quote_currency(Currency::USD)
         .with_pair(fx_pair)
-        .build()
-        .expect("Failed to build FX option");
-    let fxopt_trade = FxEuropeanOptionTrade::new(fx_opt, ref_date, 5_000_000.0, Side::LongReceive);
-    let fx_option_claims = fxopt_trade.into_contingent_claims()?;
+        .build()?;
+    let option_trade =
+        FXEuropeanOptionTrade::new(option, reference_date, EUR_FX_NOTIONAL, Side::LongReceive);
+    Ok(option_trade.into_contingent_claims()?)
+}
 
-    // Trade 4 — 3Y USD/EUR cross-currency swap (pay USD fixed, receive EUR ESTR float)
-    let xccy = MakeFixFloatCrossCurrencySwap::<f64>::default()
-        .with_identifier("XCCY_USDEUR_3Y".to_string())
-        .with_start_date(ref_date)
-        .with_maturity_date(ref_date.advance(3, TimeUnit::Years)?)
-        .with_domestic_notional(10_000_000.0)
-        .with_foreign_notional(9_200_000.0)
+/// Receive fixed USD coupons and pay floating EUR coupons indexed to €STR.
+fn cross_currency_swap(reference_date: Date) -> ExampleResult<Vec<ContingentClaim>> {
+    let swap = MakeFixFloatCrossCurrencySwap::<f64>::default()
+        .with_identifier(CROSS_CURRENCY_ID.to_string())
+        .with_start_date(reference_date)
+        .with_maturity_date(reference_date.advance(3, TimeUnit::Years)?)
+        .with_domestic_notional(USD_NOTIONAL)
+        .with_foreign_notional(EUR_SWAP_NOTIONAL)
         .with_fixed_rate(0.038)
         .with_rate_definition(RateDefinition::new(
-            DayCounter::Actual360,
+            MODEL_DAY_COUNTER,
             Compounding::Simple,
             Frequency::Semiannual,
         ))
         .with_domestic_currency(Currency::USD)
         .with_foreign_currency(Currency::EUR)
         .with_floating_index(MarketIndex::ESTR)
+        .with_floating_day_counter(MODEL_DAY_COUNTER)
         .with_side(Side::LongReceive)
         .with_domestic_leg_frequency(Frequency::Semiannual)
         .with_foreign_leg_frequency(Frequency::Quarterly)
-        .build()
-        .expect("Failed to build cross-currency swap");
-    let xccy_trade = FixFloatCrossCurrencySwapTrade::new(
-        xccy,
-        ref_date,
-        10_000_000.0,
-        9_200_000.0,
+        .build()?;
+    let swap_trade = FixFloatCrossCurrencySwapTrade::new(
+        swap,
+        reference_date,
+        USD_NOTIONAL,
+        EUR_SWAP_NOTIONAL,
         Side::LongReceive,
     );
 
-    // ── 3. Decompose all trades into contingent claims ──────────
-    let irs_claims = irs_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose IRS");
-    let fxfwd_claims = fxfwd_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose FX forward");
-    let fxopt_claims = fx_option_claims;
-    let xccy_claims = xccy_trade
-        .into_contingent_claims()
-        .expect("Failed to decompose cross-currency swap");
+    Ok(swap_trade.into_contingent_claims()?)
+}
 
-    let irs_n = irs_claims.len();
-    let fxfwd_n = fxfwd_claims.len();
-    let fxopt_n = fxopt_claims.len();
-    let xccy_n = xccy_claims.len();
+fn portfolio(reference_date: Date) -> ExampleResult<HashMap<String, NettingSet>> {
+    let trades = [
+        (SWAP_ID, seasoned_swap(reference_date)?),
+        (FORWARD_ID, fx_forward(reference_date)?),
+        (CALL_ID, fx_call(reference_date)?),
+        (CROSS_CURRENCY_ID, cross_currency_swap(reference_date)?),
+    ];
+    let mut netting_sets = HashMap::new();
+    for (identifier, claims) in trades {
+        let policy = SingleCurveCSADiscountPolicy::new(MarketIndex::SOFR, Currency::USD);
+        netting_sets.insert(
+            identifier.to_owned(),
+            NettingSet::new(claims, Box::new(policy)),
+        );
+    }
+    Ok(netting_sets)
+}
 
-    println!("Claims: IRS={irs_n}, FxFwd={fxfwd_n}, FxOpt={fxopt_n}, Xccy={xccy_n}",);
+fn discount_curve(
+    store: &ConstructedElementStore,
+    index: MarketIndex,
+) -> Result<DiscountTermStructure<f64>> {
+    store
+        .discount_curve(&index)
+        .ok_or_else(|| QSError::NotFoundErr(format!("{index} discount curve")))?
+        .to_f64_term_structure(MODEL_DAY_COUNTER)
+}
 
-    // ── 4. Wrap each trade in its own NettingSet ────────────────
-    let make_policy = || {
-        Box::new(SingleCurveCSADiscountPolicy::new(
-            MarketIndex::SOFR,
-            Currency::USD,
-        ))
+// The FX component borrows the rate models. The curve registry owns separate
+// models with the same parameters so we can reuse the calibrated schedule.
+fn curve_model<'a>(
+    configuration: &ModelConfiguration,
+    rates: &LGMRateModel<'_, f64>,
+    curve: &'a DiscountTermStructure<f64>,
+) -> Result<LGMRateModel<'a, f64>> {
+    let ModelConfiguration::LGM { lambda, .. } = configuration else {
+        return Err(QSError::InvalidValueErr(
+            "Expected LGM rate parameters".into(),
+        ));
     };
+    LGMRateModel::new_piecewise(*lambda, rates.sigma_schedule().to_vec(), curve)
+}
 
-    let mut netting_sets: HashMap<String, NettingSet> = HashMap::new();
-    netting_sets.insert(
-        "USD_IRS_5Y".to_string(),
-        NettingSet::new(irs_claims, make_policy()),
-    );
-    netting_sets.insert(
-        "FX_FWD_EURUSD_1Y".to_string(),
-        NettingSet::new(fxfwd_claims, make_policy()),
-    );
-    netting_sets.insert(
-        "FX_OPT_EURUSD_1Y".to_string(),
-        NettingSet::new(fxopt_claims, make_policy()),
-    );
-    netting_sets.insert(
-        "XCCY_USDEUR_3Y".to_string(),
-        NettingSet::new(xccy_claims, make_policy()),
-    );
+fn simulate(
+    quotes: &QuoteStore,
+    store: &ConstructedElementStore,
+    config: &LGMMarketConfig,
+    fixings: FixingStore,
+) -> ExampleResult<ExposureResult> {
+    let reference_date = quotes.reference_date();
+    let usd_curve = discount_curve(store, MarketIndex::SOFR)?;
+    let eur_curve = discount_curve(store, MarketIndex::ESTR)?;
+    let usd_config = config.rate_model(&MarketIndex::SOFR)?;
+    let eur_config = config.rate_model(&MarketIndex::ESTR)?;
+    let usd_rates =
+        LGMRateModel::from_configuration(usd_config, &usd_curve, store, quotes, Level::Mid)?;
+    let eur_rates =
+        LGMRateModel::from_configuration(eur_config, &eur_curve, store, quotes, Level::Mid)?;
+    let (fx_volatility, spot, correlation) = config.fx_params(Currency::EUR)?;
+    let eur_usd = LGMFXModel::new(&usd_rates, &eur_rates, fx_volatility, spot, correlation);
 
-    // ── 5. Inspector: assign indices & collect simulation requests
-    let fixing_pp = FixingPreprocessor::new(ref_date, DayCounter::Actual360, fixing_store);
-    let mut inspector = PreprocessorExecutor::new().with_preprocessor(Box::new(fixing_pp));
-    inspector.visit(netting_sets.values_mut());
-
-    let requests: Vec<_> = inspector.requests().to_vec();
-
-    // ── 5. Build LGM market model (USD domestic + EUR foreign) ──
-    // The SOFR model's sigma schedule is calibrated to the caplet vol surface
-    // SOFR parameters are calibrated from the market configured in
-    // models.json. ESTR uses fixed model parameters.
-    let n_paths: usize = model_config.n_paths;
-    let sofr_model = model_config.rate_model(&MarketIndex::SOFR)?;
-    let estr_model = model_config.rate_model(&MarketIndex::ESTR)?;
-    let (eur_fx_vol, eur_fx_spot, eur_fx_rho) = model_config.fx_params(Currency::EUR)?;
-
-    let build_usd_rate = || {
-        LgmRateModel::from_configuration(sofr_model, &usd_curve, &store, &quote_store, Level::Mid)
-    };
-    let build_eur_rate = || {
-        LgmRateModel::from_configuration(estr_model, &eur_curve, &store, &quote_store, Level::Mid)
-    };
-
-    // Rate model instances for FX model references (kept alive in scope)
-    let usd_rate_fx = build_usd_rate()?;
-    let eur_rate_fx = build_eur_rate()?;
-    let eur_fx = LgmFxModel::new(
-        &usd_rate_fx,
-        &eur_rate_fx,
-        eur_fx_vol,
-        eur_fx_spot,
-        eur_fx_rho,
-    );
-
-    // Separate instances for the curve models (moved into the market model)
-    let usd_rate = build_usd_rate()?;
-    let eur_rate = build_eur_rate()?;
-    let eur_rate_coll = build_eur_rate()?;
-    println!(
-        "SOFR LGM sigma schedule ({} calibrated pillars): {:?}",
-        usd_rate.sigma_schedule().len(),
-        usd_rate
-            .sigma_schedule()
-            .iter()
-            .map(|(t, s)| (format!("{t:.2}y"), format!("{:.4}", s)))
-            .collect::<Vec<_>>()
-    );
-
-    let mut model = LgmMarketModel::new(Currency::USD, MarketIndex::SOFR, ref_date, dc)
-        .with_n_paths(n_paths)
-        .with_seed(model_config.seed);
-
-    model.add_curve_model(MarketIndex::SOFR, usd_rate);
-    model.add_curve_model(MarketIndex::ESTR, eur_rate);
+    let mut model = LGMMarketModel::new(
+        Currency::USD,
+        MarketIndex::SOFR,
+        reference_date,
+        MODEL_DAY_COUNTER,
+    )
+    .with_n_paths(config.n_paths())
+    .with_seed(config.seed());
     model.add_curve_model(
-        MarketIndex::Collateral(Currency::EUR, Currency::USD),
-        eur_rate_coll,
+        MarketIndex::SOFR,
+        curve_model(usd_config, &usd_rates, &usd_curve)?,
     );
-    model.add_fx_model(Currency::EUR, eur_fx);
-    // Register EUR/USD FX spot index for the FX option
-    model.register_fx_spot_index(fx_spot_index, Currency::EUR);
+    model.add_curve_model(
+        MarketIndex::ESTR,
+        curve_model(eur_config, &eur_rates, &eur_curve)?,
+    );
+    // Assume zero cross-currency basis. The collateral curve shares both
+    // the initial €STR curve and its stochastic rate factor.
+    let collateral = MarketIndex::Collateral(Currency::EUR, Currency::USD);
+    model.add_curve_model(
+        collateral.clone(),
+        curve_model(eur_config, &eur_rates, &eur_curve)?,
+    );
+    model.set_curve_driver(collateral, MarketIndex::ESTR);
+    model.add_fx_model(Currency::EUR, eur_usd);
+    model.register_fx_spot_index(
+        MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?),
+        Currency::EUR,
+    );
 
-    // ── 6. Set evaluation dates and requests ────────────────────
-    let max_maturity = ref_date.advance(5, TimeUnit::Years)?;
-    let schedule = MakeSchedule::new(ref_date, max_maturity)
+    evaluate(reference_date, &mut model, fixings)
+}
+
+fn evaluate(
+    reference_date: Date,
+    model: &mut LGMMarketModel<'_, f64>,
+    fixings: FixingStore,
+) -> ExampleResult<ExposureResult> {
+    let mut netting_sets = portfolio(reference_date)?;
+    let fixing_preprocessor = FixingPreprocessor::new(reference_date, MODEL_DAY_COUNTER, fixings);
+    let mut inspector =
+        PreprocessorExecutor::new().with_preprocessor(Box::new(fixing_preprocessor));
+    inspector.visit(netting_sets.values_mut())?;
+
+    let horizon = reference_date.advance(5, TimeUnit::Years)?;
+    let schedule = MakeSchedule::new(reference_date, horizon)
         .with_frequency(Frequency::Monthly)
-        .build()
-        .expect("Failed to build evaluation schedule");
-    let dates = schedule.dates().clone();
-
-    model.set_evaluation_dates(dates.clone());
-    model.set_requests(requests);
-
-    // ── 7. Run ExposureEvaluator ────────────────────────────────
-    println!(
-        "Running ExposureEvaluator with {n_paths} paths over {} monthly dates...",
-        dates.len()
-    );
-
-    let evaluator = ExposureEvaluator::<f64>::new(dates.clone(), &model);
-
-    // Build evaluator map from netting sets.
-    let trades_map: HashMap<String, &[_]> = netting_sets
+        .build()?;
+    model.set_evaluation_dates(schedule.dates().clone());
+    model.set_requests(inspector.requests().to_vec());
+    let evaluator = ExposureEvaluator::<f64>::new(schedule.dates().clone(), model);
+    let claims = netting_sets
         .iter()
-        .map(|(id, ns)| (id.clone(), ns.claims()))
+        .map(|(id, set)| (id.clone(), set.claims()))
         .collect();
+    Ok(evaluator.evaluate(&claims)?)
+}
 
-    let result = evaluator.evaluate(&trades_map)?;
-    println!("Evaluation complete.");
-
-    // ── 8. Extract and print results ────────────────────────────
-    let times: Vec<f64> = dates
-        .iter()
-        .map(|d| dc.year_fraction(ref_date, *d))
-        .collect();
-
-    for cube in &result.cubes {
-        let epe = cube.epe();
-        let ene = cube.ene();
-        let ee = cube.ee();
-        println!("\nTrade: {}", cube.trade_id);
-        println!("{:<8} {:>14} {:>14} {:>14}", "Time", "EPE", "ENE", "EE");
-        for (i, t) in times.iter().enumerate() {
-            println!(
-                "{:<8.2} {:>14.2} {:>14.2} {:>14.2}",
-                t, epe[i], ene[i], ee[i]
-            );
+/// Empirical 95th percentile of positive exposure at each date. Include
+/// zero exposure for every path with negative NPV in the rank calculation.
+fn pfe_95(cube: &NPVCube) -> ExampleResult<Vec<f64>> {
+    let path_count = cube.npvs().len();
+    if path_count == 0 || cube.dates().is_empty() {
+        return Err("PFE requires at least one path and one date".into());
+    }
+    for path in cube.npvs() {
+        if path.len() != cube.dates().len() || !path.iter().all(|value| value.is_finite()) {
+            return Err(format!("Invalid NPV path for {}", cube.trade_id()).into());
         }
     }
 
-    // ── 9. Plot exposure profiles ───────────────────────────────
-    let example_dir = &manifest_dir;
-    for cube in &result.cubes {
-        let filename = format!("exposure_{}.png", cube.trade_id.to_lowercase());
-        let plot_path = example_dir.join(&filename);
-        cube.plot(plot_path.to_str().unwrap())?;
-        println!("Plot saved: {}", plot_path.display());
+    // Zero-based index of the nearest rank, ceil(0.95 * path_count).
+    let rank = path_count - path_count / 20 - 1;
+    let mut exposures = Vec::with_capacity(path_count);
+    let mut profile = Vec::with_capacity(cube.dates().len());
+    for date_index in 0..cube.dates().len() {
+        exposures.clear();
+        exposures.extend(cube.npvs().iter().map(|path| path[date_index].max(0.0)));
+        let (_, quantile, _) = exposures.select_nth_unstable_by(rank, f64::total_cmp);
+        profile.push(*quantile);
+    }
+    Ok(profile)
+}
+
+/// The call claim reads the expiry spot on each simulated path. A positive
+/// discounted payoff identifies an exercise path. Earlier exposure would
+/// require a conditional option value at each observation date.
+fn exercised_calls(cube: &NPVCube) -> ExampleResult<usize> {
+    let reference_date = cube.dates().first().ok_or("Missing call valuation date")?;
+    let expiry = reference_date.advance(1, TimeUnit::Years)?;
+    if !cube.dates().contains(&expiry) || cube.npvs().is_empty() {
+        return Err("The call requires simulated paths through its expiry".into());
+    }
+    let mut exercised = 0;
+    for path in cube.npvs() {
+        let payoff = *path.first().ok_or("Missing call payoff")?;
+        if !payoff.is_finite() || payoff < 0.0 {
+            return Err("Invalid discounted long call payoff".into());
+        }
+        exercised += usize::from(payoff > 0.0);
+    }
+    Ok(exercised)
+}
+
+fn report(cube: &NPVCube, output_dir: &Path) -> ExampleResult<()> {
+    if cube.trade_id() == CALL_ID {
+        println!("\n{CALL_ID} expired in the money on {} of {} simulated paths. Pre-expiry exposure requires conditional repricing.",
+            exercised_calls(cube)?, cube.npvs().len());
+        return Ok(());
     }
 
+    let pfe = pfe_95(cube)?;
+    let (epe, ene, mean_npv) = cube.exposure_profiles();
+    println!("\nNetting set {} (USD)", cube.trade_id());
+    println!(
+        "{:<10} {:>14} {:>14} {:>14} {:>14}",
+        "Date", "EPE", "ENE", "Mean NPV", "PFE 95%"
+    );
+    for (index, date) in cube.dates().iter().enumerate() {
+        println!(
+            "{date} {:>14.2} {:>14.2} {:>14.2} {:>14.2}",
+            epe[index], ene[index], mean_npv[index], pfe[index]
+        );
+    }
+    let plot_path = output_dir.join(format!("exposure_{}.png", cube.trade_id().to_lowercase()));
+    cube.plot(plot_path.to_str().ok_or("Invalid UTF-8 plot path")?)?;
+    println!("Mean exposure profiles saved to {}", plot_path.display());
     Ok(())
+}
+
+fn main() -> ExampleResult<()> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let data_dir = manifest.join("data");
+    let (quotes, store) = market(&data_dir)?;
+    let fixings = load_fixings(&data_dir.join("fixings.json"))?;
+    let config: LGMMarketConfig = read_json(&data_dir.join("models.json"))?;
+    println!(
+        "Reference date {} | {} paths | seed {}",
+        quotes.reference_date(),
+        config.n_paths(),
+        config.seed()
+    );
+    let result = simulate(&quotes, &store, &config, fixings)?;
+    let output_dir = manifest.join("../../target/pfe");
+    std::fs::create_dir_all(&output_dir)?;
+    for cube in result.cubes() {
+        report(cube, &output_dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pfe_uses_the_nearest_rank_including_zero_exposures() -> ExampleResult<()> {
+        let dates = vec![Date::new(2025, 1, 1), Date::new(2025, 2, 1)];
+        let mut paths: Vec<_> = (0..20)
+            .map(|path| {
+                vec![
+                    f64::from(path) - 10.0,
+                    if path == 19 { 100.0 } else { -1.0 },
+                ]
+            })
+            .collect();
+        let cube = NPVCube::new("swap".into(), dates.clone(), paths.clone());
+        // Rank 19 of 20 excludes the largest observation at each date.
+        assert_eq!(pfe_95(&cube)?, vec![8.0, 0.0]);
+        paths.push(vec![30.0, 20.0]);
+        let cube = NPVCube::new("swap".into(), dates, paths);
+        // Rank 20 of 21 includes the lower of the two positive February values.
+        assert_eq!(pfe_95(&cube)?, vec![9.0, 20.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn call_exercise_uses_discounted_payoff_before_settlement() -> ExampleResult<()> {
+        let cube = NPVCube::new(
+            CALL_ID.into(),
+            vec![Date::new(2025, 1, 1), Date::new(2026, 1, 1)],
+            vec![vec![100.0, 0.0], vec![0.0, 0.0]],
+        );
+        assert_eq!(exercised_calls(&cube)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pfe_rejects_empty_incomplete_and_nonfinite_paths() {
+        for paths in [vec![], vec![vec![]], vec![vec![f64::NAN]]] {
+            let cube = NPVCube::new("swap".into(), vec![Date::new(2025, 1, 1)], paths);
+            assert!(pfe_95(&cube).is_err());
+        }
+    }
 }

@@ -86,21 +86,21 @@ where
         for _ in 0..self.max_iter() {
             fval = f.call(&x)?;
             if fval.abs() < self.ftol() {
-                return Ok(OptimizerSolution {
+                return Ok(OptimizerSolution::new(
                     x,
-                    f: fval,
-                    status: SolutionStatus::Converged,
-                    jacobian: None,
-                });
+                    fval,
+                    SolutionStatus::Converged,
+                    None,
+                ));
             }
             x = x - self.step(&x, f, fval)?;
         }
-        Ok(OptimizerSolution {
+        Ok(OptimizerSolution::new(
             x,
-            f: fval,
-            status: SolutionStatus::NotConverged,
-            jacobian: None,
-        })
+            fval,
+            SolutionStatus::NotConverged,
+            None,
+        ))
     }
 }
 
@@ -127,10 +127,13 @@ mod test {
         let a3 = 1.421413741;
         let a4 = -1.453152027;
         let a5 = 1.061405429;
-        let poly = (a5 * t + a4).mul_add(t, a3).mul_add(t, a2).mul_add(t, a1);
+        let poly = f64::mul_add(a5, t, a4)
+            .mul_add(t, a3)
+            .mul_add(t, a2)
+            .mul_add(t, a1);
         let y = (poly * t).mul_add(-(-x * x).exp(), 1.0);
         let erf = sign * y;
-        0.5 * (1.0 + erf)
+        f64::midpoint(1.0, erf)
     }
 
     fn bs_price(spot: f64, sigma: f64, tau: f64, strike: f64, r: f64) -> Result<f64> {
@@ -204,7 +207,7 @@ mod test {
     }
 
     #[test]
-    fn example_test() {
+    fn example_test() -> crate::TestResult {
         let x0 = 0.5;
         let max_iter = 100;
         let solver = NewtonRaphson::new(x0, max_iter);
@@ -214,10 +217,11 @@ mod test {
         let tau = 1.0;
         let r = 0.05;
         let target_sigma = 0.2;
-        let target_price = bs_price(spot, target_sigma, tau, strike, r).unwrap();
+        let target_price = bs_price(spot, target_sigma, tau, strike, r)?;
         let problem = ImpliedBlackVol::new(spot, strike, tau, r, target_price);
 
         let result = solver.solve(&problem);
         println!("{result:?}");
+        Ok(())
     }
 }

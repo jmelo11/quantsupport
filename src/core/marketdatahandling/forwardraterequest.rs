@@ -1,10 +1,10 @@
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::marketdatahandling::marketdata::MarketData,
-    rates::interestrate::InterestRate,
+    indices::marketindex::MarketIndex,
+    time::date::Date,
     utils::errors::{QSError, Result},
 };
-use crate::{indices::marketindex::MarketIndex, time::date::Date};
 
 /// Request for a forward rate between two dates for a given market index.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -64,18 +64,10 @@ impl ForwardRateRequest {
                 QSError::NotFoundErr(format!("Projection curve for {}", self.market_index))
             })?;
         let curve = element.curve();
-        let growth = curve
-            .discount_factor(start)?
-            .div_val(curve.discount_factor(end)?);
+        let growth = curve.discount_factor(start)? / curve.discount_factor(end)?;
         let definition = self.market_index.rate_index_details()?.rate_definition();
-        Ok(InterestRate::<Recorded>::implied_rate(
-            growth,
-            definition.day_counter(),
-            definition.compounding(),
-            definition.frequency(),
-            definition.day_counter().year_fraction(start, end),
-        )?
-        .rate())
+        let years = definition.day_counter().year_fraction(start, end);
+        definition.rate_from_factor(growth, years)
     }
 
     /// Creates a new [`ForwardRateRequest`] with the specified market index and fixing date.

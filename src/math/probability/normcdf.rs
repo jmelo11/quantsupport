@@ -113,8 +113,8 @@ mod tests {
             assert!(cdf >= prev, "monotonicity at {x}");
             prev = cdf;
         }
-        assert!((37.5_f64).norm_cdf() == 1.0);
-        assert!((-37.5_f64).norm_cdf() == 0.0);
+        assert_eq!((37.5_f64).norm_cdf(), 1.0);
+        assert_eq!((-37.5_f64).norm_cdf(), 0.0);
     }
 
     #[test]

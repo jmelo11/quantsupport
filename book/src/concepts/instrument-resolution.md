@@ -80,8 +80,8 @@ This fragment uses an existing `market` and `pricer` to build and value a swap:
 ```rust,ignore
 let maker = MakeSwap::<Recorded>::default()
     .with_identifier("spot-5y".into())
-    .with_start_tenor(Period::from_str("0D")?)
-    .with_tenor(Period::from_str("5Y")?)
+    .with_start_tenor("0D".parse()?)
+    .with_maturity_tenor("5Y".parse()?)
     .with_notional(1_000_000.0)
     .with_fixed_rate(0.03)
     .with_currency(Currency::EUR)
@@ -107,7 +107,7 @@ Each tenor is measured from an anchor date:
 | Terms | Tenor method | Anchor |
 | --- | --- | --- |
 | Scheduled start | `with_start_tenor` | Context evaluation date |
-| Scheduled maturity | `with_tenor` / `with_maturity_tenor` | Constructed start |
+| Scheduled maturity | `with_maturity_tenor` | Constructed start |
 | First coupon | `with_first_coupon_tenor` | Constructed start |
 | Penultimate coupon | `with_next_to_last_coupon_tenor` | Maturity; usually a negative offset |
 | Equity/FX option or equity future expiry | `with_expiry_tenor` | Context evaluation date |
@@ -116,11 +116,14 @@ Each tenor is measured from an anchor date:
 | Swaption expiry | `with_expiry_tenor` | Context evaluation date |
 | Swaption underlying start | `with_start_tenor` | Expiry |
 | Swaption maturity | `with_swap_tenor` | Underlying start |
-| Rate future accrual end | `with_end_tenor` | Accrual start |
+| Caplet, floorlet or rate future accrual end | `with_end_tenor` | Accrual start |
 | Loan CPR observations | `with_prepayment_tenors` | Loan start |
 | Script events | `with_event_tenors` | Explicit script reference date or context date |
 
-Rules:
+For a caplet or floorlet, use `with_start_accrual_date` and
+`with_end_accrual_date` for the two accrual dates. The fixing and payment
+dates have their own setters. For a cap or floor strip, the builder sets
+the schedule and strike. Supply the notional and direction to `CapFloorTrade`.
 
 - A date setter and its tenor setter replace each other. The last one you call
   is used.

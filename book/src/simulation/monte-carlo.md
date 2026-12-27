@@ -22,7 +22,7 @@ paths, seed, frequency, and day counter.
 It converts the curves it needs to `f64` and generates Hull–White, LGM, or
 lognormal Brownian paths. Random numbers are standard normal draws from a
 seeded `StdRng`. This builder does not use the Sobol and antithetic draws of
-`LgmMarketModel`.
+`LGMMarketModel`.
 
 `GeneratedMonteCarloSimulation` stores the path values as `Recorded` numbers
 that are not linked to their inputs. It has no simulation pillars, so
@@ -43,8 +43,11 @@ S_{t+\Delta}=S_t\exp\left[
 - Calibrated term-volatility stripping matches total variance at the chosen
   expiries, but does not change this stepping rule.
 - Spot is the fixing on the reference date.
-- The rate \\(r\\) comes from the discount factor at the final date. The equity
-  carry is therefore constant over time, even if the curve is not flat.
+- Each step uses the initial discount curve through
+  \\(\exp(r\Delta)=D(0,t)/D(0,t+\Delta)\\). The implementation divides
+  each zero-rate simulated level by its own discount factor. With zero
+  dividends and volatility, the level at one year is \\(S_0/D(0,1)\\)
+  regardless of the path horizon.
 
 ## Hull–White representation
 
@@ -61,24 +64,42 @@ into a piecewise-constant sigma schedule and keeps a quality record for each
 instrument. Limits on the source range and the calibration Jacobian are
 described in [Volatility markets](../curves/volatility.md).
 
-The stored-path Hull–White generator uses an **Euler** step:
+The stored-path generator starts at \\(x_0=0\\). Over each observation
+interval \\([s,t]\\) it samples the exact conditional Gaussian distribution
+under the risk-neutral measure using one independent standard normal
+\\(Z\\):
 
 \\[
-x_{i+1}=x_i-a x_i\Delta_i+
-\sigma(t_{i+1})\sqrt{\Delta_i}Z_i.
+x_t=e^{-a(t-s)}x_s+\sqrt{Q(s,t)}Z,\qquad
+Q(s,t)=\int_s^t \sigma(u)^2e^{-2a(t-u)}\\,du.
 \\]
 
-It updates a variance estimate and adds a shift derived from the curve. This
-differs from the exact transitions used to value callable bonds. Refine the
-grid to measure discretization bias, and add paths to measure sampling error.
+The generator splits the variance integral at every volatility change.
+For example, if volatility changes at six months, the first six-month
+observation uses only the first volatility. An observation at nine months
+with no intervening dates uses both the first six months and the next three.
 
-Several low-level Hull–White formulas divide by the mean reversion. They do
-not support zero mean reversion. LGM, described below, does support zero
-lambda.
+To fit the initial curve, add the initial instantaneous forward rate and
+the covariance of the Gaussian state with its time integral:
+
+\\[
+r_t=f(0,t)+x_t+\int_0^t
+\sigma(u)^2 e^{-a(t-u)} B(u,t)\\,du.
+\\]
+
+For constant volatility, the covariance reduces to
+\\(\sigma^2 B(0,t)^2/2\\). The generator estimates the forward from the
+discount factors at \\(t\\) and \\(t+1/365\\). The curve must cover that
+interval. Numerical integration of simulated short rates to form discount
+factors still depends on the observation grid.
+
+Path generation supports the limit \\(B(s,t)=t-s\\) at zero mean reversion.
+Several analytical Hull–White formulas and the calibrator require positive
+mean reversion.
 
 ## LGM rates and numeraire
 
-`LgmRateModel` describes a rate factor with a loading \\(H\\), a volatility
+`LGMRateModel` describes a rate factor with a loading \\(H\\), a volatility
 loading \\(\alpha\\), and accumulated variance \\(\zeta\\):
 
 \\[
@@ -107,7 +128,7 @@ Under the measure of this numeraire, the domestic factor has no drift. Foreign
 rate factors get extra drift terms from their correlations with the domestic
 rate and FX.
 
-`LgmMarketModel` combines rate factors with supported FX and equity factors.
+`LGMMarketModel` combines rate factors with supported FX and equity factors.
 
 - FX spot is domestic currency per unit of foreign currency.
 - A curve-driver mapping lets another curve reuse a factor. The two curves keep

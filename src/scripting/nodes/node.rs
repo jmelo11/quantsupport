@@ -15,25 +15,44 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
+//! Expressions and statements that describe a financial payoff at an event date.
+//!
+//! A script represents market observations, accrued amounts and settlement
+//! instructions as [syntax tree nodes](crate::scripting::nodes::node::Node).
+//! Pricing resolves variables and market requests once, then evaluates the
+//! same instructions along each simulated path.
+
 use crate::{
     currencies::currency::Currency,
     scripting::nodes::traits::{ConstVisitable, NodeConstVisitor, NodeVisitor, Visitable},
     time::date::Date,
+    utils::errors::{QSError, Result},
 };
 
-// pub type ExprTree = Box<Node>;
-
-/// Common mutable-child access for AST node payloads.
+/// Mutable access to expressions when indexing or transforming a payoff.
 pub trait HasChildren {
-    /// Returns the child-node vector.
+    /// Returns the expressions in evaluation order.
     fn children(&mut self) -> &mut Vec<Node>;
 }
 
+/// Ordered expressions for a calculation or statements for one script event.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Payload for a node containing only ordered children.
 pub struct NodeData {
-    /// Ordered child expressions.
-    pub children: Vec<Node>,
+    children: Vec<Node>,
+}
+
+impl NodeData {
+    /// Collects expressions in the order in which the payoff evaluates them.
+    #[must_use]
+    pub const fn new(children: Vec<Node>) -> Self {
+        Self { children }
+    }
+
+    /// Returns the ordered operands or event statements.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
 }
 
 impl HasChildren for NodeData {
@@ -42,15 +61,18 @@ impl HasChildren for NodeData {
     }
 }
 
+/// Conditions joined by `and`, `or` or `not` in a conditional payoff.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Payload for a Boolean operator and its static truth analysis.
 pub struct BoolData {
-    /// Boolean operands.
-    pub children: Vec<Node>,
-    /// Whether static analysis proved the expression true.
-    pub always_true: bool,
-    /// Whether static analysis proved the expression false.
-    pub always_false: bool,
+    children: Vec<Node>,
+}
+
+impl BoolData {
+    /// Returns the logical conditions in script order.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
 }
 
 impl HasChildren for BoolData {
@@ -59,23 +81,42 @@ impl HasChildren for BoolData {
     }
 }
 
+/// Comparison of two payoff expressions, such as a fixing against a strike.
+///
+/// For a discrete observation the nearest values below and above the threshold
+/// determine the width of the call spread or butterfly used to smooth the payoff.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Payload for a comparison, including smoothing metadata.
 pub struct CompData {
-    /// Left- and right-hand expressions.
-    pub children: Vec<Node>,
-    /// Whether static analysis proved the comparison true.
-    pub always_true: bool,
-    /// Whether static analysis proved the comparison false.
-    pub always_false: bool,
-    /// Whether the comparison should remain discrete.
-    pub discrete: bool,
-    /// Smoothing width used by fuzzy evaluation.
-    pub eps: f64,
-    /// Lower smoothing boundary.
-    pub lb: f64,
-    /// Upper smoothing boundary.
-    pub rb: f64,
+    children: Vec<Node>,
+    discrete_bounds: Option<(f64, f64)>,
+}
+
+impl CompData {
+    /// Returns the expressions on the two sides of the comparison.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
+
+    /// Returns the lower and upper differences from the comparison threshold.
+    #[must_use]
+    pub const fn discrete_bounds(&self) -> Option<(f64, f64)> {
+        self.discrete_bounds
+    }
+
+    /// Sets the lower and upper differences used to smooth a discrete comparison.
+    ///
+    /// # Errors
+    /// Rejects nonfinite bounds and intervals that do not strictly contain zero.
+    pub fn set_discrete_bounds(&mut self, lower: f64, upper: f64) -> Result<()> {
+        if !lower.is_finite() || !upper.is_finite() || lower >= 0.0 || upper <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Discrete comparison bounds must be finite and straddle zero".into(),
+            ));
+        }
+        self.discrete_bounds = Some((lower, upper));
+        Ok(())
+    }
 }
 
 impl HasChildren for CompData {
@@ -84,15 +125,31 @@ impl HasChildren for CompData {
     }
 }
 
+/// Arithmetic expression with an optional value known before market simulation.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Payload for an arithmetic expression and its constant-folding result.
 pub struct ExprData {
-    /// Ordered operand expressions.
-    pub children: Vec<Node>,
-    /// Whether static analysis proved the expression constant.
-    pub is_constant: bool,
-    /// Constant value when `is_constant` is true.
-    pub const_value: f64,
+    children: Vec<Node>,
+    constant: Option<f64>,
+}
+
+impl ExprData {
+    /// Pairs the operands with their value if it is independent of the market path.
+    #[must_use]
+    pub const fn new(children: Vec<Node>, constant: Option<f64>) -> Self {
+        Self { children, constant }
+    }
+
+    /// Returns the value known before simulation, including a known zero.
+    #[must_use]
+    pub const fn constant(&self) -> Option<f64> {
+        self.constant
+    }
+
+    /// Returns the expressions used in the calculation.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
 }
 
 impl HasChildren for ExprData {
@@ -101,34 +158,111 @@ impl HasChildren for ExprData {
     }
 }
 
+/// Named payoff variable or numeric literal such as a strike or notional.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Variable or numeric-literal metadata.
 pub struct VarData {
-    /// Source-level variable name or literal spelling.
-    pub name: String,
-    /// Runtime variable-slot index.
-    pub id: Option<usize>,
-    /// Child expressions attached during parsing or transformation.
-    pub children: Vec<Node>,
-    /// Whether this node represents a compile-time constant.
-    pub is_constant: bool,
-    /// Compile-time numeric value.
-    pub const_value: f64,
-    /// Whether static analysis proved the value logically true.
-    pub always_true: bool,
-    /// Whether static analysis proved the value logically false.
-    pub always_false: bool,
+    name: String,
+    id: Option<usize>,
+    children: Vec<Node>,
+    const_value: f64,
 }
 
+impl VarData {
+    /// Variable name or decimal representation of a numeric literal.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Value of a [`Node::Constant`] expression.
+    #[must_use]
+    pub const fn const_value(&self) -> f64 {
+        self.const_value
+    }
+
+    /// Position of this variable in the values kept for one path.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Associates all evaluations of this variable with its position on the path.
+    pub const fn bind_variable(&mut self, id: usize) {
+        self.id = Some(id);
+    }
+}
+
+impl HasChildren for VarData {
+    fn children(&mut self) -> &mut Vec<Node> {
+        &mut self.children
+    }
+}
+
+/// Conditional payoff and the variables that may change in either branch.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Conditional-block metadata.
 pub struct IfData {
-    /// Condition followed by then/else branch statements.
-    pub children: Vec<Node>,
-    /// Index of the first else-branch statement, when present.
-    pub first_else: Option<usize>,
-    /// Runtime variable slots written by either branch.
-    pub affected_vars: Vec<usize>,
+    children: Vec<Node>,
+    first_else: Option<usize>,
+    affected_vars: Vec<usize>,
+}
+
+impl IfData {
+    /// Stores the condition before its two branches, retaining the order of statements.
+    #[must_use]
+    pub fn new(condition: Node, then_branch: Vec<Node>, else_branch: Option<Vec<Node>>) -> Self {
+        let mut children = vec![condition];
+        children.extend(then_branch);
+        let first_else = else_branch.as_ref().map(|_| children.len());
+        if let Some(statements) = else_branch {
+            children.extend(statements);
+        }
+        Self {
+            children,
+            first_else,
+            affected_vars: Vec::new(),
+        }
+    }
+
+    /// Returns the condition followed by the statements in both branches.
+    #[must_use]
+    pub fn statements(&self) -> &[Node] {
+        &self.children
+    }
+
+    /// Position of the first statement executed if the condition is false.
+    #[must_use]
+    pub const fn first_else(&self) -> Option<usize> {
+        self.first_else
+    }
+
+    /// Returns the condition, the true branch and the false branch in that order.
+    ///
+    /// # Errors
+    /// Rejects an incomplete conditional or an invalid branch boundary.
+    pub fn branches(&self) -> Result<(&Node, &[Node], &[Node])> {
+        let split = self.first_else.unwrap_or(self.children.len());
+        let (conditional, otherwise) = self
+            .children
+            .split_at_checked(split)
+            .ok_or_else(|| QSError::EvaluationErr("Invalid else branch in payoff".into()))?;
+        let (condition, then_branch) = conditional
+            .split_first()
+            .ok_or_else(|| QSError::EvaluationErr("Missing condition in payoff".into()))?;
+        Ok((condition, then_branch, otherwise))
+    }
+
+    /// Variables whose values may differ between the two branches.
+    #[must_use]
+    pub fn affected_vars(&self) -> &[usize] {
+        &self.affected_vars
+    }
+
+    /// Records each variable once so smoothed evaluation blends its two values once.
+    pub fn set_affected_vars(&mut self, mut variables: Vec<usize>) {
+        variables.sort_unstable();
+        variables.dedup();
+        self.affected_vars = variables;
+    }
 }
 
 impl HasChildren for IfData {
@@ -137,70 +271,201 @@ impl HasChildren for IfData {
     }
 }
 
+/// Financial underlying observed by a `Spot` expression.
 #[derive(Debug, Clone, PartialEq)]
-/// Underlying referenced by a `Spot` expression.
 pub enum SpotUnderlying {
-    /// FX spot `first`/`second` (price of one unit of `first` in `second`).
-    Fx {
+    /// Price of one unit of the first currency in units of the second.
+    FX {
         /// Base currency.
         first: Currency,
         /// Quote currency.
         second: Currency,
     },
-    /// Equity spot identified by ticker / index name.
+    /// Equity spot identified by ticker or index name.
     Equity(String),
 }
 
+/// Observation of an exchange rate or equity price on a simulated path.
 #[derive(Debug, Clone, PartialEq)]
-/// Metadata for a spot-market observation.
 pub struct SpotData {
-    /// Observed FX pair or equity.
-    pub underlying: SpotUnderlying,
-    /// Observation date; `None` means the current event date.
-    pub date: Option<Date>,
-    /// Indexed market-response slot.
-    pub id: Option<usize>,
+    underlying: SpotUnderlying,
+    date: Option<Date>,
+    id: Option<usize>,
 }
 
-#[derive(Default, Debug, Clone, PartialEq)]
-/// Metadata for a discount-factor request.
-pub struct DfData {
-    /// Discount-factor maturity date.
-    pub date: Date,
-    /// Optional curve identifier; local discounting is used when absent.
-    pub curve: Option<String>,
-    /// Indexed market-response slot.
-    pub id: Option<usize>,
+impl SpotData {
+    /// FX pair or equity whose price the script observes.
+    #[must_use]
+    pub const fn underlying(&self) -> &SpotUnderlying {
+        &self.underlying
+    }
+
+    /// Explicit observation date. An omitted date uses the current event date.
+    #[must_use]
+    pub const fn date(&self) -> Option<Date> {
+        self.date
+    }
+
+    /// Position in the event's FX or equity observations.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Assigns the position of the requested market observation.
+    pub const fn bind_observation(&mut self, id: usize) {
+        self.id = Some(id);
+    }
 }
 
+/// Discount factor from the event date to the requested maturity.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Metadata for a forward-rate index observation.
+pub struct DFData {
+    date: Date,
+    curve: Option<String>,
+    id: Option<usize>,
+}
+
+impl DFData {
+    /// Maturity of the discount factor.
+    #[must_use]
+    pub const fn date(&self) -> Date {
+        self.date
+    }
+
+    /// Explicit curve name. An omitted name selects the local discount curve.
+    #[must_use]
+    pub fn curve(&self) -> Option<&str> {
+        self.curve.as_deref()
+    }
+
+    /// Position in the event's discount factors.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Assigns the position of the requested discount factor.
+    pub const fn bind_observation(&mut self, id: usize) {
+        self.id = Some(id);
+    }
+}
+
+/// Forward rate for a named benchmark and an explicit accrual period.
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct RateIndexData {
-    /// Market-index identifier.
-    pub name: String,
-    /// Accrual start date.
-    pub start: Date,
-    /// Accrual end date.
-    pub end: Date,
-    /// Indexed market-response slot.
-    pub id: Option<usize>,
+    name: String,
+    start: Date,
+    end: Date,
+    id: Option<usize>,
 }
 
+impl RateIndexData {
+    /// Name of the interest rate benchmark.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Start of the accrual period.
+    #[must_use]
+    pub const fn start(&self) -> Date {
+        self.start
+    }
+
+    /// End of the accrual period.
+    #[must_use]
+    pub const fn end(&self) -> Date {
+        self.end
+    }
+
+    /// Position in the event's forward rates.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Assigns the position of the requested rate.
+    pub const fn bind_observation(&mut self, id: usize) {
+        self.id = Some(id);
+    }
+}
+
+/// Payment amount, settlement date and currency for a `pays` instruction.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Metadata for a discounted payment expression.
 pub struct PaysData {
-    /// Paid amount expression and optional supporting children.
-    pub children: Vec<Node>,
-    /// Payment date; `None` uses the current event date.
-    pub date: Option<Date>,
-    /// Payment currency; `None` uses the local currency.
-    pub currency: Option<Currency>,
-    /// Payment identifier assigned during indexing.
-    pub id: Option<usize>,
-    /// Discount-factor response slot.
-    pub df_id: Option<usize>,
-    /// FX conversion response slot.
-    pub spot_id: Option<usize>,
+    children: Vec<Node>,
+    date: Option<Date>,
+    currency: Option<Currency>,
+    id: Option<usize>,
+    df_id: Option<usize>,
+    spot_id: Option<usize>,
+}
+
+impl PaysData {
+    /// Creates a payment before its market observations have been assigned.
+    #[must_use]
+    pub const fn new(children: Vec<Node>, date: Option<Date>, currency: Option<Currency>) -> Self {
+        Self {
+            children,
+            date,
+            currency,
+            id: None,
+            df_id: None,
+            spot_id: None,
+        }
+    }
+
+    /// Returns the expressions that determine the cash amount.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
+
+    /// Settlement date. An omitted date selects the current event date.
+    #[must_use]
+    pub const fn date(&self) -> Option<Date> {
+        self.date
+    }
+
+    /// Payment currency. An omitted currency selects the script's local currency.
+    #[must_use]
+    pub const fn currency(&self) -> Option<Currency> {
+        self.currency
+    }
+
+    /// Identifier used to evaluate this payment as an individual contingent claim.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Assigns this payment's position among the script's cashflows.
+    pub const fn bind_payment(&mut self, id: usize) {
+        self.id = Some(id);
+    }
+
+    /// Position of the discount factor for the payment date.
+    #[must_use]
+    pub const fn df_id(&self) -> Option<usize> {
+        self.df_id
+    }
+
+    /// Selects the discount factor for the payment date.
+    pub const fn bind_discount(&mut self, id: usize) {
+        self.df_id = Some(id);
+    }
+
+    /// Position of the FX rate for conversion into the local currency.
+    #[must_use]
+    pub const fn spot_id(&self) -> Option<usize> {
+        self.spot_id
+    }
+
+    /// Selects the FX rate for converting the payment to local currency.
+    pub const fn bind_fx(&mut self, id: usize) {
+        self.spot_id = Some(id);
+    }
 }
 
 impl HasChildren for PaysData {
@@ -209,17 +474,49 @@ impl HasChildren for PaysData {
     }
 }
 
+/// Repeated payoff instructions applied to each value of a range or list.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Metadata for a `for each` loop.
 pub struct ForEachData {
-    /// Loop-variable name.
-    pub var: String,
-    /// Runtime loop-variable slot.
-    pub id: Option<usize>,
-    /// Loop-body statements.
-    pub children: Vec<Node>,
-    /// Iterable expression.
-    pub node: Box<Node>,
+    var: String,
+    id: Option<usize>,
+    children: Vec<Node>,
+    node: Box<Node>,
+}
+
+impl ForEachData {
+    /// Name that holds each successive value.
+    #[must_use]
+    pub fn variable(&self) -> &str {
+        &self.var
+    }
+
+    /// Position of the current loop value among the script variables.
+    #[must_use]
+    pub const fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    /// Assigns the variable used for the current loop value.
+    pub const fn bind_variable(&mut self, id: usize) {
+        self.id = Some(id);
+    }
+
+    /// Expression that provides the range or list.
+    #[must_use]
+    pub fn iterable(&self) -> &Node {
+        &self.node
+    }
+
+    /// Mutable range or list expression for market and variable indexing.
+    pub fn iterable_mut(&mut self) -> &mut Node {
+        &mut self.node
+    }
+
+    /// Statements evaluated for each value.
+    #[must_use]
+    pub fn statements(&self) -> &[Node] {
+        &self.children
+    }
 }
 
 impl HasChildren for ForEachData {
@@ -228,13 +525,30 @@ impl HasChildren for ForEachData {
     }
 }
 
+/// Selection of one value from a payoff array using a calculated index.
 #[derive(Default, Debug, Clone, PartialEq)]
-/// Metadata for array indexing.
 pub struct IndexData {
-    /// Indexed collection expression.
-    pub children: Vec<Node>,
-    /// Index expression.
-    pub index: Box<Node>,
+    children: Vec<Node>,
+    index: Box<Node>,
+}
+
+impl IndexData {
+    /// Expressions supplying the array.
+    #[must_use]
+    pub fn operands(&self) -> &[Node] {
+        &self.children
+    }
+
+    /// Expression giving the element position in the array.
+    #[must_use]
+    pub fn index(&self) -> &Node {
+        &self.index
+    }
+
+    /// Mutable index expression for variable and market indexing.
+    pub fn index_mut(&mut self) -> &mut Node {
+        &mut self.index
+    }
 }
 
 impl HasChildren for IndexData {
@@ -261,7 +575,7 @@ pub enum Node {
     /// FX or equity spot observation.
     Spot(SpotData),
     /// Discount-factor observation.
-    Df(DfData),
+    DF(DFData),
     /// Forward-rate index observation.
     RateIndex(RateIndexData),
     /// Discounted payment into an accumulator.
@@ -421,11 +735,8 @@ impl Node {
         Node::Variable(VarData {
             name,
             id: None,
-            is_constant: false,
             const_value: 0.0,
             children: Vec::new(),
-            always_true: false,
-            always_false: false,
         })
     }
 
@@ -434,11 +745,8 @@ impl Node {
         Node::Variable(VarData {
             name,
             id: Some(id),
-            is_constant: false,
             const_value: 0.0,
             children: Vec::new(),
-            always_true: false,
-            always_false: false,
         })
     }
 
@@ -510,11 +818,8 @@ impl Node {
         Node::Constant(VarData {
             name: value.to_string(),
             id: None,
-            is_constant: true,
             const_value: value,
             children: Vec::new(),
-            always_true: false,
-            always_false: false,
         })
     }
 
@@ -699,7 +1004,7 @@ impl Node {
     /// Creates an FX spot observation.
     pub fn new_spot(first: Currency, second: Currency, date: Option<Date>) -> Node {
         Node::Spot(SpotData {
-            underlying: SpotUnderlying::Fx { first, second },
+            underlying: SpotUnderlying::FX { first, second },
             date,
             id: None,
         })
@@ -716,7 +1021,7 @@ impl Node {
 
     /// Creates a discount-factor observation.
     pub fn new_df(date: Date, curve: Option<String>) -> Node {
-        Node::Df(DfData {
+        Node::DF(DFData {
             date,
             curve,
             id: None,
@@ -802,7 +1107,7 @@ impl Node {
             Node::Range(data) => data.children.push(child),
             Node::List(data) => data.children.push(child),
             Node::Spot(_) => panic!("Cannot add child to spot node"),
-            Node::Df(_) => panic!("Cannot add child to df node"),
+            Node::DF(_) => panic!("Cannot add child to df node"),
             Node::RateIndex(_) => panic!("Cannot add child to rate index node"),
             Node::True => panic!("Cannot add child to true node"),
             Node::False => panic!("Cannot add child to false node"),
@@ -853,7 +1158,7 @@ impl Node {
             Node::List(data) => &data.children,
             Node::ForEach(data) => &data.children,
             Node::Spot(_) => panic!("Cannot get children from spot node"),
-            Node::Df(_) => panic!("Cannot get children from df node"),
+            Node::DF(_) => panic!("Cannot get children from df node"),
             Node::RateIndex(_) => {
                 panic!("Cannot get children from rate index node")
             }
@@ -906,7 +1211,7 @@ impl Node {
             Node::List(data) => &mut data.children,
             Node::ForEach(data) => &mut data.children,
             Node::Spot(_) => panic!("Cannot get children from spot node"),
-            Node::Df(_) => panic!("Cannot get children from df node"),
+            Node::DF(_) => panic!("Cannot get children from df node"),
             Node::RateIndex(_) => {
                 panic!("Cannot get children from rate index node")
             }
@@ -929,5 +1234,43 @@ impl ConstVisitable for Node {
     type Output = ();
     fn const_accept(&self, visitor: &impl NodeConstVisitor) {
         visitor.const_visit(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompData, IfData, Node};
+    use crate::utils::errors::Result;
+
+    #[test]
+    fn conditional_preserves_an_empty_true_branch_and_both_payment_amounts() -> Result<()> {
+        let payments = vec![Node::new_constant(100.0), Node::new_constant(25.0)];
+        let conditional = IfData::new(Node::False, Vec::new(), Some(payments));
+        let (condition, when_true, when_false) = conditional.branches()?;
+        assert_eq!(condition, &Node::False);
+        assert!(when_true.is_empty());
+        assert_eq!(
+            when_false,
+            &[Node::new_constant(100.0), Node::new_constant(25.0)]
+        );
+        assert!(IfData::default().branches().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_discrete_comparison_needs_observations_on_both_sides_of_the_strike() -> Result<()> {
+        let mut comparison = CompData::default();
+        assert_eq!(comparison.discrete_bounds(), None);
+        comparison.set_discrete_bounds(-0.02, 0.01)?;
+        for (lower, upper) in [
+            (0.0, 0.01),
+            (-0.01, 0.0),
+            (f64::NAN, 1.0),
+            (-1.0, f64::INFINITY),
+        ] {
+            assert!(comparison.set_discrete_bounds(lower, upper).is_err());
+        }
+        assert_eq!(comparison.discrete_bounds(), Some((-0.02, 0.01)));
+        Ok(())
     }
 }

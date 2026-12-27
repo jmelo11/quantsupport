@@ -1,4 +1,4 @@
-//! Cross-branch timings and complete numerical snapshots of XvaEngine::run.
+//! Cross-branch timings and complete numerical snapshots of XVAEngine::run.
 
 use std::{
     collections::HashMap,
@@ -69,7 +69,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     println!("Reference date: {ref_date}");
 
     // FX spot: 1 CLP = 1/900 USD  (i.e. 900 CLP per 1 USD)
-    let mut fx_store = FxStore::new();
+    let mut fx_store = FXStore::new();
     fx_store.add_fx_rate(
         Currency::CLP,
         Currency::USD,
@@ -145,11 +145,11 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     // `"driver": "ICP"`, so it is simulated with the ICP model's factor and
     // calibrated vols on top of its own FX-implied initial term structure
     // (deterministic cross-currency basis).
-    let mut config: XvaEngineConfig =
+    let mut config: XVAEngineConfig =
         serde_json::from_reader(File::open(data_dir.join("xva_config.json"))?)?;
-    config.n_paths = benchmark_paths;
+    config = config.with_n_paths(benchmark_paths);
 
-    let mut engine = XvaEngine::new(&ctx, config)?;
+    let mut engine = XVAEngine::new(&ctx, config)?;
 
     // Both trades share the same CSA → single netting set.
     // The client's CSA terms carry the collateral treatment and the
@@ -157,18 +157,18 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     // OIS-vs-TermSOFR basis implied by the bootstrapped funding curve
     // (`funding_index`) with the bank's own funding spread curve over
     // TermSOFR (`funding_spread_curve`).
-    let mut csa: CsaTerms = serde_json::from_reader(File::open(data_dir.join("csa_terms.json"))?)?;
+    let mut csa: CSATerms = serde_json::from_reader(File::open(data_dir.join("csa_terms.json"))?)?;
     if let Some(margin) = margin_override {
-        csa.variation_margin = margin;
+        csa = csa.with_variation_margin(margin);
     }
-    let margin_enabled = csa.variation_margin;
+    let margin_enabled = csa.variation_margin();
     println!(
         "CSA: variation margin = {}, thresholds = {}/{}, MTA = {} {}.",
-        csa.variation_margin,
-        csa.counterparty_threshold,
-        csa.own_threshold,
-        csa.minimum_transfer_amount,
-        csa.collateral_currency
+        csa.variation_margin(),
+        csa.counterparty_threshold(),
+        csa.own_threshold(),
+        csa.minimum_transfer_amount(),
+        csa.collateral_currency()
     );
     let n_claims = irs_claims.len() + xccy_claims.len();
     let mut all_claims = irs_claims;
@@ -198,7 +198,7 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         initial_preparation_ms = preparation_ms;
         let _ = engine.run(&mut netting_sets)?;
         let start = Instant::now();
-        let mut current_fx = FxStore::new();
+        let mut current_fx = FXStore::new();
         current_fx.add_fx_rate(
             Currency::CLP,
             Currency::USD,
@@ -236,13 +236,13 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         "market_context_update_ms":market_context_update_ms,
         "engine_market_update_ms":engine_market_update_ms, "reused_code":reused_code,
         "first_run_ms":first_run_ms, "median_run_ms":times[times.len()/2],
-        "sensitivities":result.sensitivities,
-        "values":result.xva_values.as_ref().map(|values| values.iter().map(|v| serde_json::json!({"netting_set":v.netting_set,"measure":v.measure,"value":v.value})).collect::<Vec<_>>()),
-        "cubes":result.cubes.iter().map(|cube| serde_json::json!({"trade_id":cube.trade_id,"dates":cube.dates.iter().map(ToString::to_string).collect::<Vec<_>>(),"npvs":cube.npvs})).collect::<Vec<_>>()
+        "sensitivities":result.sensitivities(),
+        "values":result.xva_values().map(|values| values.iter().map(|v| serde_json::json!({"netting_set":v.netting_set(),"measure":v.measure(),"value":v.value()})).collect::<Vec<_>>()),
+        "cubes":result.cubes().iter().map(|cube| serde_json::json!({"trade_id":cube.trade_id(),"dates":cube.dates().iter().map(ToString::to_string).collect::<Vec<_>>(),"npvs":cube.npvs()})).collect::<Vec<_>>()
     });
     if let Some(path) = args.get(3) {
         fs::write(path, serde_json::to_vec(&output)?)?;
     }
-    println!("Same XvaEngine::run; setup={setup_ms:.3} ms; first run={first_run_ms:.3} ms; median run={:.3} ms", times[times.len()/2]);
+    println!("Same XVAEngine::run; setup={setup_ms:.3} ms; first run={first_run_ms:.3} ms; median run={:.3} ms", times[times.len()/2]);
     Ok(())
 }

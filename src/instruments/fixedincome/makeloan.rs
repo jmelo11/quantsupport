@@ -639,7 +639,7 @@ impl<T: Scalar> MakeInstrument for MakeLoan<T> {
             let start = resolved
                 .start_date
                 .ok_or_else(|| QSError::ValueNotSetErr("Loan start date".into()))?;
-            resolved.prepayment = Some(PrepaymentModelConfiguration::CprCurve(
+            resolved.prepayment = Some(PrepaymentModelConfiguration::CPRCurve(
                 self.prepayment_tenors
                     .iter()
                     .map(|(tenor, rate)| {
@@ -1087,13 +1087,16 @@ mod tests {
             .with_maturity_date(Date::new(2028, 1, 1))
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)
-            .with_coupons(vec![CashflowType::fixed(0.06)])
+            .with_coupons(vec![CashflowType::fixed(0.06, DayCounter::Actual365)])
     }
 
     #[test]
     fn coupon_lists_repeat_the_last_entry_and_reject_invalid_shapes() -> Result<()> {
         let loan = default_loan_builder()
-            .with_coupons(vec![CashflowType::fixed(0.03), CashflowType::fixed(0.05)])
+            .with_coupons(vec![
+                CashflowType::fixed(0.03, DayCounter::Actual365),
+                CashflowType::fixed(0.05, DayCounter::Actual365),
+            ])
             .build()?;
         let rates = loan
             .contractual_leg()
@@ -1112,7 +1115,7 @@ mod tests {
         assert!(rates[1..].iter().all(|rate| (*rate - 0.05).abs() < 1e-14));
         assert!(default_loan_builder().with_coupons(vec![]).build().is_err());
         assert!(default_loan_builder()
-            .with_coupons(vec![CashflowType::fixed(0.03); 25])
+            .with_coupons(vec![CashflowType::fixed(0.03, DayCounter::Actual365); 25])
             .build()
             .is_err());
         assert!(default_loan_builder()
@@ -1127,26 +1130,26 @@ mod tests {
 
     #[test]
     fn coupon_index_transitions_start_independent_reset_grids() -> Result<()> {
-        let mut coupons = vec![CashflowType::fixed(0.03); 6];
+        let mut coupons = vec![CashflowType::fixed(0.03, DayCounter::Actual365); 6];
         coupons.push(CashflowType::floating(
             MarketIndex::EURIBOR12m,
             0.01,
             None,
             None,
-        ));
+        )?);
         coupons.push(CashflowType::floating(
             MarketIndex::EURIBOR12m,
             0.02,
             None,
             None,
-        ));
+        )?);
         coupons.extend(vec![
             CashflowType::floating(
                 MarketIndex::EURIBOR12m,
                 0.01,
                 None,
                 None
-            );
+            )?;
             4
         ]);
         coupons.push(CashflowType::floating(
@@ -1154,7 +1157,7 @@ mod tests {
             0.005,
             None,
             None,
-        ));
+        )?);
         let loan = default_loan_builder().with_coupons(coupons).build()?;
         let observations = loan.coupon_rate_observations();
         assert!(observations[..6].iter().all(Option::is_none));
@@ -1189,7 +1192,7 @@ mod tests {
         ] {
             let start = Date::new(2026, 1, 1);
             let mut coupon =
-                FloatingRateCoupon::new(1.0, 0.01, MarketIndex::EURIBOR12m, start, start, start);
+                FloatingRateCoupon::new(1.0, 0.01, MarketIndex::EURIBOR12m, start, start, start)?;
             if let Some(basis) = basis {
                 coupon.set_day_counter(basis);
             }
@@ -1310,7 +1313,7 @@ mod tests {
         ] {
             assert_eq!(index.rate_index_details()?.frequency(), frequency);
             let loan = default_loan_builder()
-                .with_coupons(vec![CashflowType::floating(index, 0.01, None, None)])
+                .with_coupons(vec![CashflowType::floating(index, 0.01, None, None)?])
                 .with_initial_amortization_rate(0.05)
                 .build()?;
             let requests: Vec<_> = loan.coupon_rate_observations().iter().flatten().collect();
@@ -1320,11 +1323,7 @@ mod tests {
             let first = requests[0];
             assert_eq!(
                 first.end_date(),
-                Some(
-                    Date::new(2026, 1, 1)
-                        .advance(period.length(), period.units())
-                        .expect("valid date advancement")
-                )
+                Some(Date::new(2026, 1, 1).advance(period.length(), period.units())?)
             );
             let distinct = requests
                 .iter()
@@ -1338,7 +1337,7 @@ mod tests {
     fn prepayment_does_not_modify_contractual_cashflows() -> Result<()> {
         let plain = default_loan_builder().build()?;
         let prepaying = default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(1.0))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(1.0))
             .build()?;
         let principals = |loan: &Loan<f64>| {
             loan.contractual_leg()
@@ -1369,7 +1368,7 @@ mod tests {
         };
         assert_eq!(coupons(&plain), coupons(&prepaying));
         let ad: Loan<Recorded> =
-            prepaying.into_scalar(Arc::new(PrepaymentModelConfiguration::Cpr(1.0)));
+            prepaying.into_scalar(Arc::new(PrepaymentModelConfiguration::CPR(1.0)));
         assert_eq!(ad.notional(), 100_000.0);
         Ok(())
     }
@@ -1377,14 +1376,14 @@ mod tests {
     #[test]
     fn custom_prepayment_uses_plain_builder_scalars() -> Result<()> {
         let builder = default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(1.0))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(1.0))
             .with_custom_prepayment_model(|state: &PrepaymentModelState<f64>| {
                 Ok(
                     (state.contractual_coupon_rate() - state.refinancing_benchmark_rate()).max(0.0)
                         * state.interval_year_fraction(),
                 )
             });
-        let loan = builder.clone().build()?;
+        let loan = builder.build()?;
         let state = PrepaymentModelState::new(
             Date::new(2026, 1, 1),
             Date::new(2026, 4, 1),
@@ -1411,7 +1410,7 @@ mod tests {
             .with_maturity_date(Date::new(2028, 1, 1))
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)
-            .with_coupons(vec![CashflowType::fixed(0.06)])
+            .with_coupons(vec![CashflowType::fixed(0.06, DayCounter::Actual365)])
             .with_custom_prepayment_model(|state: &PrepaymentModelState<Recorded>| {
                 Ok(
                     (state.contractual_coupon_rate() - state.refinancing_benchmark_rate())
@@ -1452,7 +1451,7 @@ mod tests {
             .build()?;
         let contractual_cashflows = cashflows(loan.contractual_leg())?;
         let trade_date = Date::new(2026, 1, 15);
-        let trade = LoanTrade::new(loan, trade_date, Side::PayShort);
+        let trade = LoanTrade::new(loan, trade_date, Side::ShortPay);
         let converted = trade.into_scalar::<Recorded>(Arc::new(configuration.clone()));
         assert!(converted
             .instrument()
@@ -1478,7 +1477,7 @@ mod tests {
 
         let roundtrip = converted.into_scalar::<f64>(Arc::new(configuration));
         assert_eq!(roundtrip.trade_date(), trade_date);
-        assert_eq!(roundtrip.side(), Side::PayShort);
+        assert_eq!(roundtrip.side(), Side::ShortPay);
         let loan = roundtrip.instrument();
         assert_eq!(loan.identifier(), "LOAN");
         assert_eq!(loan.notional(), 100_000.0);
@@ -1508,7 +1507,7 @@ mod tests {
             },
         ] {
             let loan = default_loan_builder()
-                .with_coupons(vec![CashflowType::fixed(0.0)])
+                .with_coupons(vec![CashflowType::fixed(0.0, DayCounter::Actual365)])
                 .with_repayment_structure(structure)
                 .with_maturity_date(Date::new(2027, 1, 15))
                 .build()?;
@@ -1529,7 +1528,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn invalid_terms_and_missing_floating_amortization_are_rejected() {
+    fn invalid_terms_and_missing_floating_amortization_are_rejected() -> Result<()> {
         assert!(MakeLoan::<f64>::default().build().is_err());
         assert!(default_loan_builder().with_notional(-1.0).build().is_err());
         assert!(default_loan_builder()
@@ -1538,7 +1537,7 @@ mod tests {
                 0.01,
                 None,
                 None
-            )])
+            )?])
             .build()
             .is_err());
         assert!(default_loan_builder()
@@ -1550,7 +1549,7 @@ mod tests {
             .build()
             .is_err());
         assert!(default_loan_builder()
-            .with_prepayment_configuration(PrepaymentModelConfiguration::Cpr(1.1))
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(1.1))
             .build()
             .is_err());
         assert!(default_loan_builder()
@@ -1559,6 +1558,7 @@ mod tests {
             })
             .build()
             .is_err());
+        Ok(())
     }
     #[test]
     fn generic_constructor_accepts_custom_contract_without_builder_metadata() -> Result<()> {
@@ -1634,7 +1634,7 @@ mod resolution_tests {
             0.01,
             Some(0.02),
             Some(0.06),
-        )]);
+        )?]);
         let automatic = maker.build_using(&market)?;
         let explicit = maker
             .with_start_date(reference())
@@ -1668,14 +1668,14 @@ mod resolution_tests {
         let market = empty_market(reference());
         let ctx = &market;
         let fixed = loan()?
-            .with_coupons(vec![CashflowType::fixed(0.04)])
+            .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
             .build_using(ctx)?;
         let bullet = loan()?
             .with_repayment_structure(LoanRepaymentStructure::Bullet)
             .build_using(ctx)?;
         assert_eq!(fixed.notional(), bullet.notional());
         let prepaid = loan()?
-            .with_coupons(vec![CashflowType::fixed(0.04)])
+            .with_coupons(vec![CashflowType::fixed(0.04, DayCounter::Actual365)])
             .with_prepayment_tenors(vec![(p("0D")?, 0.1), (p("1Y")?, 0.2)])
             .build_using(ctx)?;
         assert_eq!(prepaid.notional(), fixed.notional());

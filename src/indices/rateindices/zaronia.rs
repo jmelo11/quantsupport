@@ -1,4 +1,4 @@
-//! ZARONIA conventions, checked against QuantLib 5f4811e7e03b.
+//! ZARONIA conventions.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ rate_index! {
     ZARONIAIndex {
         market_index: ZARONIA,
         currency: ZAR,
-        calendar: Calendar::SouthAfrica(SouthAfrica::new()),
+        calendar: Calendar::SouthAfrica(SouthAfrica::default()),
         fixing_lag: 0,
         day_counter: Actual365,
         compounding: Simple,

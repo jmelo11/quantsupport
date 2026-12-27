@@ -17,7 +17,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     models::modelconfiguration::SimulationConfiguration,
     quotes::{
-        fixingstore::FixingStore, fxstore::FxStore, quote::Level, quoteselector::QuoteSelector,
+        fixingstore::FixingStore, fxstore::FXStore, quote::Level, quoteselector::QuoteSelector,
         quotestore::QuoteStore,
     },
     rates::bootstrapping::{
@@ -61,7 +61,7 @@ pub struct PricingContext {
     /// The fixing store provides access to historical fixing values for indices and other reference data.
     fixing_store: FixingStore,
     /// Exchange rate store for FX spot rates used in cross-currency discounting.
-    fx_store: FxStore,
+    fx_store: FXStore,
     /// Curve specifications for curve construction.    
     curve_configurations: Vec<CurveConfiguration>,
     /// Direct quote-based dividend curve specifications.
@@ -105,7 +105,7 @@ impl PricingContext {
     fn invalidate_market(&mut self) {
         self.snapshot_timestamp = None;
         self.market_advancement_details = None;
-        self.request_cache = MarketCache::default();
+        self.request_cache = MarketCache::for_context();
         self.constructed_elements = self.supplied_elements.clone();
     }
 
@@ -131,7 +131,7 @@ impl PricingContext {
             quote_store: QuoteStore::default(),
             quote_level: Level::Mid,
             fixing_store: FixingStore::default(),
-            fx_store: FxStore::default(),
+            fx_store: FXStore::default(),
             curve_configurations: Vec::new(),
             dividend_curve_configurations: Vec::new(),
             credit_curve_configurations: Vec::new(),
@@ -140,7 +140,7 @@ impl PricingContext {
             simulation_configurations: Vec::new(),
             pricer_configurations: Vec::new(),
             constructed_elements: ConstructedElementStore::default(),
-            request_cache: MarketCache::default(),
+            request_cache: MarketCache::for_context(),
             supplied_elements: ConstructedElementStore::default(),
             snapshot_timestamp: None,
             market_advancement_details: None,
@@ -218,7 +218,7 @@ impl PricingContext {
 
     /// Returns the exchange rate store.
     #[must_use]
-    pub const fn fx_store(&self) -> &FxStore {
+    pub const fn fx_store(&self) -> &FXStore {
         &self.fx_store
     }
 
@@ -272,7 +272,7 @@ impl PricingContext {
 
     /// Sets the FX store.
     #[must_use]
-    pub fn with_fx_store(mut self, fx_store: FxStore) -> Self {
+    pub fn with_fx_store(mut self, fx_store: FXStore) -> Self {
         self.invalidate_market();
         self.fx_store = fx_store;
         self
@@ -285,7 +285,7 @@ impl PricingContext {
         constructed_elements: ConstructedElementStore,
     ) -> Self {
         self.snapshot_timestamp = None;
-        self.request_cache = MarketCache::default();
+        self.request_cache = MarketCache::for_context();
         self.supplied_elements = constructed_elements.clone();
         self.constructed_elements = constructed_elements;
         self
@@ -428,7 +428,7 @@ impl PricingContext {
     /// Returns a mutable reference to the constructed elements store.
     pub fn constructed_elements_mut(&mut self) -> &mut ConstructedElementStore {
         self.snapshot_timestamp = None;
-        self.request_cache.clear();
+        self.request_cache = MarketCache::for_context();
         &mut self.constructed_elements
     }
 
@@ -458,7 +458,7 @@ impl PricingContext {
     /// curve, volatility, or simulation construction.
     pub fn initialize(&mut self) -> Result<()> {
         self.validate()?;
-        self.request_cache.clear();
+        self.request_cache = MarketCache::for_context();
         self.constructed_elements = self.supplied_elements.clone();
         // Bootstrap discount curves.
         let policy = BootstrapDiscountPolicy::new(self.base_index.clone(), self.base_currency);
@@ -779,12 +779,12 @@ impl PricingContext {
                 .iter()
                 .any(|request| request.is_pair() || request.base() != self.base_currency)
             {
-                FxStore::from_records(self.fx_store.records())
+                FXStore::from_records(self.fx_store.records())
             } else {
-                FxStore::new()
+                FXStore::new()
             }
         } else {
-            FxStore::new()
+            FXStore::new()
         };
 
         // 4. Assemble final MarketData.
@@ -988,7 +988,7 @@ mod tests {
                 }],
                 "n_paths": 4, "seed": 42, "frequency": "Quarterly"
             }))?;
-            XvaEngine::new(&ctx, config)?;
+            XVAEngine::new(&ctx, config)?;
         }
         Ok(())
     }
@@ -1145,7 +1145,7 @@ mod tests {
         ]);
         let market = scenario.apply(&context)?;
         let tau = DayCounter::Actual360.year_fraction(reference, date);
-        let expected = base * (-((0.015 + 0.01) * 1.10 - 0.015) * tau).exp();
+        let expected = base * (-f64::mul_add(0.015 + 0.01, 1.10, -0.015) * tau).exp();
         for _ in 0..2 {
             assert!((factor(&market)? - expected).abs() < 1e-12);
             assert_eq!(

@@ -1,3 +1,7 @@
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
+
+use nalgebra::{linalg::LU, DMatrix, DVector, Dyn};
+
 use crate::{
     ad::{scalar::Scalar, Recorded},
     calibration::{
@@ -16,7 +20,7 @@ use crate::{
         },
     },
     quotes::{
-        calibrationinstrument::CalibrationInstrument, fixingstore::FixingStore, fxstore::FxStore,
+        calibrationinstrument::CalibrationInstrument, fixingstore::FixingStore, fxstore::FXStore,
         quote::Level, quoteselector::QuoteSelector,
     },
     rates::{
@@ -27,6 +31,7 @@ use crate::{
             bootstrapstep::BootstrapStep,
             bootstraputils::{dependency_order, CrossCurveDep},
             curveconfiguration::CurveConfiguration,
+            require_convergence, CALIBRATION_TOLERANCE,
         },
         yieldtermstructure::{
             compositetermstructure::CompositeTermStructure,
@@ -36,8 +41,6 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
-use nalgebra::{linalg::LU, DMatrix, DVector, Dyn};
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Multi-curve bootstrapping engine.
 ///
@@ -74,7 +77,7 @@ use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 pub struct MultiCurveBootstrapper<'a> {
     curve_specs: Vec<CurveConfiguration>,
     discount_policy: BootstrapDiscountPolicy,
-    fx_store: Cow<'a, FxStore>,
+    fx_store: Cow<'a, FXStore>,
     fixing_store: Option<Cow<'a, FixingStore>>,
 }
 
@@ -88,15 +91,15 @@ impl<'a> MultiCurveBootstrapper<'a> {
         Self {
             curve_specs,
             discount_policy,
-            fx_store: Cow::Owned(FxStore::new()),
+            fx_store: Cow::Owned(FXStore::new()),
             fixing_store: None,
         }
     }
 
-    /// Registers an [`FxStore`] for FX spot rates. Required for
+    /// Registers an [`FXStore`] for FX spot rates. Required for
     /// instruments referencing multiple currencies (e.g. cross-currency swaps, FX forwards).
     #[must_use]
-    pub fn with_fx_store(mut self, store: FxStore) -> Self {
+    pub fn with_fx_store(mut self, store: FXStore) -> Self {
         self.fx_store = Cow::Owned(store);
         self
     }
@@ -110,7 +113,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
 
     /// Borrows FX rates and historical observations during construction.
     #[must_use]
-    pub fn with_market_stores(mut self, fx: &'a FxStore, fixings: &'a FixingStore) -> Self {
+    pub fn with_market_stores(mut self, fx: &'a FXStore, fixings: &'a FixingStore) -> Self {
         self.fx_store = Cow::Borrowed(fx);
         self.fixing_store = Some(Cow::Borrowed(fixings));
         self
@@ -214,7 +217,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
         } else if let Some((base_index, spread_index)) = spec.composite_components() {
             Self::composite_term_structure(spec, base_index, spread_index, curves, solved)?
         } else {
-            let calibrated = self.bootstrap_next_curve(index, spec, solved)?;
+            let calibrated = self.bootstrap_next_curve(index, spec, solved, 200)?;
             let curve = Self::calibrated_term_structure(spec, &calibrated)?;
             (Box::new(curve) as Box<dyn ADCurveElement>, calibrated)
         };
@@ -253,7 +256,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
                 .map_or_else(|| spec.pillar_labels(), <[String]>::to_vec),
         )?;
         if let Some(sensitivities) = calibrated.ift_sensitivities() {
-            curve = curve.with_ift_sensitivities(sensitivities.clone());
+            curve = curve.with_ift_sensitivities(sensitivities.clone())?;
         }
         Ok(curve)
     }
@@ -306,6 +309,7 @@ impl<'a> MultiCurveBootstrapper<'a> {
         target_index: &MarketIndex,
         curve_config: &CurveConfiguration,
         other_curves: &HashMap<MarketIndex, BootstrappedCurve>,
+        max_iterations: usize,
     ) -> Result<BootstrappedCurve> {
         let reference_date = curve_config.reference_date()?;
         let dc = curve_config.day_counter();
@@ -331,13 +335,14 @@ impl<'a> MultiCurveBootstrapper<'a> {
             fixing_store: self.fixing_store.as_deref(),
         };
 
-        let solution = Self::solve_discount_factors(&problem)?;
-        let converged_x = &solution.x;
+        let solution = Self::solve_discount_factors(&problem, max_iterations)
+            .map_err(|error| error.context(format!("discount curve {target_index}")))?;
+        let converged_x = solution.x();
         let solved_dfs = std::iter::once(1.0)
             .chain(converged_x.iter().copied())
             .collect();
         let jacobian = solution
-            .jacobian
+            .jacobian()
             .ok_or_else(|| QSError::SolverErr("Newton solver did not return a Jacobian".into()))?;
         let quote_sensitivities = Self::compute_quote_sensitivities(&problem, converged_x)?;
         let n = converged_x.len();
@@ -367,9 +372,13 @@ impl<'a> MultiCurveBootstrapper<'a> {
     /// Solves instrument residuals from a slightly discounted initial guess.
     fn solve_discount_factors(
         problem: &BootstrapObjectiveFunc,
+        max_iterations: usize,
     ) -> Result<OptimizerSolution<Vec<f64>>> {
         let initial_guess = vec![0.99; problem.instruments.len()];
-        VectorNewton::new(1e-12, 200).solve(problem, &initial_guess)
+        let solution = VectorNewton::new(CALIBRATION_TOLERANCE, max_iterations)
+            .solve(problem, &initial_guess)?;
+        require_convergence(&solution)?;
+        Ok(solution)
     }
 
     /// Applies the implicit function theorem: dx/dq = -J⁻¹ G.
@@ -451,12 +460,12 @@ impl<'a> MultiCurveBootstrapper<'a> {
                     |_| Vec::new(),
                     |values| values.iter().map(Scalar::value).collect(),
                 );
-                cross_deps.push(CrossCurveDep {
+                cross_deps.push(CrossCurveDep::new(
                     cross_df_sens,
-                    parent_ift_sens: parent_ift,
+                    parent_ift,
                     parent_quote_values,
-                    parent_pillar_labels: parent_labels,
-                });
+                    parent_labels,
+                ));
             }
         }
         Ok(cross_deps)
@@ -544,13 +553,13 @@ impl<'a> MultiCurveBootstrapper<'a> {
             labels: curve_config.pillar_labels(),
         };
         for dep in cross_deps {
-            let parent_n_quotes = dep.parent_quote_values.len();
-            for (row, cross_row) in sensitivities.matrix.iter_mut().zip(&dep.cross_df_sens) {
+            let parent_n_quotes = dep.parent_quote_values().len();
+            for (row, cross_row) in sensitivities.matrix.iter_mut().zip(dep.cross_df_sens()) {
                 let mut row_ext = Vec::with_capacity(parent_n_quotes);
                 for quote_index in 0..parent_n_quotes {
                     let mut combined = 0.0_f64;
                     for (parent_row, &cross_sensitivity) in
-                        dep.parent_ift_sens.iter().zip(cross_row)
+                        dep.parent_ift_sens().iter().zip(cross_row)
                     {
                         combined = cross_sensitivity.mul_add(parent_row[quote_index], combined);
                     }
@@ -560,10 +569,10 @@ impl<'a> MultiCurveBootstrapper<'a> {
             }
             sensitivities
                 .quotes
-                .extend(dep.parent_quote_values.iter().copied().map(Recorded::new));
+                .extend(dep.parent_quote_values().iter().copied().map(Recorded::new));
             sensitivities
                 .labels
-                .extend(dep.parent_pillar_labels.iter().cloned());
+                .extend(dep.parent_pillar_labels().iter().cloned());
         }
         sensitivities
     }
@@ -674,16 +683,16 @@ fn bumped_residual(
 /// * **Rate futures** → `implied_forward - market_rate`
 /// * **FX forwards** → `implied_FX - market_FX`
 struct BootstrapObjectiveFunc<'a> {
-    pub target_index: MarketIndex,
-    pub reference_date: Date,
-    pub times: Vec<f64>,
-    pub day_counter: DayCounter,
-    pub interpolator: Interpolator,
-    pub instruments: &'a [CalibrationInstrument],
-    pub other_curves: &'a HashMap<MarketIndex, BootstrappedCurve>,
-    pub discount_policy: &'a BootstrapDiscountPolicy,
-    pub fx_store: &'a FxStore,
-    pub fixing_store: Option<&'a FixingStore>,
+    target_index: MarketIndex,
+    reference_date: Date,
+    times: Vec<f64>,
+    day_counter: DayCounter,
+    interpolator: Interpolator,
+    instruments: &'a [CalibrationInstrument],
+    other_curves: &'a HashMap<MarketIndex, BootstrappedCurve>,
+    discount_policy: &'a BootstrapDiscountPolicy,
+    fx_store: &'a FXStore,
+    fixing_store: Option<&'a FixingStore>,
 }
 
 impl BootstrapObjectiveFunc<'_> {
@@ -714,7 +723,15 @@ impl ContFunc<[f64], Vec<f64>> for BootstrapObjectiveFunc<'_> {
         )
         .with_fixing_store(self.fixing_store);
         let evaluator = BootstrapStepEvaluation::new(&step);
-        evaluator.residual(self.instruments)
+        let residuals = evaluator.residual(self.instruments)?;
+        // The vector norm uses f64::max, which can discard an isolated NaN.
+        if let Some(pillar) = residuals.iter().position(|residual| !residual.is_finite()) {
+            return Err(QSError::SolverErr(format!(
+                "non-finite calibration residual at pillar {pillar} of {}",
+                self.target_index
+            )));
+        }
+        Ok(residuals)
     }
 }
 
@@ -756,7 +773,7 @@ mod tests {
         indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
         quotes::{
-            fxstore::FxStore,
+            fxstore::FXStore,
             quote::{Level, Quote, QuoteDetails, QuoteLevels},
             quoteselector::QuoteSelector,
         },
@@ -818,6 +835,36 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_newton_rejects_curve_even_with_a_jacobian() -> Result<()> {
+        let mut selector = MapSelector::new(rd());
+        let deposit = "FixedRateDeposit_USD_SOFR_1Y";
+        selector.add(deposit, 0.04);
+        let mut spec = CurveConfiguration::new(
+            MarketIndex::SOFR,
+            DayCounter::Actual360,
+            Interpolator::LogLinear,
+            true,
+            vec![deposit.into()],
+        );
+        spec.resolve(&selector, Level::Mid, None)?;
+        let bootstrapper = MultiCurveBootstrapper::new(Vec::new(), default_policy());
+        let Err(error) =
+            bootstrapper.bootstrap_next_curve(spec.market_index(), &spec, &HashMap::new(), 1)
+        else {
+            panic!("a one-iteration budget must not publish the candidate or its quote risk");
+        };
+        assert!(matches!(
+            error.root_cause(),
+            crate::utils::errors::QSError::SolverErr(_)
+        ));
+        let message = error.to_string();
+        for detail in ["SOFR", "NotConverged", "residual", "tolerance"] {
+            assert!(message.contains(detail), "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn configured_zero_rates_and_nested_composites_share_curve_construction() -> Result<()> {
         let mut selector = MapSelector::new(rd());
         selector.add("FixedRateDeposit_USD_SOFR_1Y", 0.05);
@@ -855,7 +902,7 @@ mod tests {
                 .bootstrap(&selector, Level::Mid)?;
         let date = Date::new(2025, 6, 1);
         let time = DayCounter::Actual360.year_fraction(rd(), date);
-        let expected = (-0.0075 * time).exp() / (1.0 + 0.05 * time);
+        let expected = (-0.0075 * time).exp() / 0.05f64.mul_add(time, 1.0);
         assert!(
             (curves[&funding_index]
                 .curve()
@@ -866,7 +913,12 @@ mod tests {
                 < 1e-12
         );
         assert!(
-            (curves[&nested_index].curve().discount_factor(date)?.value() - expected.powi(2)).abs()
+            expected
+                .mul_add(
+                    -expected,
+                    curves[&nested_index].curve().discount_factor(date)?.value()
+                )
+                .abs()
                 < 1e-12
         );
         Ok(())
@@ -1012,14 +1064,15 @@ mod tests {
                 // One fixed payment vs quarterly floating coupons. All dates
                 // are market pillars, so this recursion has no interpolation.
                 let overnight_accrual = DayCounter::Actual360.year_fraction(reference, date);
-                let discount = 1.0 / (1.0 + overnight_rate * overnight_accrual);
+                let discount = 1.0 / f64::mul_add(overnight_rate, overnight_accrual, 1.0);
                 let fixed_accrual = fixed_day_counter.year_fraction(reference, date);
-                let expected = previous / (1.0 + rate * fixed_accrual - floating_pv / discount);
+                let expected =
+                    previous / (f64::mul_add(rate, fixed_accrual, 1.0) - floating_pv / discount);
                 assert!(
                     (curve.discount_factor(date)?.value() - expected).abs() < 1e-11,
                     "{suffix} fixed convention at {date}"
                 );
-                floating_pv += (previous / expected - 1.0) * discount;
+                floating_pv = (previous / expected - 1.0).mul_add(discount, floating_pv);
                 previous = expected;
             }
         }
@@ -1027,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn ois_bootstrap_recovers_discount_growth_with_different_day_counts() {
+    fn ois_bootstrap_recovers_discount_growth_with_different_day_counts() -> crate::TestResult {
         use crate::prelude::{CashflowType, MakeOvernightIndexSwap, Period};
 
         let reference = Date::new(2026, 10, 8);
@@ -1039,11 +1092,10 @@ mod tests {
             let swap = MakeOvernightIndexSwap::<f64>::new(
                 MarketIndex::SOFR,
                 reference,
-                Period::from_str(tenor).unwrap(),
+                tenor.parse::<Period>()?,
                 0.0,
             )
-            .build()
-            .unwrap();
+            .build()?;
             let annuity: f64 = swap
                 .fixed_leg()
                 .cashflows()
@@ -1082,15 +1134,15 @@ mod tests {
             true,
             identifiers,
         );
-        config.resolve(&selector, Level::Mid, None).unwrap();
+        config.resolve(&selector, Level::Mid, None)?;
         let dates = config.pillar_dates();
         let curves = MultiCurveBootstrapper::new(vec![config], default_policy())
-            .bootstrap(&selector, Level::Mid)
-            .unwrap();
+            .bootstrap(&selector, Level::Mid)?;
         let curve = curves[&MarketIndex::SOFR].curve();
         for date in dates {
-            assert!((curve.discount_factor(date).unwrap().value() - discount(date)).abs() < 1e-10);
+            assert!((curve.discount_factor(date)?.value() - discount(date)).abs() < 1e-10);
         }
+        Ok(())
     }
 
     #[test]
@@ -1185,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_result_has_ift_sensitivities() -> Result<()> {
+    fn bootstrap_result_has_ift_sensitivities() -> crate::TestResult {
         let mut selector = MapSelector::new(rd());
         selector.add("FixedRateDeposit_USD_SOFR_3M", 0.05);
         selector.add("OIS_USD_SOFR_1Y", 0.048);
@@ -1209,7 +1261,7 @@ mod tests {
         let ift = curve.ift_sensitivities();
         assert!(ift.is_some(), "IFT sensitivities should be present");
 
-        let sens = ift.unwrap();
+        let sens = ift.ok_or("missing ift")?;
         assert_eq!(sens.len(), 2, "Should have 2 pillar rows");
         assert_eq!(sens[0].len(), 2, "Should have 2 quote columns");
         Ok(())
@@ -1275,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_fx_forward_cross_currency_missing_fx() -> Result<()> {
+    fn bootstrap_fx_forward_cross_currency_missing_fx() {
         let mut selector = MapSelector::new(rd());
         // USD SOFR curve
         selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
@@ -1308,11 +1360,10 @@ mod tests {
         let bootstrapper =
             MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy());
         assert!(bootstrapper.bootstrap(&selector, Level::Mid).is_err());
-        Ok(())
     }
 
     #[test]
-    fn bootstrap_fx_forward_cross_currency() -> Result<()> {
+    fn eur_collateral_curve_reprices_points_with_either_spot_direction() -> Result<()> {
         let mut selector = MapSelector::new(rd());
         // USD SOFR curve
         selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
@@ -1342,69 +1393,37 @@ mod tests {
             ],
         );
 
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(1.08));
+        // A EUR/USD forward gives USD per EUR. Inverting the stored spot
+        // must leave both the collateral curve and the implied points unchanged.
+        let usd_per_eur = 1.0 / 1.08;
+        let mut direct = FXStore::new();
+        direct.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(usd_per_eur));
+        direct.add_fx_rate(Currency::CLP, Currency::USD, Recorded::new(1.0 / 900.0));
+        let mut inverse = FXStore::new();
+        inverse.add_fx_rate(Currency::USD, Currency::EUR, Recorded::new(1.08));
 
-        let bootstrapper =
-            MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy())
-                .with_fx_store(fx_store);
-        let result = bootstrapper.bootstrap(&selector, Level::Mid)?;
-
-        assert!(result.contains_key(&MarketIndex::SOFR));
-        assert!(result.contains_key(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-
-        let coll_curve = result[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
-        let df = coll_curve.discount_factor(Date::new(2025, 6, 1))?.value();
-        assert!(df > 0.0 && df < 1.5, "Collateral DF should be reasonable");
-        Ok(())
-    }
-
-    #[test]
-    fn bootstrap_fx_forward_cross_currency_inverse_parity() -> Result<()> {
-        let mut selector = MapSelector::new(rd());
-        // USD SOFR curve
-        selector.add("FixedRateDeposit_USD_SOFR_6M", 0.05);
-        selector.add("OIS_USD_SOFR_1Y", 0.048);
-        // EUR collateral curve via FX forward points
-        selector.add("FxForward_EURUSD_6M_AnchorForwardPoints", 0.005);
-        selector.add("FxForward_EURUSD_1Y_AnchorForwardPoints", 0.008);
-
-        let sofr_spec = CurveConfiguration::new(
-            MarketIndex::SOFR,
-            DayCounter::Actual360,
-            Interpolator::LogLinear,
-            true,
-            vec![
-                "FixedRateDeposit_USD_SOFR_6M".into(),
-                "OIS_USD_SOFR_1Y".into(),
-            ],
-        );
-        let collateral_spec = CurveConfiguration::new(
-            MarketIndex::Collateral(Currency::EUR, Currency::USD),
-            DayCounter::Actual360,
-            Interpolator::LogLinear,
-            true,
-            vec![
-                "FxForward_EURUSD_6M_AnchorForwardPoints".into(),
-                "FxForward_EURUSD_1Y_AnchorForwardPoints".into(),
-            ],
-        );
-
-        let mut fx_store = FxStore::new();
-        fx_store.add_fx_rate(Currency::EUR, Currency::USD, Recorded::new(1.0 / 1.08));
-        fx_store.add_fx_rate(Currency::CLP, Currency::USD, Recorded::new(900.0));
-
-        let bootstrapper =
-            MultiCurveBootstrapper::new(vec![sofr_spec, collateral_spec], default_policy())
-                .with_fx_store(fx_store);
-        let result = bootstrapper.bootstrap(&selector, Level::Mid)?;
-
-        assert!(result.contains_key(&MarketIndex::SOFR));
-        assert!(result.contains_key(&MarketIndex::Collateral(Currency::EUR, Currency::USD)));
-
-        let coll_curve = result[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
-        let df = coll_curve.discount_factor(Date::new(2025, 6, 1))?.value();
-        assert!(df > 0.0 && df < 1.5, "Collateral DF should be reasonable");
+        for store in [direct, inverse] {
+            let curves = MultiCurveBootstrapper::new(
+                vec![sofr_spec.clone(), collateral_spec.clone()],
+                default_policy(),
+            )
+            .with_fx_store(store)
+            .bootstrap(&selector, Level::Mid)?;
+            let usd_curve = curves[&MarketIndex::SOFR].curve();
+            let eur_curve = curves[&MarketIndex::Collateral(Currency::EUR, Currency::USD)].curve();
+            for (delivery, points) in [
+                (Date::new(2024, 12, 1), 0.005),
+                (Date::new(2025, 6, 1), 0.008),
+            ] {
+                let usd = usd_curve.discount_factor(delivery)?.value();
+                let eur = eur_curve.discount_factor(delivery)?.value();
+                let implied_points = usd_per_eur * (eur / usd - 1.0);
+                assert!(
+                    (implied_points - points).abs() < 1e-9,
+                    "expected {points} at {delivery}, got {implied_points}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1433,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_reprices_inputs() -> Result<()> {
+    fn bootstrap_reprices_inputs() -> crate::TestResult {
         let mut selector = MapSelector::new(rd());
         let rates = [
             ("FixedRateDeposit_USD_SOFR_3M", 0.05),
@@ -1460,7 +1479,7 @@ mod tests {
         let curve = elem.curve();
         let nodes = curve.nodes();
         assert!(nodes.is_some(), "Nodes should be available");
-        let nodes = nodes.unwrap();
+        let nodes = nodes.ok_or("missing nodes")?;
         // reference_date + 3 pillars = 4 nodes
         assert_eq!(nodes.len(), 4);
         // All DFs should be in (0, 1) for positive rates.

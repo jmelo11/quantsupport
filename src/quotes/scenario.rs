@@ -1,25 +1,30 @@
-//! Combined market shocks applied through an independent, request-driven view.
+//! Revaluing a portfolio after one or more market quotes change.
 //!
-//! A shock target first checks identifier equality, then falls back to
-//! case-insensitive, underscore-separated token membership. Every target token
-//! must occur in the identifier, but token order and multiplicity are ignored.
-//! Supplying a full identifier does not restrict matching to that exact quote:
-//! a repeated `3M` tenor/expiry token can also match a `3M`/`6M` identifier.
-//! For example, `EURIBOR12m` selects its deposit and swap quotes.
-//! `OTHER:FUNDINGSPREAD` selects every quote of that spread curve. Absolute changes use native input
-//! units: `0.01` means 100 bp for decimal rates, but is a price-point change
-//! for futures or a raw FX-point change for FX points. Relative changes
-//! multiply by `1 + value`. Overlapping
-//! shocks compose in their supplied order without deduplication. One shock per
-//! full identifier can therefore bump a quote repeatedly when token sets
-//! overlap; use one family selector when a single family-wide bump is intended.
+//! An [exact shock](crate::quotes::scenario::Shock::exact) matches one complete
+//! identifier. A [family shock](crate::quotes::scenario::Shock::new) matches
+//! every identifier containing all the requested underscore-separated terms.
+//! Both ignore ASCII case. Family matching ignores order and repetition.
+//! For example, a `3M_3M` selector also matches a caplet with a three-month
+//! index tenor and a six-month option expiry.
+//! For example, `EURIBOR12m` selects its deposit and swap quotes, while
+//! `OTHER:FUNDINGSPREAD` selects all quotes on that spread curve.
+//!
+//! An absolute shock uses the quote's units. For a decimal rate, `0.01`
+//! adds 100 basis points. For a futures price it adds 0.01 points. A relative
+//! shock of `0.01` multiplies the current quote by `1.01`. If several shocks
+//! match a quote, the scenario applies all of them in the specified order.
 //!
 //! ```
-//! use quantsupport::prelude::*;
-//! let context = PricingContext::new();
-//! let scenario = Scenario::new(vec![]);
-//! let market = scenario.apply(&context)?;
-//! # Ok::<(), QSError>(())
+//! use quantsupport::quotes::scenario::{ScenarioType, Shock};
+//!
+//! let one_year = "OIS_USD_SOFR_1Y";
+//! let add_ten_bp = Shock::exact(one_year, 0.001, ScenarioType::Absolute);
+//! let raise_ten_percent = Shock::new("SOFR", 0.10, ScenarioType::Relative);
+//! assert!(!add_ten_bp.matches("OIS_USD_SOFR_2Y"));
+//! assert!(raise_ten_percent.matches("OIS_USD_SOFR_2Y"));
+//! let rate = add_ten_bp.shocked_value(0.04);
+//! assert!((rate - 0.041).abs() < 1e-12);
+//! assert!((raise_ten_percent.shocked_value(rate) - 0.0451).abs() < 1e-12);
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -58,14 +63,15 @@ impl FromStr for ScenarioType {
 
 /// A shock targeting market quote inputs.
 ///
-/// The `target` is an underscore-token selector, even when it contains a full
-/// quote identifier. Exact equality succeeds immediately; otherwise matching
-/// ignores token order and multiplicity (see the [module documentation](self)).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `Shock::new` and existing serialized shocks use family matching.
+/// `Shock::exact` or `"exact": true` restricts the target to one identifier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shock {
-    /// Underscore-token selector; a full identifier is not an exact-only selector.
+    /// Quote identifier or underscore-token selector.
     target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exact: bool,
     /// Shock size: native input units for absolute, fraction for relative.
     value: f64,
     /// How the shock is applied.
@@ -74,17 +80,33 @@ pub struct Shock {
 }
 
 impl Shock {
-    /// Creates a market shock.
+    /// Creates a family shock using unordered underscore tokens.
     #[must_use]
     pub fn new(target: impl Into<String>, value: f64, shock_type: ScenarioType) -> Self {
         Self {
             target: target.into(),
+            exact: false,
             value,
             kind: shock_type,
         }
     }
 
-    /// Returns the underscore-token selector, which has no exact-only mode.
+    /// Targets only the supplied quote identifier, ignoring ASCII case.
+    #[must_use]
+    pub fn exact(identifier: impl Into<String>, value: f64, shock_type: ScenarioType) -> Self {
+        Self {
+            exact: true,
+            ..Self::new(identifier, value, shock_type)
+        }
+    }
+
+    /// Whether matching requires a full quote identifier.
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    /// Returns the quote identifier or family selector.
     #[must_use]
     pub fn target(&self) -> &str {
         &self.target
@@ -104,8 +126,9 @@ impl Shock {
 
     /// Returns `true` if the scenario targets the given quote identifier.
     ///
-    /// Exact string equality succeeds first. Otherwise every underscore-separated
-    /// target token must occur in the identifier, case-insensitively. Order and
+    /// Exact mode compares the complete identifier ignoring ASCII case. Family
+    /// mode also matches when every underscore-separated target token occurs
+    /// in the identifier, case-insensitively. Order and
     /// repeated-token counts are ignored, so a full identifier can match other
     /// identifiers too. Overlapping shocks are applied separately, not deduplicated.
     ///
@@ -117,6 +140,9 @@ impl Shock {
     ///
     /// let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
     /// let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
+    /// let exact = Shock::exact(short, 0.01, ScenarioType::Absolute);
+    /// assert!(exact.matches(short));
+    /// assert!(!exact.matches(longer));
     /// let short_shock = Shock::new(short, 0.01, ScenarioType::Absolute);
     /// assert!(short_shock.matches(short));
     /// assert!(short_shock.matches(longer)); // One `3M` satisfies both target tokens.
@@ -133,6 +159,9 @@ impl Shock {
     pub fn matches(&self, identifier: &str) -> bool {
         if self.target.eq_ignore_ascii_case(identifier) {
             return true;
+        }
+        if self.exact {
+            return false;
         }
         let segments: Vec<&str> = identifier.split('_').collect();
         self.target.split('_').all(|part| {
@@ -156,7 +185,7 @@ impl Shock {
 ///
 /// Applying a scenario borrows the base inputs and creates an independent cache.
 /// Curves, volatility markets and simulations are resolved only when requested.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     shocks: Vec<Shock>,
@@ -249,13 +278,13 @@ mod tests {
     };
     use std::str::FromStr;
 
-    fn store_with(identifiers: &[(&str, f64)]) -> QuoteStore {
+    fn store_with(identifiers: &[(&str, f64)]) -> crate::utils::errors::Result<QuoteStore> {
         let mut store = QuoteStore::new(Date::new(2025, 11, 11));
         for (id, mid) in identifiers {
-            let details = QuoteDetails::from_str(id).expect("valid identifier");
+            let details = QuoteDetails::from_str(id)?;
             store.add_quote(Quote::new(details, QuoteLevels::with_mid(*mid)));
         }
-        store
+        Ok(store)
     }
 
     #[test]
@@ -264,6 +293,48 @@ mod tests {
         assert!(scenario.matches("OIS_USD_SOFR_1Y"));
         assert!(scenario.matches("ois_usd_sofr_1y"));
         assert!(!scenario.matches("OIS_USD_SOFR_2Y"));
+    }
+
+    #[test]
+    fn exact_shocks_distinguish_caplet_expiries_and_apply_in_order() -> crate::TestResult {
+        let short = "CapletFloorlet_USD_TermSOFR3m_3M_3M_Absolute_0.010_Straddle_Black";
+        let longer = "CapletFloorlet_USD_TermSOFR3m_3M_6M_Absolute_0.010_Straddle_Black";
+        let short_shock = Shock::exact(short.to_ascii_lowercase(), 0.01, ScenarioType::Absolute);
+        assert!(short_shock.is_exact());
+        assert_eq!(
+            [short, longer]
+                .into_iter()
+                .filter(|id| short_shock.matches(id))
+                .collect::<Vec<_>>(),
+            vec![short]
+        );
+        assert!(Shock::new(short, 0.01, ScenarioType::Absolute).matches(longer));
+
+        let quotes = store_with(&[(short, 0.20), (longer, 0.20)])?;
+        let scenario = Scenario::new(vec![
+            short_shock,
+            Shock::exact(longer, 0.01, ScenarioType::Absolute),
+            Shock::exact(short, 0.10, ScenarioType::Relative),
+        ]);
+        for (identifier, expected) in [(short, 0.231), (longer, 0.21)] {
+            let quote = quotes.quote(identifier).ok_or("stored caplet quote")?;
+            let shocked = scenario.shock_quote(quote);
+            assert!((shocked.levels().mid().ok_or("mid")? - expected).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shock_serialization_preserves_family_default_and_exact_opt_in() -> crate::TestResult {
+        let legacy = serde_json::json!({"target":"SOFR","type":"Absolute","value":0.01});
+        let family: Shock = serde_json::from_value(legacy.clone())?;
+        assert!(!family.is_exact());
+        assert_eq!(serde_json::to_value(family)?, legacy);
+        let exact = Shock::exact("OIS_USD_SOFR_1Y", 0.01, ScenarioType::Absolute);
+        let serialized = serde_json::to_value(&exact)?;
+        assert_eq!(serialized["exact"], true);
+        assert_eq!(serde_json::from_value::<Shock>(serialized)?, exact);
+        Ok(())
     }
 
     #[test]
@@ -281,16 +352,16 @@ mod tests {
     }
 
     #[test]
-    fn applies_absolute_shock_without_changing_base_quotes() {
-        let store = store_with(&[("OIS_USD_SOFR_1Y", 0.04), ("OIS_USD_SOFR_2Y", 0.042)]);
+    fn applies_absolute_shock_without_changing_base_quotes() -> crate::TestResult {
+        let store = store_with(&[("OIS_USD_SOFR_1Y", 0.04), ("OIS_USD_SOFR_2Y", 0.042)])?;
         let context = PricingContext::new().with_quote_store(store);
         let scenario = Scenario::new(vec![Shock::new("SOFR", 0.01, ScenarioType::Absolute)]);
-        let market = scenario.apply(&context).expect("scenario applies");
+        let market = scenario.apply(&context)?;
         for (identifier, expected) in [("OIS_USD_SOFR_1Y", 0.05), ("OIS_USD_SOFR_2Y", 0.052)] {
             let mid = market
                 .select(identifier)
                 .and_then(|quote| quote.levels().mid())
-                .expect("mid exists");
+                .ok_or("mid exists")?;
             assert!((mid - expected).abs() < 1e-12);
         }
         assert_eq!(
@@ -300,13 +371,14 @@ mod tests {
                 .and_then(|quote| quote.levels().mid()),
             Some(0.04)
         );
+        Ok(())
     }
 
     #[test]
-    fn applies_relative_shock_to_available_quote_levels() {
-        let mut store = store_with(&[("OIS_USD_SOFR_1Y", 0.04)]);
+    fn applies_relative_shock_to_available_quote_levels() -> crate::TestResult {
+        let mut store = store_with(&[("OIS_USD_SOFR_1Y", 0.04)])?;
         store.add_quote(Quote::new(
-            "OIS_USD_SOFR_1Y".parse().expect("identifier"),
+            "OIS_USD_SOFR_1Y".parse()?,
             QuoteLevels::new(Some(0.04), Some(0.03), Some(0.05)),
         ));
         let context = PricingContext::new().with_quote_store(store);
@@ -315,31 +387,28 @@ mod tests {
             0.5,
             ScenarioType::Relative,
         )]);
-        let market = scenario.apply(&context).expect("scenario applies");
-        let quote = market.select("OIS_USD_SOFR_1Y").expect("quote");
-        assert!((quote.levels().mid().expect("mid") - 0.06).abs() < 1e-12);
-        assert!((quote.levels().bid().expect("bid") - 0.045).abs() < 1e-12);
-        assert!((quote.levels().ask().expect("ask") - 0.075).abs() < 1e-12);
+        let market = scenario.apply(&context)?;
+        let quote = market.select("OIS_USD_SOFR_1Y").ok_or("quote")?;
+        assert!((quote.levels().mid().ok_or("mid")? - 0.06).abs() < 1e-12);
+        assert!((quote.levels().bid().ok_or("bid")? - 0.045).abs() < 1e-12);
+        assert!((quote.levels().ask().ok_or("ask")? - 0.075).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]
-    fn errors_when_no_quote_matches() {
+    fn errors_when_no_quote_matches() -> crate::TestResult {
         let context =
-            PricingContext::new().with_quote_store(store_with(&[("OIS_USD_SOFR_1Y", 0.04)]));
+            PricingContext::new().with_quote_store(store_with(&[("OIS_USD_SOFR_1Y", 0.04)])?);
         let scenario = Scenario::new(vec![Shock::new("EURIBOR", 0.01, ScenarioType::Absolute)]);
         assert!(scenario.apply(&context).is_err());
+        Ok(())
     }
 
     #[test]
-    fn parses_scenario_type() {
-        assert_eq!(
-            "absolute".parse::<ScenarioType>().expect("parses"),
-            ScenarioType::Absolute
-        );
-        assert_eq!(
-            "Relative".parse::<ScenarioType>().expect("parses"),
-            ScenarioType::Relative
-        );
+    fn parses_scenario_type() -> crate::TestResult {
+        assert_eq!("absolute".parse::<ScenarioType>()?, ScenarioType::Absolute);
+        assert_eq!("Relative".parse::<ScenarioType>()?, ScenarioType::Relative);
         assert!("banana".parse::<ScenarioType>().is_err());
+        Ok(())
     }
 }

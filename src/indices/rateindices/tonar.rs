@@ -25,7 +25,7 @@ rate_index! {
     TONARIndex {
         market_index: TONAR,
         currency: JPY,
-        calendar: Calendar::Japan(Japan::new()),
+        calendar: Calendar::Japan(Japan::default()),
         fixing_lag: 1,
         day_counter: Actual365,
         compounding: Simple,
