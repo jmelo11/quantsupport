@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn short_side_negates_price() -> Result<()> {
         let long = price(RATE, SwaptionType::Payer, Side::LongReceive)?;
-        let short = price(RATE, SwaptionType::Payer, Side::PayShort)?;
+        let short = price(RATE, SwaptionType::Payer, Side::ShortPay)?;
         assert!((long + short).abs() < 1e-12);
         Ok(())
     }

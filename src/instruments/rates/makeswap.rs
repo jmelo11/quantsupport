@@ -177,7 +177,7 @@ where
     }
 
     /// Sets the side. `LongReceive` means receive-fixed / pay-floating;
-    /// `PayShort` means pay-fixed / receive-floating.
+    /// `ShortPay` means pay-fixed / receive-floating.
     #[must_use]
     pub const fn with_side(mut self, side: Side) -> Self {
         self.side = Some(side);
@@ -342,8 +342,8 @@ impl<T: Scalar> MakeInstrument for MakeSwap<T> {
 
         // Floating leg: opposite side
         let floating_side = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
 
         let mut floating_leg = MakeLeg::<T>::default()

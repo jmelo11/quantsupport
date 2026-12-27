@@ -491,7 +491,7 @@ mod tests {
         }
         let short = pricer()
             .evaluate(
-                &trade(Side::PayShort)?,
+                &trade(Side::ShortPay)?,
                 &[Request::Value],
                 &provider(spot, forward, Some(dividend), payment),
             )?

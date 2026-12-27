@@ -11,7 +11,7 @@ Hull–White model. The closed-form European swaption pricer uses Hull–White.
 ## Position direction and valuation dates
 
 Use a positive notional and set the side on the trade. Both the Black and
-Hull–White pricers apply `LongReceive` or `PayShort` once to the reported value
+Hull–White pricers apply `LongReceive` or `ShortPay` once to the reported value
 and all risk, including FX conversion. When migrating from 0.1.26, remove any
 manual sign adjustment for short caps, floors, caplets or floorlets.
 

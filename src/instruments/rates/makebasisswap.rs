@@ -278,8 +278,8 @@ impl<T: Scalar> MakeInstrument for MakeBasisSwap<T> {
 
         let receive_side = self.side.unwrap_or(Side::LongReceive);
         let pay_side = match receive_side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
         // Pay leg
         let mut pay_leg = MakeLeg::<T>::default()
@@ -408,11 +408,11 @@ mod tests {
     #[test]
     fn short_position_reverses_both_legs_without_swapping_indices() -> Result<()> {
         let long = base_builder().build()?;
-        let short = base_builder().with_side(Side::PayShort).build()?;
+        let short = base_builder().with_side(Side::ShortPay).build()?;
         assert_eq!(long.pay_forward_index(), short.pay_forward_index());
         assert_eq!(long.receive_forward_index(), short.receive_forward_index());
         assert_eq!(short.pay_leg().side(), Side::LongReceive);
-        assert_eq!(short.receive_leg().side(), Side::PayShort);
+        assert_eq!(short.receive_leg().side(), Side::ShortPay);
         Ok(())
     }
 

@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(Recording::state(), before);
         for (strike, offset) in [(Strike::ATM, 0.0), (Strike::Relative(5.0), 5.0)] {
             let long = price(strike, Side::LongReceive)?;
-            let short = price(Strike::Absolute(forward + offset), Side::PayShort)?;
+            let short = price(Strike::Absolute(forward + offset), Side::ShortPay)?;
             assert!(
                 (long.price().ok_or("missing price")? + short.price().ok_or("missing price")?)
                     .abs()

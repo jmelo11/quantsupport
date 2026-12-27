@@ -17,10 +17,10 @@ This attribution and license notice must be preserved at the top of this file.
 
 //! Expressions and statements that describe a financial payoff at an event date.
 //!
-//! A script groups market observations, accrued amounts and settlement instructions
-//! into a tree of [`Node`](crate::scripting::nodes::node::Node) values. Pricing
-//! resolves variables and market requests once, then evaluates the same
-//! instructions along each simulated path.
+//! A script represents market observations, accrued amounts and settlement
+//! instructions as [syntax tree nodes](crate::scripting::nodes::node::Node).
+//! Pricing resolves variables and market requests once, then evaluates the
+//! same instructions along each simulated path.
 
 use crate::{
     currencies::currency::Currency,

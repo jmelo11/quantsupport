@@ -1471,14 +1471,14 @@ mod tests {
             long.instrument().clone(),
             evaluation,
             FACE,
-            Side::PayShort,
+            Side::ShortPay,
             long.pricing_anchor(),
         );
         let scalar: SteppedCouponBondTrade<f64> = short.clone().into();
         assert!(scalar
             .into_contingent_claims("SHORT-CALLABLE")?
             .iter()
-            .all(|claim| claim.side() == Side::PayShort));
+            .all(|claim| claim.side() == Side::ShortPay));
         let converted: SteppedCouponBondTrade<Recorded> = scalar.into();
         assert_eq!(converted.pricing_anchor(), short.pricing_anchor());
         for use_fourier in [false, true] {

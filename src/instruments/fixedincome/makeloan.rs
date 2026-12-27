@@ -1451,7 +1451,7 @@ mod tests {
             .build()?;
         let contractual_cashflows = cashflows(loan.contractual_leg())?;
         let trade_date = Date::new(2026, 1, 15);
-        let trade = LoanTrade::new(loan, trade_date, Side::PayShort);
+        let trade = LoanTrade::new(loan, trade_date, Side::ShortPay);
         let converted = trade.into_scalar::<Recorded>(Arc::new(configuration.clone()));
         assert!(converted
             .instrument()
@@ -1477,7 +1477,7 @@ mod tests {
 
         let roundtrip = converted.into_scalar::<f64>(Arc::new(configuration));
         assert_eq!(roundtrip.trade_date(), trade_date);
-        assert_eq!(roundtrip.side(), Side::PayShort);
+        assert_eq!(roundtrip.side(), Side::ShortPay);
         let loan = roundtrip.instrument();
         assert_eq!(loan.identifier(), "LOAN");
         assert_eq!(loan.notional(), 100_000.0);

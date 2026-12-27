@@ -535,7 +535,7 @@ mod tests {
             years,
             contract_spread,
             recovery,
-            Side::PayShort,
+            Side::ShortPay,
             notional,
         )?;
         let seller_value = CDSPricer::new().evaluate(&seller, &[Request::Value], &provider)?;

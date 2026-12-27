@@ -115,8 +115,8 @@ where
     pub fn new(mut instrument: BasisSwap<T>, trade_date: Date, notional: f64, side: Side) -> Self {
         // Set absolute directions so a maker and a trade cannot reverse twice.
         let first_leg = match side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
         instrument.legs[0].set_side(first_leg);
         instrument.legs[1].set_side(side);

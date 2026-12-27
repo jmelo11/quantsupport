@@ -601,7 +601,7 @@ mod tests {
             base_index: base_index(),
             quote_index: quote_index(),
         }));
-        for side in [Side::LongReceive, Side::PayShort] {
+        for side in [Side::LongReceive, Side::ShortPay] {
             let trade = FXForwardTrade::new(instrument.clone(), trade_date, 1_000_000.0, side);
             for request in [Request::Value, Request::Sensitivities] {
                 assert!(matches!(pricer.evaluate(&trade, &[request], &provider),
@@ -629,7 +629,7 @@ mod tests {
                 .clone()
                 .as_ndf(Date::new(2027, 1, 13), currency)
                 .build()?;
-            let trade = FXForwardTrade::new(ndf, trade_date, 1_000_000.0, Side::PayShort);
+            let trade = FXForwardTrade::new(ndf, trade_date, 1_000_000.0, Side::ShortPay);
             assert!(matches!(
                 trade.into_contingent_claims(),
                 Err(QSError::NotImplementedErr(_))
@@ -639,7 +639,7 @@ mod tests {
             maker.as_deliverable().build()?,
             trade_date,
             1_000_000.0,
-            Side::PayShort,
+            Side::ShortPay,
         );
         assert_eq!(deliverable.into_contingent_claims()?.len(), 2);
         Ok(())

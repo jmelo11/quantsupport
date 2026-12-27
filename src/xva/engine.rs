@@ -1622,7 +1622,7 @@ mod preparation_tests {
             Currency::USD,
             None,
             5_000.0,
-            Side::PayShort,
+            Side::ShortPay,
             ClaimEvaluationStrategy::LinearRate {
                 spread,
                 day_counter: DayCounter::Actual365,

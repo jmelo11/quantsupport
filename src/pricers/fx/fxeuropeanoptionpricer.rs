@@ -580,7 +580,7 @@ mod tests {
                 )
             };
             let bought = evaluate(Side::LongReceive)?;
-            let sold = evaluate(Side::PayShort)?;
+            let sold = evaluate(Side::ShortPay)?;
             let premium = bought.price().ok_or("long premium")?;
             assert!(premium > 0.0);
             assert!((premium + sold.price().ok_or("short premium")?).abs() < 1e-8);

@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn exercise_needs_a_decision_before_valuing_the_child() -> Result<()> {
-        for side in [Side::LongReceive, Side::PayShort] {
+        for side in [Side::LongReceive, Side::ShortPay] {
             for conversion in [1.0, 1.2] {
                 let child = payment(
                     ClaimEvaluationStrategy::Deterministic { amount: 100.0 },

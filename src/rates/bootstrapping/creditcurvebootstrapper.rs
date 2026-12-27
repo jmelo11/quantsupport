@@ -1200,7 +1200,7 @@ mod tests {
             5,
             0.012,
             0.4,
-            Side::PayShort,
+            Side::ShortPay,
             &[Request::Value],
         )?
         .price()

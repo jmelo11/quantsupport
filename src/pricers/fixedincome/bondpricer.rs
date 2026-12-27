@@ -1286,7 +1286,7 @@ mod tests {
         let end = Date::new(2025, 2, 15);
         Recording::stop();
         let before = (Recording::state().0, Recording::state().1);
-        for side in [Side::LongReceive, Side::PayShort] {
+        for side in [Side::LongReceive, Side::ShortPay] {
             let trade = FixedRateBondTrade::new(
                 template.instrument().clone(),
                 origin,
@@ -1606,7 +1606,7 @@ mod tests {
             base.instrument().clone(),
             evaluation,
             FACE,
-            Side::PayShort,
+            Side::ShortPay,
             long.pricing_anchor(),
         )
         .with_settlement_date(settlement)
@@ -1673,7 +1673,7 @@ mod tests {
         assert!(short_scalar
             .into_contingent_claims("SHORT")?
             .iter()
-            .all(|claim| claim.side() == Side::PayShort));
+            .all(|claim| claim.side() == Side::ShortPay));
         assert_eq!(base.instrument().leg().side(), Side::LongReceive);
         Ok(())
     }

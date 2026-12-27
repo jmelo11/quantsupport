@@ -253,8 +253,8 @@ impl FXForwardTrade {
             .ok_or_else(|| crate::utils::errors::QSError::ValueNotSetErr("forward price".into()))?;
 
         let opposite = match self.side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
 
         // Base-currency leg: receive notional of base at delivery

@@ -437,7 +437,7 @@ mod lifecycle_tests {
             let coupon = optionlet(kind, Date::new(2025, 7, 2));
             let trade = |side| CapletFloorletTrade::new(coupon.clone(), today, 1_000_000.0, side);
             let long = single.evaluate(&trade(Side::LongReceive), &requests, provider)?;
-            let short = single.evaluate(&trade(Side::PayShort), &repeated, provider)?;
+            let short = single.evaluate(&trade(Side::ShortPay), &repeated, provider)?;
             assert_scale(&long, &short, -1.0)?;
 
             let instrument = CapFloor::new(
@@ -452,7 +452,7 @@ mod lifecycle_tests {
             );
             let position = |side| CapFloorTrade::new(instrument.clone(), today, 1_000_000.0, side);
             let long_strip = strip.evaluate(&position(Side::LongReceive), &requests, provider)?;
-            let short_strip = strip.evaluate(&position(Side::PayShort), &repeated, provider)?;
+            let short_strip = strip.evaluate(&position(Side::ShortPay), &repeated, provider)?;
             assert_scale(&long, &long_strip, 2.0)?;
             assert_scale(&long, &short_strip, -2.0)?;
 
@@ -513,7 +513,7 @@ mod lifecycle_tests {
         .with_base_currency(Currency::EUR)
         .with_fx_store(data.fx_store().ok_or("missing FX store")?.clone());
         let fixed = pricer.evaluate(&long, &requests, &provider)?;
-        let short = pricer.evaluate(&trade(past, Side::PayShort), &requests, &provider)?;
+        let short = pricer.evaluate(&trade(past, Side::ShortPay), &requests, &provider)?;
         assert_scale(&fixed, &short, -1.0)?;
         let payment_date = Date::new(2025, 10, 2);
         let accrual = DayCounter::Actual360.year_fraction(Date::new(2025, 7, 2), payment_date);

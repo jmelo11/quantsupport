@@ -1823,7 +1823,7 @@ mod tests {
             trade.instrument().contractual_leg().cashflows().len(),
             original
         );
-        let short = LoanTrade::new(trade.instrument().clone(), provider.date, Side::PayShort);
+        let short = LoanTrade::new(trade.instrument().clone(), provider.date, Side::ShortPay);
         let short_result = pricer.evaluate(&short, &[Request::Cashflows(true)], &provider)?;
         let short_table = short_result
             .cashflows()
@@ -2007,7 +2007,7 @@ mod tests {
                 .with_repayment_structure(repayment)
                 .with_coupons(coupon_schedule(&[0.06, 0.04, 0.01, 0.005])?)
                 .with_initial_amortization_rate(0.05);
-            for side in [Side::LongReceive, Side::PayShort] {
+            for side in [Side::LongReceive, Side::ShortPay] {
                 let trade = LoanTrade::new(builder.clone().build()?, provider.date, side);
                 let original = estr_loan_pricer().evaluate(
                     &trade,
@@ -2631,7 +2631,7 @@ mod tests {
             .with_repayment_structure(LoanRepaymentStructure::French)
             .build()?;
         let long = LoanTrade::new(loan.clone(), provider.date, Side::LongReceive);
-        let short = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let short = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let requests = [Request::Value, Request::Sensitivities];
         let single = estr_loan_pricer().evaluate(&long, &requests, &provider)?;
         let single_risk = loan_sensitivities_by_label(&single)?;
@@ -2718,7 +2718,7 @@ mod tests {
             .with_repayment_structure(LoanRepaymentStructure::Bullet)
             .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(0.12))
             .build()?;
-        let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let start = Date::new(2026, 2, 1);
         let end = Date::new(2026, 3, 1);
         let result = estr_loan_pricer().evaluate(
@@ -2749,7 +2749,7 @@ mod tests {
                 Ok(Recorded::scalar(0.01))
             })
             .build()?;
-        let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+        let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let pricer = estr_loan_pricer();
         let accrual = Request::AccruedAmount(Date::new(2026, 2, 1), Date::new(2026, 3, 1));
         let standalone = pricer.evaluate(&trade, &[accrual], &provider)?;
@@ -2870,7 +2870,7 @@ mod tests {
                     maximum_cpr: 0.4,
                 })
                 .build()?;
-            let trade = LoanTrade::new(loan, provider.date, Side::PayShort);
+            let trade = LoanTrade::new(loan, provider.date, Side::ShortPay);
             let pricer =
                 estr_loan_pricer().with_refinancing_benchmark_index(MarketIndex::EURIBOR12m);
             let request = Request::AccruedAmount(provider.date, Date::new(2028, 1, 1));

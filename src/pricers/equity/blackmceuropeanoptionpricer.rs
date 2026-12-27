@@ -407,7 +407,7 @@ mod tests {
             )
         };
         let long = price(expiry, Side::LongReceive)?;
-        let short = price(expiry, Side::PayShort)?;
+        let short = price(expiry, Side::ShortPay)?;
         assert_eq!(long.price(), Some(7.125));
         assert_eq!(short.price(), Some(-7.125));
         let long_risk = long

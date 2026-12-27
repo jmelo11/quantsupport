@@ -74,7 +74,7 @@ pub enum PaymentStructure {
 ///     .with_notional(100_000.0)
 ///     .with_rate(rate)
 ///     .with_rate_type(RateType::Fixed)
-///     .with_side(Side::PayShort)
+///     .with_side(Side::ShortPay)
 ///     .with_currency(Currency::USD)
 ///     .with_payment_frequency(Frequency::Semiannual)
 ///     .with_forward_index(MarketIndex::SOFR)
@@ -1524,7 +1524,7 @@ mod tests {
             .with_notional(PRINCIPAL_USD)
             .with_rate(rate)
             .with_rate_type(RateType::Fixed)
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_payment_frequency(Frequency::Annual)
     }
@@ -1676,7 +1676,7 @@ mod tests {
                 .with_end_date(Date::new(2025, 1, 1))
                 .bullet()
                 .with_rate_type(RateType::Fixed)
-                .with_side(Side::PayShort)
+                .with_side(Side::ShortPay)
                 .with_currency(Currency::USD)
                 .with_payment_frequency(Frequency::Annual)
         };
@@ -1714,7 +1714,7 @@ mod tests {
             .with_end_date(end_date)
             .with_notional(100_000.0)
             .other()
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_disbursements(disbursements)
             .with_redemptions(redemptions);
@@ -1744,7 +1744,7 @@ mod tests {
             .with_start_date(start_date)
             .with_end_date(end_date)
             .other()
-            .with_side(Side::PayShort)
+            .with_side(Side::ShortPay)
             .with_currency(Currency::USD)
             .with_disbursements(disbursements)
             .with_redemptions(redemptions);

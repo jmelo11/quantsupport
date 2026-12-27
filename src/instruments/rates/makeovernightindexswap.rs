@@ -394,8 +394,8 @@ impl<T: Scalar> MakeInstrument for MakeOvernightIndexSwap<T> {
             ))
         };
         let opposite_side = match self.side {
-            Side::LongReceive => Side::PayShort,
-            Side::PayShort => Side::LongReceive,
+            Side::LongReceive => Side::ShortPay,
+            Side::ShortPay => Side::LongReceive,
         };
         let fixed_leg = build_leg(true, conventions.fixed_frequency(), self.side)?;
         let floating_leg = build_leg(false, conventions.overnight_frequency(), opposite_side)?;

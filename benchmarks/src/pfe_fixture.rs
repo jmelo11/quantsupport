@@ -37,7 +37,7 @@ fn create_swaps(n: usize, ref_date: Date) -> Vec<SwapTrade<f64>> {
         25_000_000.0,
         50_000_000.0,
     ];
-    let sides = [Side::LongReceive, Side::PayShort];
+    let sides = [Side::LongReceive, Side::ShortPay];
     let fixed_freqs = [
         Frequency::Semiannual,
         Frequency::Quarterly,

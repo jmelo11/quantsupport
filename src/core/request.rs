@@ -573,7 +573,7 @@ mod tests {
             -25.0,
             0.0,
         ];
-        for side in [Side::LongReceive, Side::PayShort] {
+        for side in [Side::LongReceive, Side::ShortPay] {
             let leg = Leg::new(
                 0,
                 cashflows.clone(),
@@ -645,7 +645,7 @@ mod tests {
             );
             let leg = report_leg(
                 0,
-                Side::PayShort,
+                Side::ShortPay,
                 Currency::USD,
                 vec![CashflowType::FixedRateCoupon(coupon)],
             );
@@ -677,7 +677,7 @@ mod tests {
             CashflowType::FixedRateCoupon(coupon),
             CashflowType::Redemption(SimpleCashflow::new(principal, maturity)),
         ];
-        let borrower = report_leg(0, Side::PayShort, Currency::USD, flows);
+        let borrower = report_leg(0, Side::ShortPay, Currency::USD, flows);
         let report = cashflow_report(vec![borrower])?;
 
         assert_eq!(report.payment_dates(), &[advance, interest, maturity]);
@@ -702,9 +702,9 @@ mod tests {
         let later = Date::new(2024, 7, 1);
         let redemption = |date| CashflowType::Redemption(SimpleCashflow::new(50_000.0, date));
         let report = cashflow_report(vec![
-            report_leg(0, Side::PayShort, Currency::USD, vec![redemption(first)]),
+            report_leg(0, Side::ShortPay, Currency::USD, vec![redemption(first)]),
             report_leg(1, Side::LongReceive, Currency::EUR, vec![redemption(later)]),
-            report_leg(2, Side::PayShort, Currency::GBP, vec![redemption(first)]),
+            report_leg(2, Side::ShortPay, Currency::GBP, vec![redemption(first)]),
         ])?;
         assert_eq!(report.leg_indices(), &[0, 1, 2]);
         assert_eq!(report.payment_dates(), &[first, later, first]);
@@ -773,7 +773,7 @@ mod tests {
             None,
             None,
             None,
-            Side::PayShort,
+            Side::ShortPay,
             true,
             AssetClass::InterestRate,
             start,

@@ -171,7 +171,7 @@ fn extract_cashflows(
             currency: row.currency().to_string(),
             side: match leg.side() {
                 Side::LongReceive => "Receive",
-                Side::PayShort => "Pay",
+                Side::ShortPay => "Pay",
             }
             .into(),
             discount_factor,

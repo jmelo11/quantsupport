@@ -165,7 +165,7 @@ impl Discountable for CreditDefaultSwap {
 /// A position on a [`CreditDefaultSwap`].
 ///
 /// [`Side::LongReceive`] represents the protection buyer (pays the premium,
-/// receives protection); [`Side::PayShort`] the protection seller.
+/// receives protection); [`Side::ShortPay`] the protection seller.
 pub struct CDSTrade {
     instrument: CreditDefaultSwap,
     trade_date: Date,

@@ -311,7 +311,7 @@ mod tests {
         let maturity = Date::new(2026, 1, 1);
         [
             ("fixed.a", maturity, None, 1_000_000.0, Side::LongReceive),
-            ("fixed.b", maturity, None, 2_000_000.0, Side::PayShort),
+            ("fixed.b", maturity, None, 2_000_000.0, Side::ShortPay),
             (
                 "float.a",
                 maturity,
@@ -331,7 +331,7 @@ mod tests {
                 maturity,
                 Some(reference),
                 2_000_000.0,
-                Side::PayShort,
+                Side::ShortPay,
             ),
             ("early", middle, None, 500_000.0, Side::LongReceive),
         ]

@@ -1309,7 +1309,7 @@ mod reporting_tests {
                 None,
                 None,
                 None,
-                Side::PayShort,
+                Side::ShortPay,
                 linear,
                 AssetClass::FixedIncome,
                 today,
@@ -1324,7 +1324,7 @@ mod reporting_tests {
                 maturity,
                 Currency::EUR,
             );
-            FixedRateDepositTrade::new(instrument, today, 1.0, Side::PayShort)
+            FixedRateDepositTrade::new(instrument, today, 1.0, Side::ShortPay)
         };
         let fee = make_trade(
             CashflowType::ConstantAmount(SimpleCashflow::new(25.0, maturity)),
@@ -1412,7 +1412,7 @@ mod reporting_tests {
         let remaining = DayCounter::Actual365.year_fraction(context.evaluation_date(), maturity);
         let accrual = DayCounter::Actual365.year_fraction(start, maturity);
         let expected = 100_000.0 * 0.04f64.mul_add(accrual, 1.0) * (-0.03 * remaining).exp();
-        for side in [Side::LongReceive, Side::PayShort] {
+        for side in [Side::LongReceive, Side::ShortPay] {
             let trade = dated_trade(start, maturity, side)?;
             for future_only in [true, false] {
                 let result = pricer().evaluate(

@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(ois.currency(), Currency::USD);
         assert_eq!(ois.legs().len(), 2);
         assert_eq!(ois.fixed_leg().side(), Side::LongReceive);
-        assert_eq!(ois.floating_leg().side(), Side::PayShort);
+        assert_eq!(ois.floating_leg().side(), Side::ShortPay);
         assert!((ois.floating_leg().spread().ok_or("missing spread")? - 0.001).abs() < 1e-12);
         let CashflowType::FixedRateCoupon(fixed) = &ois.fixed_leg().cashflows()[0] else {
             panic!("expected fixed coupon")
@@ -329,7 +329,7 @@ mod tests {
         let ois = make_ois()?;
         let date = Date::new(2026, 1, 5);
         let expected_payment = ois.floating_leg().last_payment_date();
-        let trade = OvernightIndexSwapTrade::new(ois, date, 1_000_000.0, Side::PayShort);
+        let trade = OvernightIndexSwapTrade::new(ois, date, 1_000_000.0, Side::ShortPay);
         let dual_trade: OvernightIndexSwapTrade<Recorded> = trade.into();
         assert_eq!(dual_trade.legs().len(), 2);
         let trade: OvernightIndexSwapTrade<f64> = dual_trade.into();
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(trade.instrument().forward_index(), MarketIndex::SOFR);
         assert_eq!(trade.instrument().currency(), Currency::USD);
         assert_eq!(trade.trade_date(), date);
-        assert_eq!(trade.side(), Side::PayShort);
+        assert_eq!(trade.side(), Side::ShortPay);
         assert!((trade.notional() - 1_000_000.0).abs() < 1e-12);
         assert_eq!(trade.legs()[1].last_payment_date(), expected_payment);
         let CashflowType::FloatingRateCoupon(coupon) = &trade.legs()[1].cashflows()[0] else {
