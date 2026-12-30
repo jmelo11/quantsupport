@@ -1,4 +1,3 @@
-use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
     ad::Recorded,
     core::{
@@ -11,6 +10,7 @@ use crate::{
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
     math::probability::normcdf::norm_cdf,
+    pricers::rates::optionlet::{Model, OptionletInputs, OptionletMarket, Position},
     utils::errors::{QSError, Result},
 };
 
@@ -23,7 +23,9 @@ use crate::{
 /// `1 + tau * K` for the value per unit of notional. A coupon day-count
 /// override scales that value by the ratio of coupon to index accrual.
 ///
-/// The fixing date determines when the payoff becomes intrinsic. For a
+/// For a reset on or before valuation, discount the intrinsic payoff. With
+/// anchoring enabled, require earlier history and use today's publication
+/// when available. Forecast today's rate until publication. For a
 /// future fixing, the bond option expires on the fixing date. The volatility
 /// of the accrual return depends on both accrual dates. For delayed settlement
 /// the payment-forward measure changes the expected rate through the covariance

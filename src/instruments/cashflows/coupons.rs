@@ -1,14 +1,25 @@
+//! Coupon accruals over contractual dates and reporting intervals.
+
+use std::ops::Range;
+
 use crate::{
     ad::scalar::Scalar,
-    instruments::cashflows::{cashflow::Cashflow, payoffops::PayoffOps},
+    indices::marketindex::MarketIndex,
+    instruments::{
+        cashflows::{cashflow::Cashflow, payoffops::PayoffOps},
+        rates::oisconventions::OvernightCouponConventions,
+    },
+    rates::compounding::Compounding,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
 
-/// A [`LinearCoupon`] is a type of [`Cashflow`] that represents a periodic payment.
+/// Interest on principal at a fixed rate or at a floating index plus a spread.
 ///
-/// In addition to the amount and payment date, a coupon also has an accrual period defined by a start and end date,
-/// and can calculate the accrued amount for a given period.
+/// The coupon owns its dates, day count, notional and rate terms. An instrument
+/// can give several coupons the same index observation even when they have
+/// different accrual periods. A projection supplies the unobserved rate and
+/// tracks its own outstanding balance without rewriting the signed cashflows.
 pub trait LinearCoupon<T>: Cashflow<T>
 where
     T: Scalar,
@@ -20,9 +31,30 @@ where
     /// start, so adjacent windows reconcile even for non-additive day counts.
     /// Floating observations must be resolved for nonzero accrual.
     ///
-    /// ## Errors
-    /// Returns an error if the accrued amount cannot be calculated.
-    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<T>;
+    /// # Errors
+    /// A term coupon needs its index fixing. A partial overnight coupon
+    /// needs daily observations, since the compounded rate for the full
+    /// accrual period cannot determine interest earned through an earlier date.
+    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<T> {
+        let accrual_start = self.accrual_start_date();
+        let accrual_end = self.accrual_end_date();
+        accrued_interest(
+            T::scalar(self.notional()),
+            self.day_counter(),
+            accrual_start..accrual_end,
+            start_date..end_date,
+            || {
+                if self.overnight_conventions().is_some()
+                    && (start_date > accrual_start || end_date < accrual_end)
+                {
+                    return Err(QSError::InvalidValueErr(
+                        "Partial overnight accrual requires daily observation amounts".into(),
+                    ));
+                }
+                self.coupon_rate()
+            },
+        )
+    }
 
     /// Returns the accrual start date.
     fn accrual_start_date(&self) -> Date;
@@ -30,8 +62,102 @@ where
     /// Returns the accrual end date.
     fn accrual_end_date(&self) -> Date;
 
-    /// Returns the notional amount associated with this coupon.
+    /// Principal on which the contract accrues interest, before any projected runoff.
     fn notional(&self) -> f64;
+
+    /// Day-count convention used to turn accrual dates into years.
+    fn day_counter(&self) -> DayCounter;
+
+    /// Fraction of a year covered by the full contractual interest period.
+    fn accrual_year_fraction(&self) -> f64 {
+        self.day_counter()
+            .year_fraction(self.accrual_start_date(), self.accrual_end_date())
+    }
+
+    /// Part of the coupon year fraction earned during a reporting interval.
+    ///
+    /// Both endpoints are measured from the contractual start. February and
+    /// month-end adjustments therefore reconcile when a report splits a coupon.
+    ///
+    /// # Errors
+    /// Rejects reversed dates and invalid day-count increments.
+    fn accrual_fraction_between(&self, period_start: Date, period_end: Date) -> Result<f64> {
+        accrual_fraction(
+            self.day_counter(),
+            self.accrual_start_date(),
+            self.accrual_end_date(),
+            period_start,
+            period_end,
+        )
+    }
+
+    /// Annual rate on a fixed coupon or the contractual spread over a floating index.
+    /// Both are decimal rates. A spread of `0.0025` adds 25 basis points.
+    fn fixed_rate_or_spread(&self) -> T;
+
+    /// Quotation convention of the agreed rate. Term index coupons accrue
+    /// simple interest on the observed rate plus the contractual spread.
+    fn compounding(&self) -> Compounding {
+        Compounding::Simple
+    }
+
+    /// Daily observation and averaging rules for an overnight index.
+    /// Fixed and term-index coupons need no daily observations.
+    fn overnight_conventions(&self) -> Option<&OvernightCouponConventions> {
+        None
+    }
+
+    /// Index and fixing date for a floating coupon. A fixed coupon has no reset.
+    fn index_reset(&self) -> Option<(&MarketIndex, Date)> {
+        None
+    }
+
+    /// Index fixing already supplied on the contract, before adding the spread.
+    /// An unresolved floating coupon and a fixed coupon both return `None`.
+    fn index_fixing(&self) -> Option<T> {
+        None
+    }
+
+    /// Annual interest rate including any spread, using only observations on the contract.
+    ///
+    /// # Errors
+    /// A floating coupon needs a fixing. To supply it from a market scenario
+    /// without modifying the coupon, use [`resolve_coupon_rate`].
+    fn coupon_rate(&self) -> Result<T> {
+        resolve_coupon_rate(self, || {
+            Err(QSError::ValueNotSetErr("Coupon fixing".into()))
+        })
+    }
+}
+
+/// Return the bank's contractual annual coupon rate for the current market path.
+///
+/// A fixed coupon needs no observation. A floating coupon uses its known
+/// index fixing in preference to `observe_index`, then adds the agreed spread.
+/// For example a 3% fixing plus 125 basis points pays 4.25%. The callback
+/// runs only for an unresolved fixing. It may return a recorded rate even
+/// when the shared contract stores plain numbers.
+///
+/// # Errors
+/// Propagates an unavailable observation or a nonfinite all-in rate.
+pub fn resolve_coupon_rate<P: Scalar, T: Scalar + From<P>>(
+    coupon: &(impl LinearCoupon<P> + ?Sized),
+    observe_index: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let contract_rate = T::from(coupon.fixed_rate_or_spread());
+    let annual_rate = if coupon.index_reset().is_some() {
+        let index_rate = match coupon.index_fixing() {
+            Some(known_fixing) => T::from(known_fixing),
+            None => observe_index()?,
+        };
+        index_rate.add_val(contract_rate)
+    } else {
+        contract_rate
+    };
+    if !annual_rate.value().is_finite() {
+        return Err(QSError::InvalidValueErr("Nonfinite coupon rate".into()));
+    }
+    Ok(annual_rate)
 }
 
 /// A [`NonLinearCoupon`] is a coupon that contains some optionality.
@@ -63,7 +189,7 @@ pub trait NonLinearCoupon<T> {
     fn payment_date(&self) -> Date;
 }
 
-/// Returns the year fraction earned during the overlap of `[start, end)`
+/// Returns the year fraction earned during the overlap of `[period_start, period_end)`
 /// with the coupon period.
 ///
 /// Measuring both cumulative fractions from `coupon_start` ensures adjacent
@@ -75,38 +201,102 @@ pub fn accrual_fraction(
     day_counter: DayCounter,
     coupon_start: Date,
     coupon_end: Date,
-    start: Date,
-    end: Date,
+    period_start: Date,
+    period_end: Date,
 ) -> Result<f64> {
-    if end < start || coupon_end < coupon_start {
+    if period_end < period_start || coupon_end < coupon_start {
         return Err(QSError::InvalidValueErr(
             "Accrual end must not precede start".into(),
         ));
     }
-    let left = start.max(coupon_start);
-    let right = end.min(coupon_end);
-    if right <= left {
+    let overlap_start = period_start.max(coupon_start);
+    let overlap_end = period_end.min(coupon_end);
+    if overlap_end <= overlap_start {
         return Ok(0.0);
     }
-    let fraction = day_counter.year_fraction(coupon_start, right)
-        - day_counter.year_fraction(coupon_start, left);
-    if !fraction.is_finite() || fraction < 0.0 {
+    let accrued_years = day_counter.year_fraction(coupon_start, overlap_end)
+        - day_counter.year_fraction(coupon_start, overlap_start);
+    if !accrued_years.is_finite() || accrued_years < 0.0 {
         return Err(QSError::InvalidValueErr(
             "Invalid contractual accrual fraction".into(),
         ));
     }
-    Ok(fraction)
+    Ok(accrued_years)
+}
+
+/// Simple interest on the outstanding balance during a reporting interval.
+///
+/// Both date ranges are half-open. The balance is in currency units and can
+/// differ from contractual principal after a redemption or prepayment. An
+/// empty overlap earns zero without requesting the annual decimal rate.
+/// For a floating coupon the rate includes the observed index and spread.
+///
+/// # Errors
+/// Propagates invalid accrual periods, day-count errors and missing fixings.
+pub fn accrued_interest<T: Scalar>(
+    balance: T,
+    day_counter: DayCounter,
+    coupon: Range<Date>,
+    interval: Range<Date>,
+    annual_rate: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let fraction = accrual_fraction(
+        day_counter,
+        coupon.start,
+        coupon.end,
+        interval.start,
+        interval.end,
+    )?;
+    if fraction == 0.0 {
+        return Ok(T::zero());
+    }
+    Ok(annual_rate()?.mul_val(balance.mul_val(T::scalar(fraction))))
 }
 
 #[cfg(test)]
-mod accrual_tests {
-    use super::*;
-    use crate::instruments::cashflows::{
-        optionembeddedcoupon::OptionEmbeddedCoupon, payoffops::PayoffOps,
+mod tests {
+    use crate::{
+        ad::{Recorded, Recording, RecordingScope},
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::{
+                cashflow::Cashflow, fixedratecoupon::FixedRateCoupon,
+                floatingratecoupon::FloatingRateCoupon, optionembeddedcoupon::OptionEmbeddedCoupon,
+                payoffops::PayoffOps,
+            },
+            rates::oisconventions::OvernightCouponConventions,
+        },
+        rates::{compounding::Compounding, interestrate::InterestRate},
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::Result,
     };
-    use crate::prelude::*;
 
-    fn fixed(basis: DayCounter) -> FixedRateCoupon<f64> {
+    use super::{accrued_interest, LinearCoupon, NonLinearCoupon};
+
+    #[test]
+    fn accrued_interest_retains_balance_and_rate_risk() -> Result<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let start = Date::new(2026, 1, 1);
+        let end = Date::new(2027, 1, 1);
+        let balance = Recorded::new(1_000.0);
+        let rate = Recorded::new(0.06);
+        let interest = accrued_interest(
+            balance,
+            DayCounter::Thirty360,
+            start..end,
+            start..Date::new(2026, 4, 1),
+            || Ok(rate),
+        )?;
+        interest.differentiate()?;
+        // Quarterly simple interest earns a quarter of the annual rate.
+        assert!((interest.value() - 15.0).abs() < 1e-12);
+        assert!((balance.derivative()?.value() - 0.015).abs() < 1e-12);
+        assert!((rate.derivative()?.value() - 250.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    fn fixed_coupon_template(basis: DayCounter) -> FixedRateCoupon<f64> {
         FixedRateCoupon::new(
             1_000.0,
             Box::new(InterestRate::new(
@@ -122,8 +312,43 @@ mod accrual_tests {
     }
 
     #[test]
+    fn native_coupon_resolves_only_unknown_fixings_and_keeps_market_risk() -> Result<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let fixed_coupon = fixed_coupon_template(DayCounter::Thirty360);
+        let rate: f64 = super::resolve_coupon_rate(&fixed_coupon, || {
+            panic!("Fixed coupon requested an index")
+        })?;
+        assert_eq!(rate, 0.06);
+        assert_eq!(fixed_coupon.accrual_year_fraction(), 60.0 / 360.0);
+        let accrual_start = Date::new(2026, 1, 15);
+        let accrual_end = Date::new(2026, 7, 15);
+        let floating_coupon = FloatingRateCoupon::new(
+            1_000.0,
+            0.0125,
+            MarketIndex::EURIBOR6m,
+            accrual_start,
+            accrual_end,
+            accrual_end,
+        )?;
+        let market_fixing = Recorded::new(0.03);
+        let floating_rate = super::resolve_coupon_rate(&floating_coupon, || Ok(market_fixing))?;
+        floating_rate.differentiate()?;
+        assert!((floating_rate.value() - 0.0425).abs() < 1e-14);
+        assert_eq!(market_fixing.derivative()?.value(), 1.0);
+        assert_eq!(floating_coupon.fixing(), None);
+        assert!(floating_coupon.coupon_rate().is_err());
+        floating_coupon.set_fixing(0.04);
+        let known_rate: f64 =
+            super::resolve_coupon_rate(&floating_coupon, || panic!("Known fixing observed twice"))?;
+        assert!((known_rate - 0.0525).abs() < 1e-14);
+        assert_eq!(floating_coupon.coupon_rate()?, known_rate);
+        Ok(())
+    }
+
+    #[test]
     fn clips_range_and_rejects_reversed_dates() -> Result<()> {
-        let coupon = fixed(DayCounter::Actual365);
+        let coupon = fixed_coupon_template(DayCounter::Actual365);
         assert!(
             (coupon.accrued_amount(Date::new(2025, 1, 1), Date::new(2027, 1, 1))?
                 - coupon.amount()?)
@@ -150,7 +375,7 @@ mod accrual_tests {
 
     #[test]
     fn monthly_windows_reconcile_for_thirty_360_and_ad_values() -> Result<()> {
-        let coupon = fixed(DayCounter::Thirty360);
+        let coupon = fixed_coupon_template(DayCounter::Thirty360);
         let split = [
             Date::new(2026, 1, 31),
             Date::new(2026, 2, 1),

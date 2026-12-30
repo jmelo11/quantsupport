@@ -11,10 +11,11 @@ use crate::{
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
+    models::modelconfiguration::ModelConfiguration,
     quotes::{fxstore::FXStore, quote::Level, quotestore::QuoteStore},
     time::date::Date,
     utils::errors::Result,
-    volatility::modelcalibration::ModelCalibrationConfiguration,
+    volatility::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
 };
 
 /// Request for market data, including constructed elements, fixings, FX rates,
@@ -44,6 +45,47 @@ impl MarketDataRequest {
             pricer_configuration_request: None,
             calibration_request: None,
         }
+    }
+
+    /// Request the opening curves for a joint rate simulation and the option
+    /// markets needed to fit its parameters. A fixed parameter set needs only
+    /// its curve. A deterministic roll-down also uses only the opening curve.
+    ///
+    /// This assembles dependencies for the provider. The selected rate model
+    /// owns calibration and construction of its factors.
+    #[must_use]
+    pub fn for_rate_models(
+        assignments: &[(MarketIndex, ModelConfiguration)],
+        roll_down: &[MarketIndex],
+    ) -> Self {
+        let mut requests = Vec::new();
+        for (index, model) in assignments {
+            requests.push(ConstructedElementRequest::DiscountCurve {
+                market_index: index.clone(),
+            });
+            if let Some(configuration) = model.calibration() {
+                requests.push(match configuration.source() {
+                    CalibrationSource::Surface { market_index } => {
+                        ConstructedElementRequest::VolatilitySurface {
+                            market_index: market_index.clone(),
+                        }
+                    }
+                    CalibrationSource::Cube { market_index } => {
+                        ConstructedElementRequest::VolatilityCube {
+                            market_index: market_index.clone(),
+                        }
+                    }
+                });
+            }
+        }
+        requests.extend(
+            roll_down
+                .iter()
+                .map(|index| ConstructedElementRequest::DiscountCurve {
+                    market_index: index.clone(),
+                }),
+        );
+        Self::default().with_constructed_elements_request(requests)
     }
 
     /// Returns the constructed elements request, if any.
@@ -265,8 +307,8 @@ impl MarketData {
 
 /// Provider interface for market-data requests.
 pub trait MarketDataProvider {
-    /// Whether observations before evaluation require historical fixings.
-    /// Today and future observations are projected. False projects all dates.
+    /// With anchoring, require historical rates and use today's publication
+    /// when available. Future rates are projected. False projects all dates.
     fn anchor_fixings(&self) -> bool {
         true
     }
@@ -276,6 +318,27 @@ pub trait MarketDataProvider {
     /// ## Errors
     /// Returns an error if the market data request cannot be fulfilled.
     fn handle_request(&self, request: &MarketDataRequest) -> Result<MarketData>;
+
+    /// Resolve opening discount curves through the active provider.
+    ///
+    /// The default request respects scenario shocks and risk transformations.
+    /// A context with supplied differentiable curves retains those inputs
+    /// so that a path discount has the same derivatives as its opening curve.
+    ///
+    /// # Errors
+    /// Propagates missing curves and calibration errors.
+    fn valuation_curves(&self, indices: &[&MarketIndex]) -> Result<MarketData> {
+        if indices.is_empty() {
+            return Ok(MarketData::default());
+        }
+        let curves = indices
+            .iter()
+            .map(|&index| ConstructedElementRequest::DiscountCurve {
+                market_index: index.clone(),
+            })
+            .collect();
+        self.handle_request(&MarketDataRequest::default().with_constructed_elements_request(curves))
+    }
 
     /// Returns provider evaluation date.
     fn evaluation_date(&self) -> Date;
@@ -289,7 +352,65 @@ impl<P: MarketDataProvider + ?Sized> MarketDataProvider for &P {
     fn handle_request(&self, request: &MarketDataRequest) -> Result<MarketData> {
         (**self).handle_request(request)
     }
+    fn valuation_curves(&self, indices: &[&MarketIndex]) -> Result<MarketData> {
+        (**self).valuation_curves(indices)
+    }
     fn evaluation_date(&self) -> Date {
         (**self).evaluation_date()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::modelconfiguration::{GaussianRateModelParameters, ParameterSource};
+    #[test]
+    fn calibration_requirements_distinguish_surfaces_cubes_and_fixed_parameters() {
+        let assigned = |model| {
+            MarketDataRequest::for_rate_models(&[(MarketIndex::ESTR, model)], &[])
+                .constructed_elements_request()
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            assigned(ModelConfiguration::HullWhite {
+                alpha: 0.035,
+                parameter_source: ParameterSource::Fixed(GaussianRateModelParameters::new(0.012)),
+            })
+            .len(),
+            1
+        );
+        let targets = [
+            CalibrationSource::Surface {
+                market_index: MarketIndex::SOFR,
+            },
+            CalibrationSource::Cube {
+                market_index: MarketIndex::SOFR,
+            },
+        ];
+        for (index, target) in targets.into_iter().enumerate() {
+            let model = ModelConfiguration::LGM {
+                lambda: 0.03,
+                parameter_source: ParameterSource::Calibrated(ModelCalibrationConfiguration::new(
+                    target,
+                )),
+            };
+            let requests = assigned(model);
+            assert_eq!(requests.len(), 2);
+            assert!(matches!(
+                (index, &requests[1]),
+                (
+                    0,
+                    ConstructedElementRequest::VolatilitySurface {
+                        market_index: MarketIndex::SOFR
+                    }
+                ) | (
+                    1,
+                    ConstructedElementRequest::VolatilityCube {
+                        market_index: MarketIndex::SOFR
+                    }
+                )
+            ));
+        }
     }
 }

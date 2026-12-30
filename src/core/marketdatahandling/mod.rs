@@ -16,5 +16,7 @@ pub mod marketdata;
 pub mod marketview;
 /// Describes observations that depend on a simulated path.
 pub mod pathdependentrequest;
+/// Reads conditional discounts and published rates at one valuation cut.
+pub mod rateobservationprovider;
 /// Identifies a dated spot-market observation.
 pub mod spotrequest;

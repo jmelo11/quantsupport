@@ -12,6 +12,8 @@ pub mod fixedratedeposit;
 pub mod floatingratenote;
 /// Provides the loan contracts and positions.
 pub mod loan;
+/// Computes contractual loan payments and conditional principal reductions.
+pub mod loanpayment;
 /// Provides the bullet, French, and balloon loan amortization structures.
 pub mod loanrepaymentstructure;
 /// Provides the fixed rate bond builder.

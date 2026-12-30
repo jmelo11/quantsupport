@@ -1,4 +1,3 @@
-use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
     ad::Recorded,
     core::{
@@ -11,6 +10,7 @@ use crate::{
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
     models::utils::{black_call_ad, black_put_ad},
+    pricers::rates::optionlet::{Model, OptionletInputs, OptionletMarket, Position},
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::VolatilityType,
 };
@@ -25,9 +25,9 @@ use crate::{
 /// For a future fixing, unshifted Black requires nonnegative forwards and
 /// strikes. At either zero boundary the payoff equals discounted intrinsic value.
 ///
-/// For a past fixing, the pricer uses the observed rate when historical
-/// fixings are enabled. On the fixing date it uses the projected rate.
-/// In both cases it discounts the intrinsic payoff to the valuation date.
+/// With anchoring enabled, use the observed rate for earlier fixings and
+/// today's publication if available. Forecast today's rate until publication.
+/// For a reset on or before valuation, discount the intrinsic payoff.
 /// Payments before valuation have zero value. A [`DiscountPolicy`] can select
 /// a separate curve for discounting the payment.
 ///
@@ -507,7 +507,10 @@ mod lifecycle_tests {
         assert_eq!(today_value.price(), Some(0.0));
         let data = provider.market_data();
         *provider.market_data_mut() = MarketData::new(
-            HashMap::from([(MarketIndex::TermSOFR3m, BTreeMap::from([(past, 0.06)]))]),
+            HashMap::from([(
+                MarketIndex::TermSOFR3m,
+                BTreeMap::from([(past, 0.06), (today, 0.06)]),
+            )]),
             data.constructed_elements().clone(),
         )
         .with_base_currency(Currency::EUR)
@@ -520,6 +523,11 @@ mod lifecycle_tests {
         let expected_eur = NOTIONAL_USD * accrual * (0.06 - 0.04) * discount(payment_date) * 0.9;
         let fixed_value = fixed.price().ok_or("missing fixed caplet price")?;
         assert!((fixed_value - expected_eur).abs() < 1e-8);
+
+        // A 6% publication on the fixing date replaces the sub-strike
+        // forward. Cash and discount risk now match an earlier 6% fixing.
+        let published = pricer.evaluate(&today_trade, &requests, &provider)?;
+        assert_scale(&fixed, &published, 1.0)?;
         provider.set_evaluation_date(Date::new(2025, 10, 3));
         let settled = pricer.evaluate(&long, &requests, &provider)?;
         assert_eq!(settled.price(), Some(0.0));

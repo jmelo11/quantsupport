@@ -1,4 +1,3 @@
-use super::optionlet::{Model, Position};
 use crate::{
     core::{
         collateral::DiscountPolicy,
@@ -8,12 +7,15 @@ use crate::{
         request::Request,
     },
     instruments::rates::capfloor::CapFloorTrade,
+    pricers::rates::optionlet::{Model, Position},
     utils::errors::Result,
 };
 
 /// Prices a cap or floor strip using the Hull-White one-factor model.
 ///
-/// The price sums the bond-option values of the individual coupons.
+/// The price sums the values of the individual coupons. With anchoring
+/// enabled, an unpaid coupon fixing today uses the published rate when
+/// available and the forward until publication.
 /// See [`super::closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer`]
 /// for the single-period formula.
 ///

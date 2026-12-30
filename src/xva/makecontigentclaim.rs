@@ -329,9 +329,9 @@ mod tests {
             cashflowtype::CashflowType, leg::Leg, optionembeddedcoupon::OptionEmbeddedCoupon,
             payoffops::PayoffOps,
         },
+        simulations::SimulationResponse,
         time::{date::Date, daycounter::DayCounter},
         utils::errors::{QSError, Result},
-        xva::visitors::marketmodel::SimulationResponse,
     };
 
     #[test]

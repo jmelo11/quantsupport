@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for AONIA (AUD Overnight Index Average).
     /// Overnight unsecured rate published by the Reserve Bank of Australia.

@@ -49,13 +49,15 @@ pub use crate::{
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
             marketview::MarketView,
             pathdependentrequest::PathDependentRequest,
+            rateobservationprovider::RateObservationProvider,
             spotrequest::SpotRequest,
         },
         marketsnapshot::MarketSnapshot,
         marketsnapshotstore::MarketSnapshotStore,
         pillars::Pillars,
         portfolio::{
-            summarize_cashflows, Portfolio, PortfolioAccumulator, PortfolioCashflowForecast,
+            summarize_cashflows, AnyTrade, Portfolio, PortfolioAccumulator,
+            PortfolioCashflowForecast,
         },
         pricer::Pricer,
         pricerconfiguration::{
@@ -84,7 +86,7 @@ pub use crate::{
         cashflows::{
             cashflow::{Cashflow, SimpleCashflow},
             cashflowtype::CashflowType,
-            coupons::{LinearCoupon, NonLinearCoupon},
+            coupons::{resolve_coupon_rate, LinearCoupon, NonLinearCoupon},
             fixedratecoupon::FixedRateCoupon,
             floatingratecoupon::FloatingRateCoupon,
             leg::Leg,
@@ -171,6 +173,7 @@ pub use crate::{
         lgm::{
             lgmcomponents::{LGMEquityModel, LGMFXModel, LGMRateModel},
             lgmmarketmodel::LGMMarketModel,
+            lgmmarketmodelbuilder::LGMMarketModelBuilder,
         },
         modelconfiguration::{
             GaussianRateModelParameters, GaussianRateParameterSource, LognormalModelParameters,
@@ -225,7 +228,7 @@ pub use crate::{
         yieldtermstructure::{
             discounttermstructure::DiscountTermStructure,
             flatforwardtermstructure::FlatForwardTermStructure,
-            interestratestermstructure::InterestRatesTermStructure,
+            interestratestermstructure::InterestRatesTermStructure, primalcurve::PrimalCurve,
             tenorbasedzeroratetermstructure::TenorBasedZeroRateTermStructure,
             zeroratetermstructure::ZeroRateTermStructure,
         },
@@ -243,7 +246,8 @@ pub use crate::{
     },
     simulations::{
         generatedsimulation::GeneratedMonteCarloSimulation, simulation::MonteCarloSimulation,
-        simulationbuilder::SimulationBuilder,
+        simulationbuilder::SimulationBuilder, MarketModel, MarketRequirements, PathScenario,
+        PreparedScenarios, SimulationRequest, SimulationResponse,
     },
     time::{
         calendar::Calendar,
@@ -293,8 +297,7 @@ pub use crate::{
             claimpreprocessor::ClaimPreprocessor,
             exposureevaluator::{ExposureEvaluator, ExposureResult, NPVCube, XVAValue},
             fixingpreprocessor::FixingPreprocessor,
-            marketmodel::{MarketModel, SimulationResponse},
-            preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
+            preprocessorexecutor::PreprocessorExecutor,
         },
     },
 };

@@ -19,11 +19,16 @@ use std::{
     sync::Arc,
 };
 
+use num_traits::ToPrimitive;
+use rayon::{
+    current_num_threads,
+    iter::{IntoParallelIterator, ParallelIterator},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     ad::scalar::{InnerScalar, Scalar},
-    math::probability::normcdf::NormCDF,
+    math::{compensatedsum::CompensatedSum, probability::normcdf::NormCDF},
     utils::errors::{QSError, Result as QSResult},
 };
 
@@ -33,9 +38,11 @@ use super::{
     gradientkernel::GradientKernel,
     graph::Graph,
     operation::Operation as Op,
-    recording::Recording,
+    recording::{Recording, RecordingScope},
 };
 
+/// Current pricing operations, independent inputs and accumulated partial derivatives.
+#[derive(Clone)]
 struct Trace {
     token: u64,
     ops: Vec<Op>,
@@ -55,6 +62,14 @@ struct Trace {
 /// runs independently. Restoring it keeps the two sets of market sensitivities separate.
 pub struct SavedRecording(Option<Trace>);
 
+/// How to evaluate the first derivatives of a captured payoff.
+#[derive(Clone, Copy)]
+enum GradientExecution {
+    CachedKernel,
+    SingleSweep,
+}
+
+/// Native code for a graph and its leading active inputs.
 struct CachedProgram {
     graph: Graph,
     active: usize,
@@ -200,6 +215,88 @@ impl Recording {
         if !enabled {
             Self::stop();
         }
+    }
+
+    /// Differentiates the arithmetic mean of independent, indexed payoffs.
+    ///
+    /// Build the common market and register all risk factors first. Each worker
+    /// keeps these operations and calibration dependencies, then records one
+    /// path at a time. This permits decisions that change the operations on
+    /// each path. The path callback must keep path-specific values local and
+    /// leave recording control to this method.
+    ///
+    /// On success the current input derivatives are those of the mean.
+    /// The caller's operations survive a failed path with zero derivatives.
+    /// Partial sums are combined in path order for a fixed Rayon pool size.
+    ///
+    /// # Errors
+    /// Requires a positive path count and an active recording outside a
+    /// checkpoint. Rejects nonfinite values or derivatives and propagates
+    /// path and reverse-sweep errors.
+    pub fn differentiate_mean(
+        paths: usize,
+        payoff: impl Fn(usize) -> QSResult<Recorded> + Sync,
+    ) -> QSResult<f64> {
+        let count = paths.to_f64().filter(|&n| n > 0.0).ok_or_else(|| {
+            QSError::InvalidValueErr("Expected a positive Monte Carlo path count".into())
+        })?;
+        let market = CURRENT.with(|slot| {
+            let mut state = slot.borrow_mut();
+            let trace = state
+                .as_mut()
+                .filter(|trace| trace.enabled && !trace.strict && trace.checkpoint == (0, 0, 0))
+                .ok_or_else(|| {
+                    QSError::RecordedError(
+                        "Path differentiation requires an active recording outside a checkpoint"
+                            .into(),
+                    )
+                })?;
+            trace.gradients.fill(0.0);
+            Ok::<_, QSError>(trace.clone())
+        })?;
+        let chunk = paths.div_ceil(current_num_threads());
+        let partials: QSResult<Vec<_>> = (0..paths.div_ceil(chunk))
+            .into_par_iter()
+            .map(|block| {
+                // A worker can also be the calling thread, or hold an enclosing
+                // valuation. Restore its capture on every exit, including errors.
+                let _scope = RecordingScope::new();
+                Recorded::restore_recording(SavedRecording(Some(market.clone())));
+                Self::checkpoint();
+                let mut value = CompensatedSum::default();
+                let start = block * chunk;
+                let end = start.saturating_add(chunk).min(paths);
+                for path in start..end {
+                    Self::restart();
+                    let contribution = payoff(path)? / count;
+                    value.add(contribution.value())?;
+                    contribution.accumulate_gradient_once()?;
+                }
+                let SavedRecording(recording) = Recorded::suspend_recording();
+                let trace = recording
+                    .filter(|trace| trace.token == market.token)
+                    .ok_or_else(|| {
+                        QSError::RecordedError("Path replaced the active recording".into())
+                    })?;
+                Ok((value.total(), trace.gradients))
+            })
+            .collect();
+
+        // Publish derivatives only after every path and the final reduction
+        // succeed. Temporary inputs registered inside a path are discarded.
+        let mut mean = CompensatedSum::default();
+        let mut derivatives = Vec::with_capacity(market.inputs);
+        derivatives.resize_with(market.inputs, CompensatedSum::default);
+        for (value, gradient) in partials? {
+            mean.add(value)?;
+            for (index, (sum, slope)) in derivatives.iter_mut().zip(gradient).enumerate() {
+                sum.add(slope)
+                    .map_err(|error| error.context(format!("Mean derivative for input {index}")))?;
+            }
+        }
+        let gradient: Vec<_> = derivatives.iter().map(CompensatedSum::total).collect();
+        Recorded::accumulate(&gradient);
+        Ok(mean.total())
     }
 
     /// Saves the market and model calculations shared by all simulation paths.
@@ -566,6 +663,11 @@ assign_op!(MulAssign, mul_assign, *);
 assign_op!(DivAssign, div_assign, /);
 
 impl Scalar for Recorded {
+    /// A balanced exposure can still move when either input changes.
+    fn is_constant_zero(self) -> bool {
+        self == 0.0 && !self.is_recorded()
+    }
+
     /// Selects a numerical arm using a strict greater-than predicate.
     fn select_greater(self, rhs: Self, yes: Self, no: Self) -> Self {
         Self::select_greater(self, rhs, yes, no)
@@ -777,9 +879,29 @@ impl Recorded {
     /// # Errors
     /// Propagates capture, graph validation and native execution errors.
     pub fn differentiate_accumulating(&self) -> QSResult<()> {
-        let gradients = self
-            .native_gradient()
+        let gradient = self
+            .gradient(GradientExecution::CachedKernel)
             .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
+        Self::accumulate(&gradient);
+        Ok(())
+    }
+
+    /// Adds the current expression's derivatives with one reverse sweep.
+    /// Use for a projection whose graph is discarded immediately afterwards,
+    /// such as a path with a conditional exercise decision. Repeated
+    /// valuations can reuse a kernel with [`Self::differentiate_accumulating`].
+    ///
+    /// # Errors
+    /// Propagates missing captures, foreign expressions and invalid gradients.
+    pub fn accumulate_gradient_once(&self) -> QSResult<()> {
+        let gradient = self
+            .gradient(GradientExecution::SingleSweep)
+            .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
+        Self::accumulate(&gradient);
+        Ok(())
+    }
+
+    fn accumulate(gradients: &[f64]) {
         CURRENT.with(|slot| {
             if let Some(trace) = slot.borrow_mut().as_mut() {
                 trace.gradients.resize(trace.inputs, 0.0);
@@ -788,10 +910,11 @@ impl Recorded {
                 }
             }
         });
-        Ok(())
     }
-    /// Exports the reachable expression and executes its cached native gradient.
-    fn native_gradient(&self) -> Result<Vec<f64>, CompileError> {
+
+    // Both execution modes use the same reachable expression, including
+    // calibrated input substitutions and constants at the end of the layout.
+    fn gradient(&self, execution: GradientExecution) -> Result<Vec<f64>, CompileError> {
         let program = CURRENT.with(|slot| {
             let state = slot.borrow();
             let trace = state.as_ref().ok_or(CompileError::CaptureMissing)?;
@@ -810,6 +933,9 @@ impl Recorded {
                     .map_or_else(Vec::new, |trace| vec![0.0; trace.inputs])
             }));
         };
+        if matches!(execution, GradientExecution::SingleSweep) {
+            return graph.gradient_at(&inputs, active);
+        }
         let kernel = cached_program(&graph, active)?;
         let mut gradient = vec![0.0; active];
         kernel.execute(&inputs, &mut gradient)?;
@@ -847,7 +973,7 @@ impl Recorded {
                     return Ok(vec![0.0; inputs.len()]);
                 }
                 let gradient = output
-                    .native_gradient()
+                    .gradient(GradientExecution::CachedKernel)
                     .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
                 Ok(indices
                     .iter()
@@ -1136,11 +1262,113 @@ impl From<Recorded> for f64 {
 mod tests {
     use std::panic::catch_unwind;
 
-    use super::Recorded;
+    use rayon::ThreadPoolBuilder;
+
     use crate::{
-        ad::{CompileError, Graph, Recording, RecordingScope},
-        utils::errors::Result as QSResult,
+        ad::{scalar::Scalar, CompileError, Graph, Recording, RecordingScope},
+        utils::errors::{QSError, Result as QSResult},
     };
+
+    use super::Recorded;
+
+    #[test]
+    fn path_means_preserve_calibrated_derivatives_across_worker_counts() -> QSResult<()> {
+        for threads in [1, 3] {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|error| QSError::EvaluationErr(error.to_string()))?;
+            pool.install(|| -> QSResult<()> {
+                let _scope = RecordingScope::new();
+                Recording::start();
+                let quote = Recorded::new(0.02);
+                let rate = Recorded::new(0.03);
+                rate.set_linearization(&[quote], &[1.5])?;
+                let before = Recording::state();
+                let balances = [0.0, 100.0, 200.0, 0.0, 700.0];
+                // An exercised path has a linear payout. The two inactive
+                // paths contribute zero to both value and gradient.
+                let mean = Recording::differentiate_mean(balances.len(), |path| {
+                    let balance = balances[path];
+                    if balance == 0.0 {
+                        return Ok(Recorded::constant(0.0));
+                    }
+                    Ok(rate * balance)
+                })?;
+                assert!((mean - 6.0).abs() < 1e-12);
+                assert!((quote.derivative()?.value() - 300.0).abs() < 1e-12);
+                assert_eq!(rate.derivative()?.value(), 0.0);
+                assert_eq!(Recording::state(), before);
+                let failure = Recording::differentiate_mean(5, |path| {
+                    if path == 3 {
+                        return Err(QSError::NotFoundErr("Missing fixing".into()));
+                    }
+                    Ok(rate * balances[path])
+                });
+                assert!(matches!(failure, Err(QSError::NotFoundErr(_))));
+                assert_eq!(Recording::state(), before);
+                assert_eq!(quote.derivative()?.value(), 0.0);
+                assert!(Recording::differentiate_mean(0, |_| Ok(rate)).is_err());
+                Recording::checkpoint();
+                assert!(Recording::differentiate_mean(1, |_| Ok(rate)).is_err());
+                Recording::release_checkpoint();
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_nonfinite_path_derivative_leaves_all_risk_factors_clear() -> QSResult<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let rate = Recorded::new(0.03);
+        let variance = Recorded::new(0.0);
+        // The value of volatility is finite at zero variance, but its
+        // derivative is undefined. No partial rate sensitivity may escape.
+        let result = Recording::differentiate_mean(2, |path| {
+            if path == 0 {
+                Ok(rate * 100.0)
+            } else {
+                Ok(variance.sqrt())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(rate.derivative()?.value(), 0.0);
+        assert_eq!(variance.derivative()?.value(), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_zero_difference_of_active_inputs_carries_risk() {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let difference = Recorded::new(100.0) - Recorded::new(100.0);
+        assert!(!difference.is_constant_zero());
+        assert!(Recorded::constant(0.0).is_constant_zero());
+    }
+
+    #[test]
+    fn a_single_sweep_preserves_calibration_and_accumulates_across_paths() -> QSResult<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let quote = Recorded::new(0.02);
+        let curve_rate = Recorded::new(0.03);
+        curve_rate.set_linearization(&[quote], &[1.5])?;
+        Recording::checkpoint();
+        for principal in [100.0, 300.0] {
+            Recording::restart();
+            (curve_rate * principal).accumulate_gradient_once()?;
+        }
+        Recording::restart();
+        Recording::release_checkpoint();
+        // Both coupons depend on the input through the calibrated curve.
+        assert!((quote.derivative()?.value() - 600.0).abs() < 1e-12);
+        assert_eq!(curve_rate.derivative()?.value(), 0.0);
+        Recorded::constant(5.0).accumulate_gradient_once()?;
+        assert!((quote.derivative()?.value() - 600.0).abs() < 1e-12);
+        Ok(())
+    }
 
     #[test]
     fn zero_slope_linearization_keeps_the_calibrated_value_constant() -> QSResult<()> {

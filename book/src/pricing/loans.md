@@ -158,64 +158,112 @@ Fixings are applied to a copy of the leg. The instrument itself is not changed.
 
 ## Prepayment functions
 
-A `Loan<T>` holds a `PrepaymentModel<T>` separately from its contractual
-cashflows.
+A conditional prepayment rate (CPR) is the annual fraction of surviving
+principal expected to repay early. The model returns the probability
+over **one exposure interval**. The pricer first collects scheduled
+principal, then applies this probability to the remaining balance.
+Future expected instalments and any balloon shrink in proportion.
 
-- `PrepaymentModelConfiguration::CPR`, `CPRCurve`, and `Refinancing` provide
-  built-in models for any supported scalar.
-- A custom model passed to `MakeLoan<T>::with_custom_prepayment_model` must use
-  the same `T` as the coupon templates.
+| Assumption | Rust constructor | Annual CPR for the interval |
+|---|---|---|
+| Constant runoff | `PrepaymentModelConfiguration::constant_cpr(0.19)?` | 19% |
+| Dated runoff | `PrepaymentModelConfiguration::dated_cpr(effective_rates)?` | Most recent rate effective at the interval start. Zero before the first date. |
+| Incentive to refinance | `PrepaymentModelConfiguration::refinancing_incentive(0.04, 2.0, 0.15)?` | 4% plus twice the positive coupon saving, capped at 15% |
 
-For a `MakeLoan<Recorded>` that already has the contract terms, this
-fragment adds a custom function:
+A year fraction of `t` gives `1 − (1 − CPR)^t`. A regular monthly
+loan period uses `1/12`. Other periods use the coupon's day count.
+With 100,000 outstanding and 20,000 due,
+19% CPR over half a year prepays 8,000 and leaves 72,000.
 
-```rust,ignore
-let loan = builder.with_custom_prepayment_model(
-    |state: &PrepaymentModelState<Recorded>| -> Result<Recorded> {
-        // Illustrative annual CPR converted to this interval's probability.
-        Ok(Recorded::scalar(1.0 - 0.88_f64.powf(state.interval_year_fraction())))
-    },
-).build()?;
+```rust
+# extern crate quantsupport;
+use quantsupport::prelude::*;
+
+fn main() -> Result<()> {
+    let model = PrepaymentModelConfiguration::constant_cpr(0.19)?;
+    let exposure = PrepaymentModelState::new(
+        Date::new(2026, 1, 1), Date::new(2026, 7, 1),
+        0.5, 80_000.0, 0.05, 0.03,
+    );
+    let early_repayment = exposure.outstanding_principal()
+        * exposure.prepayment_probability(&model)?;
+    assert!((early_repayment - 8_000.0).abs() < 1e-8);
+
+    // All rates are annual decimals. The 5% coupon exceeds the benchmark
+    // by two percentage points, raising annual CPR from 4% to 8%.
+    let refinancing = PrepaymentModelConfiguration::refinancing_incentive(0.04, 2.0, 0.15)?;
+    let expected_fraction = 1.0 - 0.92_f64.sqrt();
+    assert!((exposure.prepayment_probability(&refinancing)? - expected_fraction).abs() < 1e-12);
+    assert!(PrepaymentModelConfiguration::constant_cpr(1.1).is_err());
+    Ok(())
+}
 ```
+
+For seasoned loans the pricer replays amortization
+and assumed prepayments from origination, using historical fixings.
+
+### Validation and custom assumptions
+
+Each constructor returns the model directly or an error. Annual rates
+must be finite and in `[0, 1]`. Dated rates require a nonempty sequence
+of strictly increasing effective dates. Refinancing requires a finite,
+nonnegative multiplier and a base CPR no higher than its cap.
+
+`MakeLoan::with_custom_prepayment_model` takes priority over a supplied
+built-in configuration. Implement `PrepaymentModel<T>::validate_parameters`
+to check constraints on a custom rule when the loan accepts it.
+Use `conditional_prepayment_probability` for observations available only
+when the interval is reached. The valuation and projection both reject
+nonfinite probabilities and values outside `[0, 1]`.
+
+A closure with no static constraints can use the default validation.
+For example, the following rule runs off 12% a year.
+
+```rust
+# extern crate quantsupport;
+use quantsupport::prelude::*;
+
+fn main() -> Result<()> {
+    let custom_rule = |exposure: &PrepaymentModelState<f64>| -> Result<f64> {
+        Ok(1.0 - 0.88_f64.powf(exposure.interval_year_fraction()))
+    };
+    let _builder = MakeLoan::<f64>::default().with_custom_prepayment_model(custom_rule);
+    Ok(())
+}
+```
+
+For refinancing, implement `requires_refinancing_benchmark` and select
+the benchmark index on the loan pricer. The index
+determines observation tenor. The benchmark excludes the commercial
+spread, fees and transaction costs of a replacement loan.
 
 ### Changing the scalar type
 
-To change a loan's scalar type, pass a prepayment model for the new scalar:
-`loan.into_scalar::<Recorded>(Arc::new(model))`. `LoanTrade<T>` has the same
-method, which keeps the trade date and side.
+`map_parameters` converts the annual assumptions to the target scalar
+while preserving each effective date. `Recorded::scalar` treats a rate
+as constant. To measure risk to CPR, register an active input with
+`Recorded::new` during recording. Both choices produce the same type
+of model. A custom function must use the target scalar directly.
+This example explicitly installs a 12% CPR for the converted loan. To
+keep a built-in rule, read `loan.prepayment_model().configuration()`
+before converting the loan and apply `map_parameters` to those terms.
 
-- For built-in models, pass the same configuration again.
-- For a custom model, write an equivalent version for the new scalar.
+```rust
+# extern crate quantsupport;
+use quantsupport::prelude::*;
+use std::sync::Arc;
 
-There is no `From`/`Into` conversion between loan scalar types.
+fn record_loan(loan: Loan<f64>) -> Result<Loan<Recorded>> {
+    let assumption = PrepaymentModelConfiguration::constant_cpr(0.12)?;
+    let recorded_model = assumption.map_parameters(|_, rate| Recorded::scalar(rate))?;
+    loan.into_scalar(Arc::new(recorded_model))
+}
+# fn main() {}
+```
 
-### How prepayment is applied
-
-- The pricer applies prepayment after scheduled principal.
-- For a regular monthly period, annual CPR becomes `1 - (1 - CPR)^(1/12)`.
-  Partial or irregular periods use actual days divided by 365.
-- Prepayment is received as principal.
-- The remaining share of the balance reduces expected future interest and
-  scheduled principal in proportion.
-- The contractual leg is not changed.
-- For a loan that started in the past, projection starts from the contractual
-  balance at the evaluation date. Actual past prepayments are not inferred.
-
-### Refinancing models
-
-Refinancing models compare the loan's rate with a benchmark index that you
-configure. The benchmark's observation tenor comes from the index details. It
-does not include lending spreads, fees, or transaction costs of a new loan.
-
-The model state provides:
-
-- `refinancing_benchmark_rate()`;
-- `contractual_coupon_rate()`;
-- `outstanding_principal()`.
-
-Models return the probability of prepaying in the period through
-`conditional_prepayment_probability()`. Built-in models can depend on market
-rates through AD while the cashflow notionals stay `f64`.
+`Loan::into_scalar` and `LoanTrade::into_scalar` return a `Result`.
+The conversion checks the supplied model before changing the cashflow
+scalars. It keeps the original dates, principal and trade side.
 
 ## Valuation and cashflows
 

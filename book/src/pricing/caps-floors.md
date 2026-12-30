@@ -28,16 +28,25 @@ A `CapletFloorlet` can specify all four dates separately.
 
 | Date | Role |
 | --- | --- |
-| Fixing date | The index rate is observed. This is the option expiry in Black-76. |
-| Accrual start | The underlying interest period begins. This is the bond option expiry in the Hull–White pricer. |
+| Fixing date | The index rate is observed. Both Black-76 and Hull–White use this date for expiry. |
+| Accrual start | The underlying interest period begins. A fixing lag separates this date from expiry. |
 | Accrual end | The underlying interest period ends. |
 | Payment date | The coupon payoff is due. Both pricers discount it using this date. |
 
 Payments before valuation have settled. A payment due today still enters
-the valuation. When historical fixings are enabled, a past fixing is
-required for each unpaid coupon. A missing observation produces an error.
-On the fixing date the pricers use the projected rate. For fixings on or
-before valuation they discount the intrinsic payoff.
+the valuation. With the default fixing policy, each unpaid coupon requires
+any fixing dated before valuation. For a reset today, use the publication
+if present, including 0%. Until it is published, use the projected rate.
+A future publication is unavailable. The Black and Hull–White pricers
+discount the intrinsic payoff for fixings on or before valuation.
+
+For example, consider a caplet on USD 1 million with a strike of 4% and
+92 days of accrual on ACT/360. A 6% reset published today fixes the
+payment at USD 5,111.11 before discounting and currency conversion.
+The rate is now known, so subsequent changes to the projection curve
+affect the value only if that curve also discounts the payment.
+For a curve-only exercise, `with_anchor_fixings(false)` ignores stored
+rates and requires the curve to cover the relevant accrual intervals.
 
 ### Day-count conventions
 
@@ -114,15 +123,17 @@ C=N\frac{\tau_c}{\tau_i}(1+\tau_i K)\\,
 \operatorname{PutBond}\left(T,S,\frac{1}{1+\tau_i K}\right).
 \\]
 
-For a future fixing, the pricer uses these same dates even when the
-contract specifies a fixing lag or a payment delay. It makes no separate
-adjustment for either lag. If a separate discount curve applies, the
-pricer multiplies the bond-option value by the ratio of the discount
-curve's payment-date factor to the projection curve's payment-date factor.
+When the fixing precedes accrual start, the option expires earlier.
+The rate volatility uses the time to fixing and the bond loadings at
+both accrual dates. For a delayed payment the pricer adjusts the expected
+accrual factor under the payment-forward measure. That adjustment is one
+when payment falls on the accrual end date. To discount on another curve
+or payment date, multiply the bond-option value by the discount factor
+at payment divided by the projection factor at accrual end.
 
 For constant short-rate volatility \\(\sigma\\) and positive mean
 reversion \\(\alpha\\), the standard deviation of the log forward bond
-price at option expiry is
+price in the standard case with no lags is
 
 \\[
 B(T,S)=\frac{1-e^{-\alpha(S-T)}}{\alpha},\qquad

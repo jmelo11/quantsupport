@@ -8,7 +8,7 @@
 //!    [`MakeContingentClaim`](makecontigentclaim::MakeContingentClaim).
 //! 2. **Inspect** the claims with [`PreprocessorExecutor`](visitors::preprocessorexecutor::PreprocessorExecutor) to
 //!    collect simulation requests and assign flat-vector indices.
-//! 3. **Generate** market scenarios via a [`MarketModel`](visitors::marketmodel::MarketModel)
+//! 3. **Generate** market scenarios via a [`MarketModel`](crate::simulations::MarketModel)
 //!    implementation (e.g. LGM).
 //! 4. **Evaluate** with [`ExposureEvaluator`](visitors::exposureevaluator::ExposureEvaluator)
 //!    for cubes, or [`evaluate_with_xva`](visitors::exposureevaluator::evaluate_with_xva)

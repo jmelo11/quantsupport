@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use crate::utils::errors::QSError;
 use crate::{
     core::{
-        evaluationresults::EvaluationResults, marketdatahandling::marketdata::MarketDataProvider,
+        cashflowaggregation::GrossCashflowAggregator, evaluationresults::EvaluationResults,
+        marketdatahandling::marketdata::MarketDataProvider, portfolio::Portfolio,
         pricer::ErasedPricer, request::Request,
     },
     utils::errors::Result,
@@ -13,7 +14,6 @@ use crate::{
 /// Dispatches pricing requests to registered [`ErasedPricer`] implementations.
 #[derive(Default)]
 pub struct Evaluator {
-    // Models should be passed somewhere...
     pricers: HashMap<TypeId, Box<dyn ErasedPricer>>,
 }
 
@@ -27,7 +27,12 @@ impl Evaluator {
         Self { pricers }
     }
 
-    /// Dispatches a position to its registered pricer using the supplied market.
+    /// Dispatch a signed trade or mixed portfolio to the registered pricers.
+    ///
+    /// A registered portfolio pricer takes precedence. Otherwise a
+    /// [`Portfolio::mixed`] is valued one native transaction at a time,
+    /// using the same aggregation rules as a typed portfolio. Register
+    /// each product's pricer for its original Rust trade type.
     ///
     /// # Errors
     /// Returns an error if no pricer is registered for the trade type or if evaluation fails.
@@ -38,21 +43,25 @@ impl Evaluator {
         context: &dyn MarketDataProvider,
     ) -> Result<EvaluationResults> {
         let trade_type_id = trade.type_id();
-        self.pricers
-            .get(&trade_type_id)
-            .or_else(|| {
-                self.pricers
-                    .values()
-                    .find(|pricer| pricer.accepts_trade(trade))
-            })
-            .map_or_else(
-                || {
-                    Err(QSError::NotFoundErr(format!(
-                        "No pricer registered for trade type: {trade_type_id:?}"
-                    )))
-                },
-                |pricer| pricer.evaluate_erased(trade, requests, context),
-            )
+        let registered_pricer = self.pricers.get(&trade_type_id).or_else(|| {
+            self.pricers
+                .values()
+                .find(|pricer| pricer.accepts_trade(trade))
+        });
+        if let Some(pricer) = registered_pricer {
+            return pricer.evaluate_erased(trade, requests, context);
+        }
+        if let Some(portfolio) = trade.downcast_ref::<Portfolio>() {
+            return portfolio.evaluate_members(
+                context.evaluation_date(),
+                requests,
+                GrossCashflowAggregator::default(),
+                |member, member_requests| self.evaluate(member.as_ref(), member_requests, context),
+            );
+        }
+        Err(QSError::NotFoundErr(format!(
+            "No pricer registered for trade type: {trade_type_id:?}"
+        )))
     }
 }
 
@@ -169,6 +178,76 @@ mod resolution_tests {
         core::makeinstrument::test_support::{loan, market, reference},
         prelude::*,
     };
+
+    #[test]
+    fn mixed_portfolio_dispatches_each_original_trade_and_preserves_repeated_positions(
+    ) -> Result<()> {
+        use crate::core::{evaluator::Evaluator, pricer::ErasedPricer};
+        use std::{any::TypeId, collections::HashMap, sync::Arc};
+
+        let mut loan_pricer = LoanPricer::default();
+        loan_pricer.set_discount_policy(Box::new(
+            FixedIncomeDiscountPolicy::new(false)
+                .with_discount_curve_index(Currency::EUR, MarketIndex::ESTR),
+        ));
+        let mut deposit_pricer = DiscountedCashflowPricer::<
+            FixedRateDeposit<Recorded>,
+            FixedRateDepositTrade<Recorded>,
+        >::new();
+        deposit_pricer.set_discount_policy(Box::new(FixedIncomeDiscountPolicy::new(true)));
+        let mut registrations: HashMap<TypeId, Box<dyn ErasedPricer>> = HashMap::new();
+        registrations.insert(TypeId::of::<LoanTrade<Recorded>>(), Box::new(loan_pricer));
+        registrations.insert(
+            TypeId::of::<FixedRateDepositTrade<Recorded>>(),
+            Box::new(deposit_pricer),
+        );
+        let evaluator = Evaluator::new(registrations);
+        let valuation_date = reference();
+        let pricing_context = market(valuation_date, 0.02, FixingStore::default());
+        let signed_loan = LoanTrade::new(
+            loan()?.build_using(&pricing_context)?,
+            valuation_date,
+            Side::LongReceive,
+        );
+        let deposit = MakeFixedRateDeposit::<Recorded>::default()
+            .with_identifier("Deposit".into())
+            .with_start_date(valuation_date)
+            .with_maturity_date(valuation_date + 180)
+            .with_notional(40_000.0)
+            .with_rate(0.04)
+            .with_side(Side::ShortPay)
+            .with_currency(Currency::EUR)
+            .with_discount_index(Some(MarketIndex::ESTR))
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual365,
+                Compounding::Simple,
+                Frequency::Annual,
+            ))
+            .build()?;
+        let signed_deposit =
+            FixedRateDepositTrade::new(deposit, valuation_date, 40_000.0, Side::ShortPay);
+        let price = |trade: &dyn std::any::Any| -> Result<f64> {
+            evaluator
+                .evaluate(trade, &[Request::Value], &pricing_context)?
+                .price()
+                .ok_or_else(|| QSError::ValueNotSetErr("Missing trade price".into()))
+        };
+        let repeated_loan_value = 2.0 * price(&signed_loan)?;
+        let expected_value = repeated_loan_value + price(&signed_deposit)?;
+        let mut portfolio = Portfolio::new("Bank".into(), vec![signed_loan])?.into_mixed();
+        portfolio.add_trade(Arc::new(signed_deposit));
+        portfolio.add_trade(Arc::clone(&portfolio.trades()[0]));
+        let snapshot = portfolio.clone().into_mixed();
+        assert!(Arc::ptr_eq(&portfolio.trades()[0], &snapshot.trades()[2]));
+        assert!(snapshot.trades()[0].is::<LoanTrade<Recorded>>());
+        assert!(snapshot.trades()[1].is::<FixedRateDepositTrade<Recorded>>());
+        assert!((price(&snapshot)? - expected_value).abs() < 1e-9);
+        portfolio.add_trade(Arc::new("unsupported"));
+        assert!(
+            price(&portfolio).is_err_and(|error| error.to_string().contains("portfolio member 4"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn explicitly_built_trade_is_valued_without_rebuilding_contract_terms() -> Result<()> {

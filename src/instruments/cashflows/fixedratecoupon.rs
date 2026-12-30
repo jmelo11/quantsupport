@@ -1,20 +1,19 @@
+//! Contractual fixed rates and simple interest on dated principal.
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ad::{scalar::Scalar, Recorded},
-    instruments::cashflows::{
-        cashflow::Cashflow,
-        coupons::{accrual_fraction, LinearCoupon},
-    },
-    rates::interestrate::InterestRate,
-    time::date::Date,
+    instruments::cashflows::{cashflow::Cashflow, coupons::LinearCoupon},
+    rates::{compounding::Compounding, interestrate::InterestRate},
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::Result,
 };
 
 /// A [`FixedRateCoupon`] represents a cash flow from a fixed-rate bond or loan.
 ///
 /// Amount is `notional * rate * year_fraction`. The rate's day counter
-/// determines accrual; its compounding and frequency do not compound coupon interest.
+/// determines accrual. Coupon interest is simple for every quote convention.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixedRateCoupon<T: Scalar> {
     notional: f64,
@@ -74,14 +73,10 @@ impl<T: Scalar> FixedRateCoupon<T> {
     }
 }
 
-impl Cashflow<f64> for FixedRateCoupon<f64> {
-    /// Calculates the contractual cashflow amount with its scalar dependencies.
-    fn amount(&self) -> Result<f64> {
-        let year_fraction = self
-            .rate
-            .day_counter()
-            .year_fraction(self.accrual_start_date, self.accrual_end_date);
-        Ok(self.rate.rate() * (year_fraction * self.notional))
+impl<T: Scalar> Cashflow<T> for FixedRateCoupon<T> {
+    /// Pays interest for the full contractual accrual interval, excluding any payment lag.
+    fn amount(&self) -> Result<T> {
+        self.accrued_amount(self.accrual_start_date, self.accrual_end_date)
     }
 
     fn payment_date(&self) -> Date {
@@ -89,58 +84,17 @@ impl Cashflow<f64> for FixedRateCoupon<f64> {
     }
 }
 
-impl LinearCoupon<f64> for FixedRateCoupon<f64> {
-    /// Calculates the coupon accrual at the requested date.
-    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<f64> {
-        let year_fraction = accrual_fraction(
-            self.rate.day_counter(),
-            self.accrual_start_date,
-            self.accrual_end_date,
-            start_date,
-            end_date,
-        )?;
-        Ok(self.rate.rate() * (year_fraction * self.notional))
+impl<T: Scalar> LinearCoupon<T> for FixedRateCoupon<T> {
+    fn day_counter(&self) -> DayCounter {
+        self.rate.day_counter()
     }
 
-    fn accrual_start_date(&self) -> Date {
-        self.accrual_start_date
+    fn compounding(&self) -> Compounding {
+        self.rate.compounding()
     }
 
-    fn accrual_end_date(&self) -> Date {
-        self.accrual_end_date
-    }
-
-    fn notional(&self) -> f64 {
-        self.notional
-    }
-}
-
-impl Cashflow<Recorded> for FixedRateCoupon<Recorded> {
-    /// Calculates the contractual cashflow amount with its scalar dependencies.
-    fn amount(&self) -> Result<Recorded> {
-        let year_fraction = self
-            .rate
-            .day_counter()
-            .year_fraction(self.accrual_start_date, self.accrual_end_date);
-        Ok(self.rate.rate() * Recorded::new(year_fraction * self.notional))
-    }
-
-    fn payment_date(&self) -> Date {
-        self.payment_date
-    }
-}
-
-impl LinearCoupon<Recorded> for FixedRateCoupon<Recorded> {
-    /// Calculates the coupon accrual at the requested date.
-    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<Recorded> {
-        let year_fraction = accrual_fraction(
-            self.rate.day_counter(),
-            self.accrual_start_date,
-            self.accrual_end_date,
-            start_date,
-            end_date,
-        )?;
-        Ok(self.rate.rate() * Recorded::new(year_fraction * self.notional))
+    fn fixed_rate_or_spread(&self) -> T {
+        self.rate.rate()
     }
 
     fn accrual_start_date(&self) -> Date {
@@ -182,5 +136,45 @@ impl From<FixedRateCoupon<Recorded>> for FixedRateCoupon<f64> {
             value.accrual_end_date,
             value.payment_date,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ad::{Recorded, Recording, RecordingScope},
+        instruments::cashflows::{cashflow::Cashflow, coupons::LinearCoupon},
+        rates::{compounding::Compounding, interestrate::InterestRate},
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::Result,
+    };
+
+    use super::FixedRateCoupon;
+
+    #[test]
+    fn reporting_intervals_reconcile_to_the_full_coupon_and_exclude_payment_lag() -> Result<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let start = Date::new(2026, 1, 15);
+        let end = start + 90;
+        let rate = Recorded::new(0.048);
+        let terms = InterestRate::new(
+            rate,
+            Compounding::Simple,
+            Frequency::Quarterly,
+            DayCounter::Actual360,
+        );
+        let coupon = FixedRateCoupon::new(100_000.0, Box::new(terms), start, end, end + 2);
+        let accrued = coupon.accrued_amount(start - 2, start + 30)?
+            + coupon.accrued_amount(start + 30, end + 2)?;
+        assert_eq!(coupon.payment_date(), end + 2);
+        assert_eq!(coupon.accrued_amount(end, end + 2)?.value(), 0.0);
+        assert!((accrued.value() - 1_200.0).abs() < 1e-10);
+        let payment = coupon.amount()?;
+        assert!((accrued.value() - payment.value()).abs() < 1e-10);
+        payment.differentiate()?;
+        assert!((rate.derivative()?.value() - 25_000.0).abs() < 1e-10);
+        assert!(coupon.accrued_amount(end, start).is_err());
+        Ok(())
     }
 }

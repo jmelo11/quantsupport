@@ -69,6 +69,30 @@ impl<T> MakeFixedRateDeposit<T>
 where
     T: Scalar,
 {
+    /// Contract currency, when supplied.
+    #[must_use]
+    pub const fn currency(&self) -> Option<Currency> {
+        self.currency
+    }
+
+    /// Absolute start date, available after resolving a relative start tenor.
+    #[must_use]
+    pub const fn start_date(&self) -> Option<Date> {
+        self.start_date
+    }
+
+    /// Absolute maturity, available after resolving a relative maturity tenor.
+    #[must_use]
+    pub const fn maturity_date(&self) -> Option<Date> {
+        self.maturity_date
+    }
+
+    /// Contractual convention used to calculate the deposit interest.
+    #[must_use]
+    pub const fn rate_definition(&self) -> Option<RateDefinition> {
+        self.rate_definition
+    }
+
     /// Sets start date as a tenor from the context evaluation date.
     /// Replaces an explicitly supplied start date. Use `build_using` when an external anchor is needed.
     #[must_use]
@@ -101,6 +125,19 @@ where
         self.maturity_date = Some(maturity_date);
         self.maturity_tenor = None;
         self
+    }
+
+    /// Anchor an offer on its issue date and optionally replace the agreed tenor
+    /// with a specific maturity, for example to match a principal receipt.
+    /// The original template and its conventions stay unchanged.
+    #[must_use]
+    pub const fn with_issue_dates(self, issue_date: Date, maturity: Option<Date>) -> Self {
+        let terms = self.with_start_date(issue_date);
+        if let Some(date) = maturity {
+            terms.with_maturity_date(date)
+        } else {
+            terms
+        }
     }
 
     /// Sets the interest rate of the fixed rate deposit.

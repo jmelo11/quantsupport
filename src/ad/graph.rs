@@ -1,11 +1,11 @@
 //! Validated numerical programs and exact directional differentiation.
 
-use crate::ad::scalar::Scalar;
-use crate::math::probability::normcdf::NormCDF;
 use std::{
     f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI},
     fmt::Display,
 };
+
+use crate::{ad::scalar::InnerScalar, math::probability::normcdf::NormCDF};
 
 use super::{
     compiledkernel::CompiledKernel, compileerror::CompileError, derivativeorder::DerivativeOrder,
@@ -175,8 +175,8 @@ impl Graph {
             .checked_mul(2)
             .ok_or(CompileError::OffsetOverflow)?;
         Self::trace(&vec![1.0; inputs], |x| {
-            let values = self.replay_recorded(&x[..self.inputs]);
-            let gradients = self.reverse_recorded(&values);
+            let values = self.replay(&x[..self.inputs]);
+            let gradients = self.reverse(&values, self.inputs);
             gradients
                 .into_iter()
                 .zip(&x[self.inputs..])
@@ -186,13 +186,43 @@ impl Graph {
         })
     }
 
-    /// Recreates the primal expression symbolically in a new compiler capture.
-    fn replay_recorded(&self, inputs: &[Recorded]) -> Vec<Recorded> {
-        let mut values: Vec<Recorded> = Vec::with_capacity(self.operations.len());
+    /// Evaluates a single reverse sweep at the supplied point. The first
+    /// `active_inputs` values receive derivatives. Trailing inputs such as
+    /// fixed parameters and random draws are held constant.
+    ///
+    /// This shares the derivative rules used to construct directional
+    /// derivatives. It avoids compiling a kernel for a single evaluation.
+    /// For repeated evaluations of the same graph use [`Self::compile`].
+    ///
+    /// # Errors
+    /// Rejects a mismatched input layout or more active inputs than values.
+    pub fn gradient_at(
+        &self,
+        inputs: &[f64],
+        active_inputs: usize,
+    ) -> Result<Vec<f64>, CompileError> {
+        if inputs.len() != self.inputs {
+            return Err(CompileError::InputCount {
+                expected: self.inputs,
+                actual: inputs.len(),
+            });
+        }
+        if active_inputs > self.inputs {
+            return Err(CompileError::InputCount {
+                expected: self.inputs,
+                actual: active_inputs,
+            });
+        }
+        Ok(self.reverse(&self.replay(inputs), active_inputs))
+    }
+
+    // Numerical sweeps and symbolic captures share the original operation order.
+    fn replay<T: InnerScalar + NormCDF>(&self, inputs: &[T]) -> Vec<T> {
+        let mut values: Vec<T> = Vec::with_capacity(self.operations.len());
         for operation in &self.operations {
             let value = match *operation {
                 Operation::Input(i) => inputs[i],
-                Operation::Constant(v) => Recorded::from(v),
+                Operation::Constant(v) => T::from(v),
                 Operation::Add(a, b) => values[a] + values[b],
                 Operation::Sub(a, b) => values[a] - values[b],
                 Operation::Mul(a, b) => values[a] * values[b],
@@ -217,15 +247,16 @@ impl Graph {
         values
     }
 
-    /// Builds symbolic first-gradient expressions for compiling directional second derivatives.
+    // Only differentiate dependencies of active inputs. In particular a
+    // fixed integral exponent permits a negative base without taking its log.
     #[allow(clippy::too_many_lines)] // The derivative rules follow the operation enum.
-    fn reverse_recorded(&self, values: &[Recorded]) -> Vec<Recorded> {
-        let zero = Recorded::from(0.0);
-        let one = Recorded::from(1.0);
+    fn reverse<T: InnerScalar>(&self, values: &[T], active_inputs: usize) -> Vec<T> {
+        let zero = T::zero();
+        let one = T::one();
         let mut active = vec![false; values.len()];
         for (id, operation) in self.operations.iter().enumerate() {
             active[id] = match *operation {
-                Operation::Input(_) => true,
+                Operation::Input(index) => index < active_inputs,
                 Operation::Constant(_) => false,
                 Operation::SelectGreater(_, _, yes, no) => active[yes] || active[no],
                 _ => operation.operands().iter().any(|&i| active[i]),
@@ -235,7 +266,7 @@ impl Graph {
         adjoints[self.output] = Some(one);
         for (id, operation) in self.operations.iter().enumerate().rev() {
             let Some(seed) = adjoints[id] else { continue };
-            let mut add = |target: usize, contribution: Recorded| {
+            let mut add = |target: usize, contribution: T| {
                 if active[target] {
                     adjoints[target] = Some(
                         adjoints[target].map_or(contribution, |previous| previous + contribution),
@@ -305,7 +336,7 @@ impl Graph {
         }
         adjoints
             .into_iter()
-            .take(self.inputs)
+            .take(active_inputs)
             .map(|derivative| derivative.unwrap_or(zero))
             .collect()
     }
@@ -313,7 +344,44 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{ad::scalar::Scalar, math::probability::normcdf::NormCDF};
+
+    use super::{CompileError, Graph, Operation, Recorded};
+
+    #[test]
+    fn one_reverse_sweep_matches_compilation_for_payoffs_and_kinks() -> Result<(), CompileError> {
+        let graph = Graph::trace(&[0.4, 1.1, 0.02], |inputs| {
+            let [spot, strike, discount] = [inputs[0], inputs[1], inputs[2]];
+            let intrinsic = (spot - strike).max_val(Recorded::constant(0.0));
+            let scaled = (spot / strike).ln() / discount.sqrt();
+            let adjustment = (spot - strike).abs() + scaled.norm_cdf() * (-discount).exp();
+            let payoff = spot.select_greater(strike, intrinsic, spot.min_val(strike));
+            let trigonometric_term = discount.sin() * strike.cos();
+            payoff + adjustment + trigonometric_term + spot.pows(strike)
+        })?;
+        let native = graph.compile()?;
+        for spot in [0.4, 1.1, 1.7] {
+            let inputs = [spot, 1.1, 0.02];
+            let mut reference = [0.0; 3];
+            native.value_and_grad(&inputs, &mut reference)?;
+            let direct = graph.gradient_at(&inputs, 3)?;
+            for (observed, expected) in direct.into_iter().zip(reference) {
+                // Both sweeps use the same local derivatives up to round-off.
+                assert!((observed - expected).abs() < 1e-12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_exponents_are_inactive_and_the_input_layout_is_checked() -> Result<(), CompileError> {
+        let graph = Graph::trace(&[-2.0, 3.0], |inputs| inputs[0].pows(inputs[1]))?;
+        assert_eq!(graph.gradient_at(&[-2.0, 3.0], 1)?, [12.0]);
+        assert!(graph.gradient_at(&[-2.0], 1).is_err());
+        assert!(graph.gradient_at(&[-2.0, 3.0], 3).is_err());
+        Ok(())
+    }
+
     /// Checks pruning keeps requested observations and input layout.
     #[test]
     fn pruning_keeps_requested_observations_and_input_layout() -> Result<(), CompileError> {

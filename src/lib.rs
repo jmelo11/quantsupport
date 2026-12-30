@@ -136,4 +136,4 @@ pub mod xva;
 
 /// Test outcome for cases that combine library errors with fixture or assertion errors.
 #[cfg(test)]
-pub(crate) type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

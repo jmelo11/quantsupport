@@ -2,7 +2,7 @@
 
 use super::{
     bondevents::{bond_event_grid, BondEventGrid},
-    bondpricer::{BondPricingEngine, BondState, BondValuation},
+    bondvaluation::{BondPricingEngine, BondState, BondValuation},
     callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
 };
 use crate::{

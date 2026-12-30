@@ -90,6 +90,7 @@ where
 }
 
 /// Represents a trade of an interest rate swap.
+#[derive(Clone)]
 pub struct SwapTrade<T: Scalar> {
     instrument: Swap<T>,
     trade_date: Date,

@@ -8,7 +8,7 @@ use super::runtime::{ExpectedCashflow, ParallelScriptEvaluation};
 use crate::{
     ad::CompiledProgram,
     currencies::currency::Currency,
-    models::lgm::marketpathplan::MarketPathPlan,
+    simulations::MarketPathPlan,
     time::date::Date,
     utils::errors::{QSError, Result},
 };

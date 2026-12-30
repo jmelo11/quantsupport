@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for the EURIBOR 1-month rate index.
     EURIBOR1mIndex {

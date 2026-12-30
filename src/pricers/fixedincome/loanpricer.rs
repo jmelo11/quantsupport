@@ -37,7 +37,8 @@ use crate::{
         },
         fixedincome::{
             loan::{Loan, LoanTrade},
-            loanrepaymentstructure::{level_installment, LoanRepaymentStructure},
+            loanpayment::{project_payment, reset_installment, PrincipalDue},
+            loanrepaymentstructure::LoanRepaymentStructure,
             makeloan::calculate_contractual_opening_balances,
         },
     },
@@ -47,7 +48,7 @@ use crate::{
     },
     models::prepaymentmodelstate::PrepaymentModelState,
     rates::interestrate::InterestRate,
-    time::{date::Date, enums::TimeUnit, period::Period},
+    time::{date::Date, period::Period},
     utils::errors::{QSError, Result},
 };
 use std::{
@@ -136,9 +137,10 @@ impl LoanPricer {
 
     /// Loads curves and historical resets needed to replay the loan from origination into a new state.
     ///
-    /// Past fixing dates require stored observations. A fixing on the evaluation
-    /// date may be absent and forecast instead; settled coupons also require their historical resets
-    /// when reconstructing amortization and prepayment. Future rates are read from projection curves.
+    /// Anchored history includes the settled coupons needed to replay amortization
+    /// and prepayment. Today's publication fixes that coupon when available.
+    /// Otherwise the index curve supplies the forecast. Projection-only mode
+    /// uses the curve for every reset, including past periods.
     ///
     /// # Errors
     /// Rejects missing discount policies/refinancing indices and propagates market-data
@@ -156,8 +158,14 @@ impl LoanPricer {
             .fixings_request()
             .into_iter()
             .flatten()
-            .filter(|request| ctx.anchor_fixings() && request.date() < ctx.evaluation_date())
-            .map(|request| FixingRequest::new(request.market_index().clone(), request.date()))
+            .filter_map(|request| {
+                FixingRequest::for_rate(
+                    request.market_index(),
+                    request.date(),
+                    ctx.evaluation_date(),
+                    ctx.anchor_fixings(),
+                )
+            })
             .collect();
         let request = request.with_fixings_request(fixings);
         let market_data = ctx
@@ -176,8 +184,8 @@ impl LoanPricer {
 
     /// Resolves an index observation with its own tenor and quote convention.
     ///
-    /// With anchoring enabled, historical dates require exact fixings. Otherwise
-    /// observations use the index curve's discount-factor ratio over the
+    /// With anchoring enabled, history is mandatory and today's publication
+    /// overrides the forecast. Forecasts use the discount-factor ratio over the
     /// requested start/end dates. Stored fixings have no AD risk.
     ///
     /// # Errors
@@ -671,7 +679,10 @@ impl Pricer for LoanPricer {
     }
 }
 
-/// One resolved coupon and its contractual principal fallback for custom schedules.
+/// One amortization period used by loan valuation. The signed coupon stays
+/// in the original leg. Its resolved rate and reset drive the instalment,
+/// while the principal comes from the associated redemption cashflows.
+/// A custom repayment schedule uses that principal directly.
 struct LoanPeriod<'a, N: Scalar> {
     coupon: &'a CashflowType<N>,
     start: Date,
@@ -685,45 +696,40 @@ struct LoanPeriod<'a, N: Scalar> {
 }
 
 impl<'a, N: Scalar> LoanPeriod<'a, N> {
-    /// Borrows coupon metadata once; no coupon or index observations are resolved here.
+    /// Read the rate after fixing resolution. Principal exchanges are paired
+    /// with this period separately by `loan_periods`.
     fn from_coupon(coupon: &'a CashflowType<N>) -> Result<Option<Self>> {
-        let (start, end, payment, opening, basis, rate, reset) = match coupon {
-            CashflowType::FixedRateCoupon(c) => (
-                c.accrual_start_date(),
-                c.accrual_end_date(),
-                c.payment_date(),
-                c.notional(),
-                c.rate().day_counter(),
-                c.rate().rate(),
-                None,
-            ),
-            CashflowType::FloatingRateCoupon(c) => (
-                c.accrual_start_date(),
-                c.accrual_end_date(),
-                c.payment_date(),
-                c.notional(),
-                c.day_counter(),
-                c.fixing()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Loan fixing".into()))?
-                    .add_val(c.spread()),
-                Some((c.market_index().clone(), c.fixing_date())),
-            ),
-            CashflowType::OptionEmbeddedCoupon(c) => (
-                c.accrual_start_date(),
-                c.accrual_end_date(),
-                c.payment_date(),
-                c.notional(),
-                c.day_counter()?,
-                c.payoff_ops()
-                    .eval(
-                        c.fixing()
-                            .ok_or_else(|| QSError::ValueNotSetErr("Loan fixing".into()))?,
-                    )?
-                    .add_val(c.spread()),
-                Some((c.market_index().clone(), c.fixing_date())),
-            ),
-            _ => return Ok(None),
-        };
+        let (start, end, payment, opening, rate, fraction, reset) =
+            if let Some(linear) = coupon.linear_coupon() {
+                (
+                    linear.accrual_start_date(),
+                    linear.accrual_end_date(),
+                    linear.payment_date(),
+                    linear.notional(),
+                    linear.coupon_rate()?,
+                    linear.accrual_year_fraction(),
+                    linear
+                        .index_reset()
+                        .map(|(index, fixing_date)| (index.clone(), fixing_date)),
+                )
+            } else if let CashflowType::OptionEmbeddedCoupon(option) = coupon {
+                let fixing = option
+                    .fixing()
+                    .ok_or_else(|| QSError::ValueNotSetErr("Loan fixing".into()))?;
+                let start = option.accrual_start_date();
+                let end = option.accrual_end_date();
+                (
+                    start,
+                    end,
+                    option.payment_date(),
+                    option.notional(),
+                    option.payoff_ops().eval(fixing)?.add_val(option.spread()),
+                    option.day_counter()?.year_fraction(start, end),
+                    Some((option.market_index().clone(), option.fixing_date())),
+                )
+            } else {
+                return Ok(None);
+            };
         Ok(Some(Self {
             coupon,
             start,
@@ -732,7 +738,7 @@ impl<'a, N: Scalar> LoanPeriod<'a, N> {
             opening,
             principal: 0.0,
             rate,
-            fraction: basis.year_fraction(start, end),
+            fraction,
             reset,
         }))
     }
@@ -743,24 +749,30 @@ impl<'a, N: Scalar> LoanPeriod<'a, N> {
             .coupon
             .for_period(notional, self.start, self.end, self.payment, None)?;
         Ok(match (coupon, self.coupon) {
-            (CashflowType::FloatingRateCoupon(c), CashflowType::FloatingRateCoupon(source)) => {
-                let c = c.with_fixing_date(source.fixing_date());
-                c.set_fixing(
+            (
+                CashflowType::FloatingRateCoupon(report_coupon),
+                CashflowType::FloatingRateCoupon(source),
+            ) => {
+                let report_coupon = report_coupon.with_fixing_date(source.fixing_date());
+                report_coupon.set_fixing(
                     source
                         .fixing()
                         .ok_or_else(|| QSError::ValueNotSetErr("Loan fixing".into()))?,
                 );
-                CashflowType::FloatingRateCoupon(c)
+                CashflowType::FloatingRateCoupon(report_coupon)
             }
-            (CashflowType::OptionEmbeddedCoupon(c), CashflowType::OptionEmbeddedCoupon(source)) => {
-                CashflowType::OptionEmbeddedCoupon(
-                    c.with_fixing_date(source.fixing_date()).with_fixing(
+            (
+                CashflowType::OptionEmbeddedCoupon(report_coupon),
+                CashflowType::OptionEmbeddedCoupon(source),
+            ) => CashflowType::OptionEmbeddedCoupon(
+                report_coupon
+                    .with_fixing_date(source.fixing_date())
+                    .with_fixing(
                         source
                             .fixing()
                             .ok_or_else(|| QSError::ValueNotSetErr("Loan fixing".into()))?,
                     ),
-                )
-            }
+            ),
             (coupon, _) => coupon,
         })
     }
@@ -849,20 +861,6 @@ impl<'a, N: Scalar + From<Recorded>> ProjectionCurves<'a, N> {
     }
 }
 
-/// Discounts the actual remaining accrual periods at the current reset rate.
-fn reset_installment<N: Scalar>(
-    principal: N,
-    residual: N,
-    rate: N,
-    fractions: impl Iterator<Item = f64>,
-) -> Result<N> {
-    level_installment(
-        principal,
-        residual,
-        fractions.map(|fraction| rate.mul_val(N::scalar(fraction))),
-    )
-}
-
 /// Mutable amortization and prepayment state. All rate-dependent balances retain AD.
 struct LoanProjection<N: Scalar> {
     balance: N,
@@ -877,35 +875,6 @@ struct LoanProjection<N: Scalar> {
 }
 
 impl<N: Scalar> LoanProjection<N> {
-    /// Resolves scheduled principal; a prefix horizon redeems the closing balance.
-    fn principal(
-        &self,
-        period: &LoanPeriod<'_, N>,
-        repayment: Option<&LoanRepaymentStructure>,
-        final_payment: bool,
-    ) -> Result<N> {
-        if final_payment {
-            return Ok(self.balance);
-        }
-        match repayment {
-            Some(LoanRepaymentStructure::Bullet) => Ok(N::zero()),
-            Some(LoanRepaymentStructure::French | LoanRepaymentStructure::Balloon { .. }) => {
-                let principal = self.installment.sub_val(
-                    self.balance
-                        .mul_val(period.rate)
-                        .mul_val(N::scalar(period.fraction)),
-                );
-                if principal.value() < -1e-8 || principal.value() > self.balance.value() + 1e-8 {
-                    return Err(QSError::InvalidValueErr(
-                        "Loan amortization must retain nonincreasing principal".into(),
-                    ));
-                }
-                Ok(principal.max_val(N::zero()).min_val(self.balance))
-            }
-            None => Ok(N::scalar(period.principal)),
-        }
-    }
-
     /// Records undiscounted receipts in the existing coupon and redemption types.
     fn report(
         &mut self,
@@ -987,27 +956,21 @@ impl LoanPricer {
             let reset = position == 0
                 || period.reset != periods[position - 1].reset
                 || period.rate.value().to_bits() != periods[position - 1].rate.value().to_bits();
-            if reset
-                && matches!(
-                    loan.repayment_structure(),
-                    Some(LoanRepaymentStructure::French | LoanRepaymentStructure::Balloon { .. })
-                )
+            if let Some(residual_fraction) = loan
+                .repayment_structure()
+                .filter(|_| reset)
+                .and_then(LoanRepaymentStructure::installment_residual_fraction)
             {
-                let residual = match loan.repayment_structure() {
-                    Some(LoanRepaymentStructure::Balloon { residual_fraction }) => {
-                        loan.notional() * residual_fraction
-                    }
-                    _ => 0.0,
-                };
+                let residual = loan.notional() * residual_fraction;
                 projection.installment = reset_installment(
                     projection.balance,
-                    N::scalar(residual),
+                    N::scalar(residual).mul_val(projection.factor),
                     period.rate,
                     periods[position..].iter().map(|future| future.fraction),
                 )?;
             }
             if loan.repayment_structure().is_none() {
-                projection.balance = N::scalar(period.opening);
+                projection.balance = N::scalar(period.opening).mul_val(projection.factor);
             }
             self.project_period(
                 loan,
@@ -1063,8 +1026,22 @@ impl LoanPricer {
         final_payment: bool,
     ) -> Result<()> {
         let opening = projection.balance;
-        let principal = projection.principal(period, loan.repayment_structure(), final_payment)?;
-        let remaining = opening.sub_val(principal).max_val(N::zero());
+        let due = if final_payment {
+            PrincipalDue::Maturity
+        } else {
+            match loan.repayment_structure() {
+                Some(LoanRepaymentStructure::Bullet) => PrincipalDue::Amount(N::zero()),
+                Some(LoanRepaymentStructure::French | LoanRepaymentStructure::Balloon { .. }) => {
+                    PrincipalDue::Level {
+                        installment: projection.installment,
+                        fraction: period.fraction,
+                    }
+                }
+                None => {
+                    PrincipalDue::Amount(N::scalar(period.principal).mul_val(projection.factor))
+                }
+            }
+        };
         let survival = curves.survival(period.payment)?;
         if !survival.value().is_finite()
             || survival.value() < 0.0
@@ -1074,21 +1051,17 @@ impl LoanPricer {
                 "Loan survival must be nonnegative and nonincreasing".into(),
             ));
         }
-        let probability =
-            self.prepayment_probability(loan, state, period, remaining.mul_val(projection.factor))?;
-        let weighted = projection.factor.mul_val(survival);
-        let interest = opening
-            .mul_val(period.rate)
-            .mul_val(N::scalar(period.fraction))
-            .mul_val(weighted);
-        let redemption = principal.mul_val(weighted);
-        let prepayment = remaining.mul_val(probability).mul_val(weighted);
+        let cash = project_payment(opening, period.rate, period.fraction, due, |remaining| {
+            self.prepayment_probability(loan, state, period, remaining)
+        })?;
+        let interest = cash.interest().mul_val(survival);
+        let redemption = cash.principal().mul_val(survival);
+        let prepayment = cash.prepaid().mul_val(survival);
         let recovery = projection
             .survival
             .sub_val(survival)
             .mul_val(opening)
-            .mul_val(N::scalar(loan.recovery_fraction()))
-            .mul_val(projection.factor);
+            .mul_val(N::scalar(loan.recovery_fraction()));
         projection.value = projection.value.add_val(
             curves.present_value(
                 period.payment,
@@ -1099,10 +1072,11 @@ impl LoanPricer {
             )?,
         );
         if projection.report_cashflows {
-            projection.report(period, opening, redemption, prepayment, recovery, weighted)?;
+            projection.report(period, opening, redemption, prepayment, recovery, survival)?;
         }
-        projection.balance = remaining;
-        projection.factor = projection.factor.mul_val(N::one().sub_val(probability));
+        projection.balance = cash.balance();
+        projection.factor = projection.factor.mul_val(cash.retained());
+        projection.installment = projection.installment.mul_val(cash.retained());
         projection.survival = survival;
         Ok(())
     }
@@ -1116,35 +1090,22 @@ impl LoanPricer {
         period: &LoanPeriod<'_, N>,
         remaining: N,
     ) -> Result<N> {
-        if remaining.value() == 0.0 {
-            return Ok(N::zero());
-        }
         let benchmark = if loan.prepayment_model().requires_refinancing_benchmark() {
             self.observe_refinancing_benchmark_rate(state, period.start)?
         } else {
             N::zero()
         };
-        let fraction = if period.start.advance(1, TimeUnit::Months)? == period.end {
-            1.0 / 12.0
-        } else {
-            period.fraction
-        };
-        let probability = loan.prepayment_model().conditional_prepayment_probability(
-            &PrepaymentModelState::new(
-                period.start,
-                period.end,
-                fraction,
-                remaining,
-                period.rate,
-                benchmark,
-            ),
-        )?;
-        if !probability.value().is_finite() || !(0.0..=1.0).contains(&probability.value()) {
-            return Err(QSError::InvalidValueErr(
-                "Loan prepayment function must return a probability in [0, 1]".into(),
-            ));
-        }
-        Ok(probability)
+        let fraction =
+            PrepaymentModelState::<N>::coupon_fraction(period.start, period.end, period.fraction)?;
+        PrepaymentModelState::new(
+            period.start,
+            period.end,
+            fraction,
+            remaining,
+            period.rate,
+            benchmark,
+        )
+        .prepayment_probability(loan.prepayment_model())
     }
 }
 
@@ -2791,7 +2752,7 @@ mod tests {
         );
         let numeric: LoanTrade<f64> = trade
             .clone()
-            .into_scalar(std::sync::Arc::new(configuration));
+            .into_scalar(std::sync::Arc::new(configuration))?;
         let pricer = estr_loan_pricer();
         let mut state = pricer.load_loan_valuation_state(&trade, &provider)?;
         let start = Date::new(2026, 2, 1);

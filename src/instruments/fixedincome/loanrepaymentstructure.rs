@@ -20,6 +20,37 @@ pub enum LoanRepaymentStructure {
     },
 }
 
+impl LoanRepaymentStructure {
+    /// Check the share of the original principal held back to maturity.
+    ///
+    /// # Errors
+    /// A balloon must be a finite fraction in `[0, 1]`.
+    pub fn validate_parameters(&self) -> Result<()> {
+        if let Self::Balloon { residual_fraction } = self {
+            if !(0.0..=1.0).contains(residual_fraction) {
+                return Err(QSError::InvalidValueErr(
+                    "Loan balloon fraction must be in [0, 1]".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fraction of original principal excluded from level instalments.
+    ///
+    /// A French loan amortizes to zero and a balloon loan to the specified
+    /// fraction. A bullet loan has no amortizing instalments and returns
+    /// `None`. A projection scales any balloon by the share surviving prepayment.
+    #[must_use]
+    pub const fn installment_residual_fraction(&self) -> Option<f64> {
+        match self {
+            Self::Bullet => None,
+            Self::French => Some(0.0),
+            Self::Balloon { residual_fraction } => Some(*residual_fraction),
+        }
+    }
+}
+
 /// Calculates a level instalment with an optional residual principal payment.
 /// Uses the supplied period rates, retaining scalar derivatives through balances.
 ///

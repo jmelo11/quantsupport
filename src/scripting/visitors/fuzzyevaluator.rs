@@ -27,7 +27,10 @@ use crate::{
             },
             traits::NodeConstVisitor,
         },
-        visitors::evaluator::{CapturedCashflow, NumericVisitor, Value},
+        visitors::{
+            evaluator::{CapturedCashflow, Value},
+            numericvisitor::NumericVisitor,
+        },
         NumericType,
     },
     time::{date::Date, daycounter::DayCounter},

@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for the SOFR overnight rate index.
     SOFRIndex {

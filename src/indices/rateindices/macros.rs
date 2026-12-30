@@ -84,5 +84,3 @@ macro_rules! rate_index {
         }
     };
 }
-
-pub(super) use rate_index;

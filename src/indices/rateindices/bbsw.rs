@@ -19,8 +19,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Conventions for the `BBSW1m` rate index.
     BBSW1mIndex {

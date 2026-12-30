@@ -90,7 +90,7 @@ pub struct PricingContext {
     /// Base collateral remuneration index used with the base currency; defaults to SOFR.
     base_index: MarketIndex,
     /// Requires stored index fixings strictly before evaluation when true (the default).
-    /// Today and future observations are projected; false projects every observation.
+    /// Today's rate is used when published. False projects every observation.
     anchor_fixings: bool,
 }
 
@@ -150,8 +150,9 @@ impl PricingContext {
         }
     }
 
-    /// Selects whether historical index observations require stored fixings.
-    /// Defaults to true. False projects all observation dates from curves.
+    /// Defaults to requiring historical fixings and using today's publication
+    /// when present. An unpublished rate today is forecast. False projects
+    /// all rates from curves, even if a historical value is stored.
     #[must_use]
     pub const fn with_anchor_fixings(mut self, enabled: bool) -> Self {
         self.anchor_fixings = enabled;
@@ -841,6 +842,25 @@ impl MarketDataProvider for PricingContext {
 
     fn handle_request(&self, request: &MarketDataRequest) -> Result<MarketData> {
         MarketView::base(self).handle_request(request)
+    }
+
+    fn valuation_curves(&self, indices: &[&MarketIndex]) -> Result<MarketData> {
+        // A valuation cache owns independent copies. Keep the original curve
+        // handles supplied for this recording and request only missing curves.
+        let mut supplied = Vec::new();
+        let mut missing = Vec::new();
+        for &index in indices {
+            if let Some(curve) = self.constructed_elements().discount_curve(index) {
+                supplied.push((index.clone(), curve.clone()));
+            } else {
+                missing.push(index);
+            }
+        }
+        let mut data = MarketView::base(self).valuation_curves(&missing)?;
+        data.constructed_elements_mut()
+            .discount_curves_mut()
+            .extend(supplied);
+        Ok(data)
     }
 }
 

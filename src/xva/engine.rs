@@ -37,6 +37,7 @@ use crate::{
         discounttermstructure::DiscountTermStructure,
         interestratestermstructure::InterestRatesTermStructure,
     },
+    simulations::{MarketModel, SimulationRequest},
     time::{
         date::Date,
         daycounter::DayCounter,
@@ -60,8 +61,7 @@ use crate::{
                 XVAModelSetup,
             },
             fixingpreprocessor::FixingPreprocessor,
-            marketmodel::MarketModel,
-            preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
+            preprocessorexecutor::PreprocessorExecutor,
         },
         volatilityrisk::VolatilityRisk,
     },
@@ -2039,7 +2039,7 @@ mod preparation_tests {
                 coupon
                     .simulation_request()
                     .forward_rate_request()
-                    .and_then(|request| request.start_date()),
+                    .and_then(ForwardRateRequest::start_date),
                 Some(date)
             );
         }

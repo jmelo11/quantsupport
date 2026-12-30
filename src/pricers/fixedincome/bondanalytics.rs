@@ -1,5 +1,5 @@
 //! Numerical clean/dirty quote conversion, yield solving and duration analytics.
-use super::bondpricer::ResolvedCashflow;
+use super::bondvaluation::ResolvedCashflow;
 use crate::{
     ad::Recorded,
     instruments::{

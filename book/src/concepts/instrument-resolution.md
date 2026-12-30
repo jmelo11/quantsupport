@@ -145,13 +145,14 @@ all-in rate to compute their principal schedule. Either:
 Loans that start with a fixed coupon use that coupon. Bullet loans do not need
 an amortization rate.
 
-When fixing anchoring is enabled:
+With `with_anchor_fixings(true)`, the default, resets before the evaluation
+date require stored observations. On the evaluation date a publication
+takes precedence over the curve, including a published zero. If the index
+has yet to publish, the maker uses the curve. Future resets are projected.
 
-- observations strictly before the evaluation date need stored fixings;
-- observations on or after the evaluation date are projected from curves.
-
-When anchoring is disabled, every observation is projected, as long as the
-curve covers its period. Missing fixings or curves cause the build to fail.
+With `with_anchor_fixings(false)` the maker ignores stored index fixings
+and projects every reset. Missing required history or a curve that cannot
+supply the requested period causes the build to fail.
 
 The built loan keeps its initial amortization rate and principal schedule for
 all later valuations.

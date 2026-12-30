@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for TONAR (Tokyo Overnight Average Rate).
     /// Overnight unsecured rate published by the Bank of Japan.

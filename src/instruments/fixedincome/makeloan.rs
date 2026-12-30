@@ -1,5 +1,7 @@
 //! Contractual loan schedules built with existing coupon and redemption types.
 
+use std::{collections::HashSet, sync::Arc};
+
 use crate::{
     ad::scalar::Scalar,
     core::{
@@ -7,7 +9,6 @@ use crate::{
         makeinstrument::{resolve_date, MakeInstrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
             forwardraterequest::ForwardRateRequest,
             marketdata::{MarketDataProvider, MarketDataRequest},
         },
@@ -16,7 +17,9 @@ use crate::{
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     instruments::{
-        cashflows::{cashflow::SimpleCashflow, cashflowtype::CashflowType, leg::Leg},
+        cashflows::{
+            cashflow::SimpleCashflow, cashflowtype::CashflowType, coupons::LinearCoupon, leg::Leg,
+        },
         fixedincome::{
             loan::Loan,
             loanrepaymentstructure::{level_installment, LoanRepaymentStructure},
@@ -26,6 +29,7 @@ use crate::{
         prepaymentmodel::PrepaymentModel,
         prepaymentmodelconfiguration::PrepaymentModelConfiguration,
     },
+    rates::compounding::Compounding,
     time::{
         calendar::Calendar,
         calendars::{nullcalendar::NullCalendar, traits::IsCalendar},
@@ -37,7 +41,6 @@ use crate::{
     },
     utils::errors::{QSError, Result},
 };
-use std::{collections::HashSet, sync::Arc};
 
 /// Builds contractual principal schedules.
 ///
@@ -77,7 +80,7 @@ pub struct MakeLoan<T: Scalar = f64> {
     fixing_frequency: Option<Frequency>,
     amortization_rate: Option<f64>,
     prepayment: Option<PrepaymentModelConfiguration>,
-    prepayment_tenors: Vec<(Period, f64)>,
+    prepayment_tenors: Option<Vec<(Period, f64)>>,
     credit_index: Option<MarketIndex>,
     recovery: Option<f64>,
     fixing_lag: Option<i32>,
@@ -88,6 +91,18 @@ pub struct MakeLoan<T: Scalar = f64> {
 }
 
 impl<T: Scalar> MakeLoan<T> {
+    /// Contract currency, when supplied.
+    #[must_use]
+    pub const fn currency(&self) -> Option<Currency> {
+        self.currency
+    }
+
+    /// Absolute start date, available after resolving a relative start tenor.
+    #[must_use]
+    pub const fn start_date(&self) -> Option<Date> {
+        self.start_date
+    }
+
     /// Sets start date as a tenor from the context evaluation date.
     /// Replaces an explicitly supplied start date. Use `build_using` when an external anchor is needed.
     #[must_use]
@@ -127,6 +142,19 @@ impl<T: Scalar> MakeLoan<T> {
         self.maturity_date = Some(maturity_date);
         self.maturity_tenor = None;
         self
+    }
+
+    /// Anchor an offer on its issue date and optionally replace the agreed tenor
+    /// with a specific maturity, for example to match a principal receipt.
+    /// The original template and its conventions stay unchanged.
+    #[must_use]
+    pub const fn with_issue_dates(self, issue_date: Date, maturity: Option<Date>) -> Self {
+        let terms = self.with_start_date(issue_date);
+        if let Some(date) = maturity {
+            terms.with_maturity_date(date)
+        } else {
+            terms
+        }
     }
 
     /// Selects forward or differentiate schedule generation and the location of a stub.
@@ -193,6 +221,39 @@ impl<T: Scalar> MakeLoan<T> {
         self
     }
 
+    /// Positional coupon terms before expansion. The last entry repeats through maturity.
+    #[must_use]
+    pub fn coupon_templates(&self) -> &[CashflowType<T>] {
+        &self.coupons
+    }
+
+    /// Replaces the annual rate of a single repeating fixed coupon.
+    /// An explicit initial amortization rate still governs the instalments.
+    ///
+    /// # Errors
+    /// Rejects a nonfinite rate or a schedule without one simple fixed coupon.
+    pub fn with_fixed_rate(mut self, rate: f64) -> Result<Self> {
+        if !rate.is_finite() {
+            return Err(QSError::InvalidValueErr("Nonfinite loan rate".into()));
+        }
+        let basis = self.fixed_coupon_basis()?;
+        self.coupons[0] = CashflowType::fixed(rate, basis);
+        Ok(self)
+    }
+
+    fn fixed_coupon_basis(&self) -> Result<DayCounter> {
+        match self.coupons.as_slice() {
+            [CashflowType::FixedRateCoupon(coupon)]
+                if coupon.rate().compounding() == Compounding::Simple =>
+            {
+                Ok(coupon.rate().day_counter())
+            }
+            _ => Err(QSError::InvalidValueErr(
+                "Expected one repeating simple fixed loan coupon".into(),
+            )),
+        }
+    }
+
     /// Sets the contractual amortization structure.
     ///
     /// Defaults to French level initial instalments. Bullet repays all principal
@@ -233,6 +294,18 @@ impl<T: Scalar> MakeLoan<T> {
         self
     }
 
+    /// Whether this loan needs a refinancing observation for prepayments.
+    /// The same custom model takes priority here and at construction.
+    #[must_use]
+    pub fn requires_refinancing_benchmark(&self) -> bool {
+        if let Some(model) = &self.prepayment_function {
+            return model.requires_refinancing_benchmark();
+        }
+        self.prepayment
+            .as_ref()
+            .is_some_and(PrepaymentModel::requires_refinancing_benchmark)
+    }
+
     /// Attaches the conditional prepayment configuration, checked during build.
     ///
     /// Defaults to no prepayment. The pricer applies the function after scheduled
@@ -244,15 +317,19 @@ impl<T: Scalar> MakeLoan<T> {
         prepayment: PrepaymentModelConfiguration,
     ) -> Self {
         self.prepayment = Some(prepayment);
-        self.prepayment_tenors.clear();
+        self.prepayment_tenors = None;
         self
     }
 
-    /// Sets annual CPR observations at tenors from the resolved loan start.
-    /// The observations must resolve to strictly increasing dates.
+    /// Apply a dated annual CPR curve measured from each new loan's start.
+    ///
+    /// For example, `0D` at 4% and `1Y` at 8% give a lower runoff assumption
+    /// in the first year. Date resolution uses the loan calendar. The resulting
+    /// curve must be nonempty, with strictly increasing dates and finite annual
+    /// rates in `[0, 1]`. A custom prepayment function takes precedence.
     #[must_use]
     pub fn with_prepayment_tenors(mut self, points: Vec<(Period, f64)>) -> Self {
-        self.prepayment_tenors = points;
+        self.prepayment_tenors = Some(points);
         self.prepayment = None;
         self
     }
@@ -390,22 +467,17 @@ fn initial_index_rate(
     market: &dyn MarketDataProvider,
     observation: &ForwardRateRequest,
 ) -> Result<f64> {
-    let request = if market.anchor_fixings() && observation.fixing_date() < market.evaluation_date()
-    {
-        MarketDataRequest::default().with_fixings_request(vec![FixingRequest::new(
-            observation.market_index(),
-            observation.fixing_date(),
-        )])
-    } else {
-        MarketDataRequest::default().with_constructed_elements_request(vec![
-            ConstructedElementRequest::DiscountCurve {
-                market_index: observation.market_index(),
-            },
-        ])
-    };
+    if let Some(published) = observation.request_published_rate(market)? {
+        return Ok(published);
+    }
+    let request = MarketDataRequest::default().with_constructed_elements_request(vec![
+        ConstructedElementRequest::DiscountCurve {
+            market_index: observation.market_index(),
+        },
+    ]);
     let data = market.handle_request(&request)?;
     Ok(observation
-        .resolve_index_rate(&data, market.evaluation_date(), market.anchor_fixings())?
+        .resolve_index_rate(&data, market.evaluation_date(), false)?
         .value())
 }
 
@@ -464,21 +536,13 @@ pub fn calculate_contractual_opening_balances(
             "Invalid loan amortization rate or schedule".into(),
         ));
     }
-    let residual = match repayment {
-        LoanRepaymentStructure::Balloon { residual_fraction } => *residual_fraction,
-        _ => 0.0,
-    };
-    if !residual.is_finite() || !(0.0..=1.0).contains(&residual) {
-        return Err(QSError::InvalidValueErr(
-            "Loan balloon fraction must be in [0, 1]".into(),
-        ));
-    }
-    if matches!(repayment, LoanRepaymentStructure::Bullet) {
+    repayment.validate_parameters()?;
+    let Some(residual_fraction) = repayment.installment_residual_fraction() else {
         return Ok(vec![principal; period_rates.len()]);
-    }
+    };
     let payment = level_installment(
         principal,
-        principal * residual,
+        principal * residual_fraction,
         period_rates.iter().copied(),
     )?;
     let mut balance = principal;
@@ -498,7 +562,7 @@ pub fn calculate_contractual_opening_balances(
     Ok(notionals)
 }
 
-impl<T: Scalar> MakeInstrument for MakeLoan<T> {
+impl<T: Scalar + 'static> MakeInstrument for MakeLoan<T> {
     type Instrument = Loan<T>;
 
     fn is_resolved(&self) -> bool {
@@ -506,7 +570,7 @@ impl<T: Scalar> MakeInstrument for MakeLoan<T> {
             && self.maturity_tenor.is_none()
             && self.first_coupon_tenor.is_none()
             && self.next_to_last_coupon_tenor.is_none()
-            && self.prepayment_tenors.is_empty()
+            && (self.prepayment_tenors.is_none() || self.prepayment_function.is_some())
             && (self.amortization_rate.is_some()
                 || matches!(self.repayment, Some(LoanRepaymentStructure::Bullet))
                 || self.coupons.first().is_none_or(|coupon| match coupon {
@@ -528,12 +592,12 @@ impl<T: Scalar> MakeInstrument for MakeLoan<T> {
     /// entries, unaligned resets, and amortizing floating-first schedules without
     /// an explicit initial amortization rate.
     fn build(&self) -> Result<Self::Instrument> {
-        let terms = self.validated_terms()?;
+        let terms = self.resolve_contract_terms()?;
         let dates = self.payment_dates(&terms)?;
         let coupons = self.period_coupons(dates.len() - 1)?;
         let observations = self.coupon_observations(&terms, &dates, &coupons)?;
         let rate = self.initial_rate(coupons[0], &terms.repayment)?;
-        let balances = Self::opening_balances(&terms, &dates, &coupons, rate)?;
+        let balances = Self::opening_balances(&terms, &dates, &coupons, rate, f64::mul_add)?;
         let cashflows = contractual_cashflows(&terms, &dates, &coupons, &observations, &balances)?;
         self.finish_loan(terms, cashflows, observations, rate)
     }
@@ -635,27 +699,25 @@ impl<T: Scalar> MakeInstrument for MakeLoan<T> {
         resolved.first_coupon_tenor = None;
         resolved.next_to_last_coupon_tenor = None;
 
-        if !self.prepayment_tenors.is_empty() {
-            let start = resolved
-                .start_date
-                .ok_or_else(|| QSError::ValueNotSetErr("Loan start date".into()))?;
-            resolved.prepayment = Some(PrepaymentModelConfiguration::CPRCurve(
-                self.prepayment_tenors
-                    .iter()
-                    .map(|(tenor, rate)| {
-                        Ok((
-                            date_calendar.advance(
-                                start,
-                                *tenor,
-                                Some(date_convention),
-                                date_end_of_month,
-                            )?,
-                            *rate,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            ));
-            resolved.prepayment_tenors.clear();
+        if let Some(tenor_rates) = resolved
+            .prepayment_tenors
+            .take()
+            .filter(|_| self.prepayment_function.is_none())
+        {
+            let loan_start = require_loan_term(resolved.start_date, "Loan start date")?;
+            let effective_rates = tenor_rates
+                .into_iter()
+                .map(|(tenor, annual_cpr)| {
+                    let effective_date = date_calendar.advance(
+                        loan_start,
+                        tenor,
+                        Some(date_convention),
+                        date_end_of_month,
+                    )?;
+                    Ok((effective_date, annual_cpr))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            resolved.prepayment = Some(PrepaymentModelConfiguration::dated_cpr(effective_rates)?);
         }
         Ok(resolved)
     }
@@ -675,12 +737,150 @@ struct LoanBuildTerms {
     fixing_lag: i32,
 }
 
-impl<T: Scalar> MakeLoan<T> {
+impl LoanBuildTerms {
+    /// Convert consecutive opening balances to principal due on adjusted payment
+    /// dates. A final redemption clears the remaining balance, including any balloon.
+    fn redemptions<'a, N: Scalar>(
+        &'a self,
+        dates: &'a [Date],
+        balances: &'a [N],
+    ) -> impl Iterator<Item = (Date, N)> + 'a {
+        balances.iter().enumerate().map(|(position, &balance)| {
+            let payment = self
+                .calendar
+                .adjust(dates[position + 1], Some(self.convention));
+            let remaining = balances.get(position + 1).copied().unwrap_or_else(N::zero);
+            (payment, balance.sub_val(remaining))
+        })
+    }
+}
+
+impl<T: Scalar + 'static> MakeLoan<T> {
+    /// Cash settlement dates and contractual year fractions for a level fixed rate.
+    /// Only the settlement dates move when a business-day adjustment applies.
+    /// Transfer pricing uses these dates before the loan is issued. Check the
+    /// selected borrower model at this stage even if no volume is later booked.
+    ///
+    /// # Errors
+    /// Rejects invalid prepayment or repayment terms, inconsistent dates,
+    /// unsupported coupons and payments before accrual ends.
+    pub fn fixed_payment_periods(&self) -> Result<Vec<(Date, f64)>> {
+        self.fixed_coupon_basis()?;
+        self.payment_periods()
+    }
+
+    /// Settlement dates and accrual fractions for a loan with resolved dates.
+    ///
+    /// Each instalment uses its own coupon's day count, including on either
+    /// side of a fixed-to-floating switch. No index value is needed to plan
+    /// payments before the customer rate or principal is known.
+    ///
+    /// # Errors
+    /// Rejects inconsistent terms, invalid prepayment parameters and payments
+    /// before the corresponding accrual end.
+    pub fn payment_periods(&self) -> Result<Vec<(Date, f64)>> {
+        if let Some(custom_model) = &self.prepayment_function {
+            custom_model.validate_parameters()?;
+        } else if let Some(assumption) = &self.prepayment {
+            assumption.validate_parameters()?;
+        }
+        let terms = self.schedule_terms()?;
+        let dates = self.payment_dates(&terms)?;
+        let coupons = self.period_coupons(dates.len() - 1)?;
+        dates
+            .windows(2)
+            .zip(coupons)
+            .map(|(pair, coupon)| {
+                let basis = coupon_basis(coupon)?;
+                let date = terms.calendar.adjust(pair[1], Some(terms.convention));
+                if date < pair[1] {
+                    return Err(QSError::InvalidValueErr(
+                        "Loan payment precedes its accrual end".into(),
+                    ));
+                }
+                Ok((date, basis.year_fraction(pair[0], pair[1])))
+            })
+            .collect()
+    }
+
+    /// Contractual index request per payment, without building any cashflows.
+    /// Fixed periods have no request. Monthly payments can share one annual reset.
+    ///
+    /// # Errors
+    /// Rejects inconsistent dates, unsupported coupons and misaligned resets.
+    pub fn coupon_rate_observations(&self) -> Result<Vec<Option<ForwardRateRequest>>> {
+        let terms = self.schedule_terms()?;
+        let dates = self.payment_dates(&terms)?;
+        let coupons = self.period_coupons(dates.len() - 1)?;
+        self.coupon_observations(&terms, &dates, &coupons)
+    }
+
+    /// A matched borrowing must return its entire principal at the matched date.
+    #[must_use]
+    pub const fn is_bullet(&self) -> bool {
+        matches!(self.repayment, Some(LoanRepaymentStructure::Bullet))
+    }
+
+    /// Returns a trial-independent amortization rate when principal is fixed.
+    #[must_use]
+    pub const fn fixed_amortization_rate(&self) -> Option<f64> {
+        match self.repayment {
+            Some(LoanRepaymentStructure::Bullet) => Some(0.0),
+            _ => self.amortization_rate,
+        }
+    }
+
+    /// Prices the contractual principal schedule at a trial initial annual rate.
+    ///
+    /// The result contains one repayment in the loan currency per coupon date,
+    /// including zero payments. The trial rate replaces the construction rate
+    /// for this calculation. Its derivatives flow through the instalments.
+    /// Later fixed coupon steps retain their contractual rates. Use this method
+    /// to solve an offer before booking the fixed principal amounts with
+    /// [`Self::build`].
+    ///
+    /// # Errors
+    /// Rejects unresolved terms, invalid dates or coupons, nonfinite trial rates
+    /// and amortization schedules with increasing or nonpositive balances.
+    pub fn principal_payments_at_rate<N: Scalar>(&self, initial_rate: N) -> Result<Vec<(Date, N)>> {
+        if !initial_rate.value().is_finite() {
+            return Err(QSError::InvalidValueErr(
+                "Nonfinite initial loan rate".into(),
+            ));
+        }
+        let terms = self.schedule_terms()?;
+        let dates = self.payment_dates(&terms)?;
+        let coupons = self.period_coupons(dates.len() - 1)?;
+        let balances = Self::opening_balances(
+            &terms,
+            &dates,
+            &coupons,
+            initial_rate,
+            |balance, factor, adjustment| balance.mul_val(factor).add_val(adjustment),
+        )?;
+        Ok(terms.redemptions(&dates, &balances).collect())
+    }
+
     /// Validates required contract inputs once, before allocating the schedule.
-    fn validated_terms(&self) -> Result<LoanBuildTerms> {
+    fn resolve_contract_terms(&self) -> Result<LoanBuildTerms> {
         if !self.is_resolved() {
             return Err(QSError::UnresolvedProductErr(
                 "MakeLoan has unresolved dates or initial floating rate; supply absolute dates and an initial amortization rate or call maker.build_using(&context)".into()));
+        }
+        self.schedule_terms()
+    }
+
+    // Future floating offers have no observed rate yet. Only the signed
+    // contract needs it to determine the initial instalment.
+    fn schedule_terms(&self) -> Result<LoanBuildTerms> {
+        if self.start_tenor.is_some()
+            || self.maturity_tenor.is_some()
+            || self.first_coupon_tenor.is_some()
+            || self.next_to_last_coupon_tenor.is_some()
+        {
+            return Err(QSError::UnresolvedProductErr(
+                "Resolve loan dates before scheduling".into(),
+            ));
         }
         let identifier = require_loan_term(self.identifier.clone(), "Loan identifier")?;
         let start = require_loan_term(self.start_date, "Loan start date")?;
@@ -715,16 +915,18 @@ impl<T: Scalar> MakeLoan<T> {
                 "Loan fixing lag must be nonnegative".into(),
             ));
         }
+        let repayment = self
+            .repayment
+            .clone()
+            .unwrap_or(LoanRepaymentStructure::French);
+        repayment.validate_parameters()?;
         Ok(LoanBuildTerms {
             identifier,
             start,
             end,
             notional,
             currency: require_loan_term(self.currency, "Loan currency")?,
-            repayment: self
-                .repayment
-                .clone()
-                .unwrap_or(LoanRepaymentStructure::French),
+            repayment,
             payment_period,
             calendar: self
                 .calendar
@@ -879,16 +1081,20 @@ impl<T: Scalar> MakeLoan<T> {
         }
     }
 
-    /// Recasts known fixed coupon steps; floating baseline rates use the construction rate.
-    fn opening_balances(
+    /// Recast at known coupon steps using the initial rate for floating periods.
+    /// Booked loans use fused multiplication and addition. A trial schedule
+    /// records both operations to preserve the derivative of the offer.
+    fn opening_balances<N: Scalar>(
         terms: &LoanBuildTerms,
         dates: &[Date],
         coupons: &[&CashflowType<T>],
-        initial_rate: f64,
-    ) -> Result<Vec<f64>> {
-        if matches!(terms.repayment, LoanRepaymentStructure::Bullet) {
-            return Ok(vec![terms.notional; coupons.len()]);
-        }
+        initial_rate: N,
+        mul_add: impl Fn(N, N, N) -> N,
+    ) -> Result<Vec<N>> {
+        let principal = N::scalar(terms.notional);
+        let Some(residual_fraction) = terms.repayment.installment_residual_fraction() else {
+            return Ok(vec![principal; coupons.len()]);
+        };
         let fractions = dates
             .windows(2)
             .zip(coupons)
@@ -901,42 +1107,37 @@ impl<T: Scalar> MakeLoan<T> {
                 _ => None,
             })
             .collect();
-        let residual = match terms.repayment {
-            LoanRepaymentStructure::Balloon { residual_fraction } => {
-                terms.notional * residual_fraction
-            }
-            _ => 0.0,
-        };
-        if !residual.is_finite() || !(0.0..=terms.notional).contains(&residual) {
-            return Err(QSError::InvalidValueErr(
-                "Loan balloon fraction must be in [0, 1]".into(),
-            ));
-        }
+        let residual = N::scalar(terms.notional * residual_fraction);
         let mut balances = Vec::with_capacity(coupons.len());
-        let mut balance = terms.notional;
-        let mut payment = 0.0;
+        let mut balance = principal;
+        let mut payment = N::zero();
         let mut rate = initial_rate;
         for position in 0..coupons.len() {
             if position == 0 || quotes[position] != quotes[position - 1] {
                 if position > 0 {
-                    rate = quotes[position].unwrap_or(initial_rate);
+                    rate = quotes[position].map_or(initial_rate, N::scalar);
                 }
                 payment = level_installment(
                     balance,
                     residual,
-                    fractions[position..].iter().map(|fraction| rate * fraction),
+                    fractions[position..]
+                        .iter()
+                        .map(|&fraction| rate.mul_val(N::scalar(fraction))),
                 )?;
             }
             balances.push(balance);
             if position + 1 < coupons.len() {
-                let next = balance.mul_add(rate.mul_add(fractions[position], 1.0), -payment);
-                if !next.is_finite() || next <= 0.0 || next > terms.notional.mul_add(1e-10, balance)
+                let factor = mul_add(rate, N::scalar(fractions[position]), N::one());
+                let next = mul_add(balance, factor, payment.neg_val());
+                if !next.value().is_finite()
+                    || next <= 0.0
+                    || next > terms.notional.mul_add(1e-10, balance.value())
                 {
                     return Err(QSError::InvalidValueErr(
                         "Loan amortization must retain positive, nonincreasing principal".into(),
                     ));
                 }
-                balance = next.min(balance);
+                balance = next.min_val(balance);
             }
         }
         Ok(balances)
@@ -950,12 +1151,16 @@ impl<T: Scalar> MakeLoan<T> {
         observations: Vec<Option<ForwardRateRequest>>,
         rate: f64,
     ) -> Result<Loan<T>> {
-        let configuration = self.prepayment.clone().unwrap_or_default();
-        configuration.validate_parameters()?;
-        let prepayment = self
-            .prepayment_function
-            .clone()
-            .unwrap_or_else(|| Arc::new(configuration));
+        let prepayment: Arc<dyn PrepaymentModel<T>> = match &self.prepayment_function {
+            Some(custom_model) => Arc::clone(custom_model),
+            None => Arc::new(
+                self.prepayment
+                    .as_ref()
+                    .map_or(Ok(PrepaymentModelConfiguration::None), |configuration| {
+                        configuration.map_parameters(|_, rate| T::scalar(rate))
+                    })?,
+            ),
+        };
         let indices: HashSet<_> = observations
             .iter()
             .flatten()
@@ -997,12 +1202,13 @@ impl<T: Scalar> MakeLoan<T> {
 
 /// Returns the accrual basis carried by a coupon template.
 fn coupon_basis<T: Scalar>(coupon: &CashflowType<T>) -> Result<DayCounter> {
-    match coupon {
-        CashflowType::FixedRateCoupon(coupon) => Ok(coupon.rate().day_counter()),
-        CashflowType::FloatingRateCoupon(coupon) => Ok(coupon.day_counter()),
-        CashflowType::OptionEmbeddedCoupon(coupon) => coupon.day_counter(),
-        _ => Err(QSError::InvalidValueErr("Expected a loan coupon".into())),
+    if let CashflowType::OptionEmbeddedCoupon(option_coupon) = coupon {
+        return option_coupon.day_counter();
     }
+    coupon
+        .linear_coupon()
+        .map(LinearCoupon::day_counter)
+        .ok_or_else(|| QSError::InvalidValueErr("Expected a loan coupon".into()))
 }
 
 /// Binds coupon templates and reset dates to the validated principal schedule.
@@ -1018,12 +1224,11 @@ fn contractual_cashflows<T: Scalar>(
         terms.notional,
         terms.start,
     )));
-    for (position, period) in dates.windows(2).enumerate() {
-        let payment = terms.calendar.adjust(period[1], Some(terms.convention));
+    for (position, (payment, principal)) in terms.redemptions(dates, balances).enumerate() {
         let mut coupon = coupons[position].for_period(
             balances[position],
-            period[0],
-            period[1],
+            dates[position],
+            dates[position + 1],
             payment,
             None,
         )?;
@@ -1039,7 +1244,6 @@ fn contractual_cashflows<T: Scalar>(
             };
         }
         cashflows.push(coupon);
-        let principal = balances[position] - balances.get(position + 1).copied().unwrap_or(0.0);
         if principal > 0.0 {
             cashflows.push(CashflowType::Redemption(SimpleCashflow::new(
                 principal, payment,
@@ -1367,10 +1571,80 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(coupons(&plain), coupons(&prepaying));
-        let ad: Loan<Recorded> =
-            prepaying.into_scalar(Arc::new(PrepaymentModelConfiguration::CPR(1.0)));
-        assert_eq!(ad.notional(), 100_000.0);
+        let recorded_loan: Loan<Recorded> = prepaying.into_scalar(Arc::new(
+            PrepaymentModelConfiguration::constant_cpr(Recorded::scalar(1.0))?,
+        ))?;
+        assert_eq!(recorded_loan.notional(), 100_000.0);
         Ok(())
+    }
+
+    #[test]
+    fn loan_templates_reject_invalid_runoff_before_quoting_or_issuing() {
+        let pricing_date = Date::new(2026, 1, 1);
+        let at_issue = Period::new(0, TimeUnit::Days);
+        for tenor_rates in [
+            vec![],
+            vec![(at_issue, 0.05), (at_issue, 0.12)],
+            vec![(at_issue, 1.1)],
+        ] {
+            let loan_template = default_loan_builder().with_prepayment_tenors(tenor_rates);
+            assert!(loan_template.resolve_dates(pricing_date).is_err());
+        }
+        let invalid_cpr = default_loan_builder()
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(-0.2));
+        assert!(invalid_cpr.fixed_payment_periods().is_err());
+        let invalid_balloon =
+            default_loan_builder().with_repayment_structure(LoanRepaymentStructure::Balloon {
+                residual_fraction: 1.1,
+            });
+        assert!(invalid_balloon.fixed_payment_periods().is_err());
+    }
+
+    #[test]
+    fn only_the_effective_prepayment_implementation_validates_its_parameters() -> Result<()> {
+        struct RejectedModel;
+        impl PrepaymentModel<f64> for RejectedModel {
+            fn validate_parameters(&self) -> Result<()> {
+                Err(QSError::InvalidValueErr("Invalid retention floor".into()))
+            }
+            fn conditional_prepayment_probability(
+                &self,
+                _: &PrepaymentModelState<f64>,
+            ) -> Result<f64> {
+                panic!("Invalid assumptions must be rejected before the first payment")
+            }
+        }
+        let rejected_builder = default_loan_builder().with_custom_prepayment_model(RejectedModel);
+        assert!(rejected_builder.fixed_payment_periods().is_err());
+        assert!(rejected_builder.build().is_err());
+        let accepted = default_loan_builder()
+            .with_prepayment_configuration(PrepaymentModelConfiguration::CPR(1.2))
+            .with_custom_prepayment_model(|_: &PrepaymentModelState<f64>| Ok(0.05))
+            .build()?;
+        assert!(accepted
+            .into_scalar::<f64>(Arc::new(RejectedModel))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refinancing_request_follows_the_effective_prepayment_model() {
+        let terms = PrepaymentModelConfiguration::Refinancing {
+            base_cpr: 0.02,
+            incentive_multiplier: 1.0,
+            maximum_cpr: 0.8,
+        };
+        let maker = default_loan_builder().with_prepayment_configuration(terms.clone());
+        assert!(maker.requires_refinancing_benchmark());
+        let dated = maker
+            .clone()
+            .with_prepayment_tenors(vec![(Period::new(1, TimeUnit::Years), 0.05)]);
+        assert!(!dated.requires_refinancing_benchmark());
+        assert!(dated
+            .with_custom_prepayment_model(terms)
+            .requires_refinancing_benchmark());
+        let custom = maker.with_custom_prepayment_model(PrepaymentModelConfiguration::CPR(0.05));
+        assert!(!custom.requires_refinancing_benchmark());
     }
 
     #[test]
@@ -1452,7 +1726,8 @@ mod tests {
         let contractual_cashflows = cashflows(loan.contractual_leg())?;
         let trade_date = Date::new(2026, 1, 15);
         let trade = LoanTrade::new(loan, trade_date, Side::ShortPay);
-        let converted = trade.into_scalar::<Recorded>(Arc::new(configuration.clone()));
+        let recorded_model = configuration.map_parameters(|_, rate| Recorded::scalar(rate))?;
+        let converted = trade.into_scalar::<Recorded>(Arc::new(recorded_model))?;
         assert!(converted
             .instrument()
             .prepayment_model()
@@ -1475,7 +1750,7 @@ mod tests {
         assert!((coupon.derivative()?.value() - 2.0 / 0.9_f64.sqrt()).abs() < 1e-12);
         Recording::stop();
 
-        let roundtrip = converted.into_scalar::<f64>(Arc::new(configuration));
+        let roundtrip = converted.into_scalar::<f64>(Arc::new(configuration))?;
         assert_eq!(roundtrip.trade_date(), trade_date);
         assert_eq!(roundtrip.side(), Side::ShortPay);
         let loan = roundtrip.instrument();
@@ -1625,7 +1900,7 @@ mod resolution_tests {
     }
 
     #[test]
-    fn todays_observation_projects_even_when_a_fixing_is_stored() -> Result<()> {
+    fn initial_installment_uses_todays_capped_publication_unless_projection_only() -> Result<()> {
         let mut fixings = FixingStore::default();
         fixings.add_fixing(&MarketIndex::EURIBOR12m, reference(), 0.10);
         let market = market(reference(), 0.02, fixings);
@@ -1635,16 +1910,21 @@ mod resolution_tests {
             Some(0.02),
             Some(0.06),
         )?]);
-        let automatic = maker.build_using(&market)?;
-        let explicit = maker
-            .with_start_date(reference())
-            .with_maturity_date(reference() + p("2Y")?)
-            .with_initial_amortization_rate(0.03)
-            .build()?;
-        assert_eq!(
-            cashflows(automatic.contractual_leg())?,
-            cashflows(explicit.contractual_leg())?
-        );
+        // Published 10% + 1% hits the 6% cap. A 2% forecast plus margin gives 3%.
+        for (anchor_fixings, expected_rate) in [(true, 0.06), (false, 0.03)] {
+            let automatic =
+                maker.build_using(&market.clone().with_anchor_fixings(anchor_fixings))?;
+            let explicit = maker
+                .clone()
+                .with_start_date(reference())
+                .with_maturity_date(reference() + p("2Y")?)
+                .with_initial_amortization_rate(expected_rate)
+                .build()?;
+            assert_eq!(
+                cashflows(automatic.contractual_leg())?,
+                cashflows(explicit.contractual_leg())?
+            );
+        }
         Ok(())
     }
 

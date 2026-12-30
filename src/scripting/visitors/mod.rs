@@ -25,5 +25,6 @@ pub mod fuzzyevaluator;
 pub mod ifconditiontransform;
 /// Provides the conditional-block analysis and metadata preparation.
 pub mod ifprocessor;
+mod numericvisitor;
 /// Provides the variable and market-request indexing.
 pub mod varindexer;

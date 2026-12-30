@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for the TIBOR 3-month rate index.
     TIBOR3mIndex {

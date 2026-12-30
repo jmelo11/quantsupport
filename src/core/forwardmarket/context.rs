@@ -876,8 +876,11 @@ mod tests {
             .with_quote_store(rising)
             .advance_to(&config)?;
         // Flat extrapolation gives the third expiry the second expiry's volatility.
-        let expected_variance = (3.0 * 0.30_f64.powi(2) - 0.20_f64.powi(2)) / 2.0;
-        assert!((Fixture::mid(&forward, ids[1])?.powi(2) - expected_variance).abs() < 1e-12);
+        let three_year_variance = 3.0 * 0.30_f64.powi(2);
+        let first_year_variance = 0.20_f64.powi(2);
+        let expected_variance = (three_year_variance - first_year_variance) / 2.0;
+        let forward_variance = Fixture::mid(&forward, ids[1])?.powi(2);
+        assert!((forward_variance - expected_variance).abs() < 1e-12);
 
         let mut inverted = source.quote_store().clone();
         inverted.add_quote(Quote::new(ids[0].parse()?, QuoteLevels::with_mid(0.50)));

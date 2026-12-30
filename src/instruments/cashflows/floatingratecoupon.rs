@@ -1,18 +1,18 @@
+//! Index fixings, overnight averaging and accrued floating interest.
+
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ad::{scalar::Scalar, Recorded},
+    core::marketdatahandling::fixingrequest::FixingRequest,
     indices::marketindex::MarketIndex,
     instruments::{
-        cashflows::{
-            cashflow::Cashflow,
-            coupons::{accrual_fraction, LinearCoupon},
-        },
+        cashflows::{cashflow::Cashflow, coupons::LinearCoupon},
         rates::oisconventions::{OvernightAveraging, OvernightCouponConventions},
     },
-    rates::interestrate::InterestRate,
+    rates::{compounding::Compounding, interestrate::InterestRate},
     time::{
         calendars::traits::IsCalendar,
         date::Date,
@@ -152,7 +152,33 @@ where
         self.overnight_conventions.as_ref()
     }
 
-    /// Business-day observations required strictly before the valuation date.
+    /// Requests the term reset or the daily observations of an overnight coupon
+    /// on the leg's projection index. A publication dated today is optional.
+    ///
+    /// # Errors
+    /// Rejects inconsistent overnight conventions or lockout lengths.
+    pub fn rate_fixing_requests(
+        &self,
+        index: &MarketIndex,
+        evaluation_date: Date,
+        anchor_fixings: bool,
+    ) -> Result<Vec<FixingRequest>> {
+        if !anchor_fixings {
+            return Ok(Vec::new());
+        }
+        let request = |date| FixingRequest::for_rate(index, date, evaluation_date, anchor_fixings);
+        if self.overnight_conventions.is_some() {
+            return Ok(self
+                .overnight_fixing_dates(evaluation_date)?
+                .into_iter()
+                .filter_map(request)
+                .collect());
+        }
+        Ok(request(self.fixing_date()).into_iter().collect())
+    }
+
+    /// Business-day observations through the valuation date, including today's
+    /// optional publication. A lockout can repeat the last fixing.
     ///
     /// # Errors
     /// Rejects invalid overnight conventions or lockout lengths.
@@ -161,21 +187,21 @@ where
             .overnight_conventions
             .as_ref()
             .ok_or_else(|| QSError::InvalidValueErr("Not an overnight coupon".into()))?;
-        if self.start_date > evaluation_date && conventions.lookback_days() == 0 {
+        // A Saturday accrual can already depend on Friday's publication.
+        if self.start_date > evaluation_date
+            && conventions.lookback_days() == 0
+            && self
+                .index
+                .rate_index_details()?
+                .calendar()
+                .is_business_day(&self.start_date)
+        {
             return Ok(Vec::new());
         }
         let periods = self.overnight_periods(conventions)?;
         let mut dates = Vec::new();
-        for position in 0..periods.len() {
-            let observation_position = if conventions.lockout_days() > 0
-                && position >= periods.len() - conventions.lockout_days()
-            {
-                periods.len() - conventions.lockout_days() - 1
-            } else {
-                position
-            };
-            let date = periods[observation_position].0;
-            if date < evaluation_date && dates.last() != Some(&date) {
+        for (date, _, _) in periods {
+            if date <= evaluation_date && dates.last() != Some(&date) {
                 dates.push(date);
             }
         }
@@ -221,6 +247,17 @@ where
                 "Overnight lockout must be shorter than the coupon".into(),
             ));
         }
+        // A lockout repeats the last eligible observation and retains each
+        // accrual day's weight. Both the market request and the coupon consume
+        // this schedule, including days shifted across a weekend.
+        if conventions.lockout_days() > 0 {
+            let first_locked = periods.len() - conventions.lockout_days();
+            let (last_start, last_end, _) = periods[first_locked - 1];
+            for (start, end, _) in &mut periods[first_locked..] {
+                *start = last_start;
+                *end = last_end;
+            }
+        }
         Ok(periods)
     }
 
@@ -264,7 +301,7 @@ where
                 "Invalid overnight accrual period or lookback".into(),
             ));
         }
-        if (self.start_date >= evaluation_date || !anchor_fixings)
+        if (self.start_date > evaluation_date || !anchor_fixings)
             && conventions.lookback_days() == 0
             && conventions.lockout_days() == 0
             && conventions.averaging() == OvernightAveraging::Compound
@@ -285,42 +322,32 @@ where
         };
         let mut compound = T::scalar(1.0);
         let mut accumulated = T::scalar(0.0);
-        for (position, &(_, _, weight)) in periods.iter().enumerate() {
-            let observation_position = if conventions.lockout_days() > 0
-                && position >= periods.len() - conventions.lockout_days()
-            {
-                periods.len() - conventions.lockout_days() - 1
-            } else {
-                position
-            };
-            let (observation, observation_end, _) = periods[observation_position];
-            let known = if anchor_fixings && observation < evaluation_date {
-                fixing(observation)?
-            } else {
-                None
+        for (observation, observation_end, weight) in periods {
+            let known = match FixingRequest::for_rate(
+                &self.index,
+                observation,
+                evaluation_date,
+                anchor_fixings,
+            ) {
+                Some(request) => request.check_publication(fixing(observation)?)?,
+                None => None,
             };
             let rate = if let Some(rate) = known {
                 // Historical fixings use the index's own quoting convention.
                 // In particular, CDI is an effective annual Business/252 rate.
                 let definition = self.index.rate_index_details()?.rate_definition();
                 let observation_tau = self.day_counter.year_fraction(observation, observation_end);
-                let simple_rate =
-                    if definition.compounding() == crate::rates::compounding::Compounding::Simple {
-                        rate * definition
-                            .day_counter()
-                            .year_fraction(observation, observation_end)
-                            / observation_tau
-                    } else {
-                        let factor = InterestRate::<f64>::from_rate_definition(rate, definition)
-                            .compound_factor(observation, observation_end);
-                        (factor - 1.0) / observation_tau
-                    };
+                let simple_rate = if definition.compounding() == Compounding::Simple {
+                    rate * definition
+                        .day_counter()
+                        .year_fraction(observation, observation_end)
+                        / observation_tau
+                } else {
+                    let factor = InterestRate::<f64>::from_rate_definition(rate, definition)
+                        .compound_factor(observation, observation_end);
+                    (factor - 1.0) / observation_tau
+                };
                 T::scalar(simple_rate)
-            } else if anchor_fixings && observation < evaluation_date {
-                return Err(QSError::NotFoundErr(format!(
-                    "Missing {} overnight fixing for {observation}",
-                    self.index
-                )));
             } else {
                 discount_factor(observation)?
                     .div_val(discount_factor(observation_end)?)
@@ -369,6 +396,13 @@ where
         self.spread
     }
 
+    /// Replace the contractual margin over the index while retaining reset and accrual conventions.
+    #[must_use]
+    pub const fn with_spread(mut self, spread: T) -> Self {
+        self.spread = spread;
+        self
+    }
+
     /// Returns the fixing value if set.
     ///
     /// # Panics
@@ -406,19 +440,10 @@ where
     }
 }
 
-#[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
-impl Cashflow<f64> for FloatingRateCoupon<f64> {
-    /// Calculates the contractual cashflow amount with its scalar dependencies.
-    fn amount(&self) -> Result<f64> {
-        let fixing = self
-            .fixing
-            .read()
-            .unwrap()
-            .ok_or_else(|| QSError::InvalidValueErr("Fixing not set".into()))?;
-        let year_fraction = self
-            .day_counter
-            .year_fraction(self.start_date, self.end_date);
-        Ok((fixing + self.spread) * (year_fraction * self.notional))
+impl<T: Scalar> Cashflow<T> for FloatingRateCoupon<T> {
+    /// Pays interest for the full contractual accrual interval, excluding any payment lag.
+    fn amount(&self) -> Result<T> {
+        self.accrued_amount(self.start_date, self.end_date)
     }
 
     fn payment_date(&self) -> Date {
@@ -426,93 +451,25 @@ impl Cashflow<f64> for FloatingRateCoupon<f64> {
     }
 }
 
-#[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
-impl LinearCoupon<f64> for FloatingRateCoupon<f64> {
-    /// Calculates the coupon accrual at the requested date.
-    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<f64> {
-        let year_fraction = accrual_fraction(
-            self.day_counter,
-            self.start_date,
-            self.end_date,
-            start_date,
-            end_date,
-        )?;
-        if year_fraction == 0.0 {
-            return Ok(0.0);
-        }
-        if self.overnight_conventions().is_some()
-            && (start_date > self.start_date || end_date < self.end_date)
-        {
-            return Err(QSError::InvalidValueErr(
-                "Partial overnight accrual requires daily observation amounts".into(),
-            ));
-        }
-        let fixing = self
-            .fixing()
-            .ok_or_else(|| QSError::InvalidValueErr("Fixing not set".into()))?;
-        Ok((fixing + self.spread) * (year_fraction * self.notional))
+impl<T: Scalar> LinearCoupon<T> for FloatingRateCoupon<T> {
+    fn day_counter(&self) -> DayCounter {
+        self.day_counter()
     }
 
-    fn accrual_start_date(&self) -> Date {
-        self.start_date
+    fn overnight_conventions(&self) -> Option<&OvernightCouponConventions> {
+        self.overnight_conventions()
     }
 
-    fn accrual_end_date(&self) -> Date {
-        self.end_date
+    fn fixed_rate_or_spread(&self) -> T {
+        self.spread()
     }
 
-    fn notional(&self) -> f64 {
-        self.notional
-    }
-}
-
-#[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
-impl Cashflow<Recorded> for FloatingRateCoupon<Recorded> {
-    /// Calculates the contractual cashflow amount with its scalar dependencies.
-    fn amount(&self) -> Result<Recorded> {
-        let fixing = self
-            .fixing
-            .read()
-            .unwrap()
-            .ok_or_else(|| QSError::InvalidValueErr("Fixing not set".into()))?;
-        let year_fraction = self
-            .day_counter
-            .year_fraction(self.start_date, self.end_date);
-        Ok((fixing + self.spread) * Recorded::new(year_fraction * self.notional))
+    fn index_reset(&self) -> Option<(&MarketIndex, Date)> {
+        Some((self.market_index(), self.fixing_date()))
     }
 
-    fn payment_date(&self) -> Date {
-        self.payment_date
-    }
-}
-
-#[allow(clippy::unwrap_used)] // RwLock poisoning is unrecoverable
-impl LinearCoupon<Recorded> for FloatingRateCoupon<Recorded> {
-    /// Calculates the coupon accrual at the requested date.
-    fn accrued_amount(&self, start_date: Date, end_date: Date) -> Result<Recorded> {
-        let year_fraction = accrual_fraction(
-            self.day_counter,
-            self.start_date,
-            self.end_date,
-            start_date,
-            end_date,
-        )?;
-        if year_fraction == 0.0 {
-            return Ok(Recorded::zero());
-        }
-        if self.overnight_conventions().is_some()
-            && (start_date > self.start_date || end_date < self.end_date)
-        {
-            return Err(QSError::InvalidValueErr(
-                "Partial overnight accrual requires daily observation amounts".into(),
-            ));
-        }
-        let fixing = self
-            .fixing
-            .read()
-            .unwrap()
-            .ok_or_else(|| QSError::InvalidValueErr("Fixing not set".into()))?;
-        Ok((fixing + self.spread) * Recorded::new(year_fraction * self.notional))
+    fn index_fixing(&self) -> Option<T> {
+        self.fixing()
     }
 
     fn accrual_start_date(&self) -> Date {
@@ -675,6 +632,47 @@ mod tests {
     }
 
     #[test]
+    fn overnight_today_uses_a_publication_only_if_anchored() -> Result<()> {
+        let start = Date::new(2026, 1, 15);
+        let coupon = coupon(start, start + 1, 0.0)?;
+        let published =
+            coupon.overnight_rate(start, |_| panic!("published"), |_| Ok(Some(0.06)))?;
+        assert!((published - 0.06).abs() < 1e-12);
+        let projected = coupon.overnight_rate_with_fixing_policy(
+            start,
+            false,
+            |_| Ok(1.0),
+            |_| panic!("projection only"),
+        )?;
+        assert!(projected.abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_weekend_start_requests_the_preceding_friday() -> Result<()> {
+        let friday = Date::new(2026, 1, 2);
+        let coupon = coupon(friday + 1, friday + 3, 0.0)?;
+        assert_eq!(coupon.overnight_fixing_dates(friday - 1)?, [] as [Date; 0]);
+        let published = coupon.overnight_fixing_dates(friday)?;
+        assert_eq!(published, vec![friday]);
+        let observed = coupon.overnight_rate(
+            friday,
+            |_| panic!("already published"),
+            |date| Ok(published.contains(&date).then_some(0.06)),
+        )?;
+        assert!((observed - 0.06).abs() < 1e-12);
+        assert!(coupon
+            .overnight_rate(friday, |_| Ok(1.0), |_| Ok(Some(f64::NAN)))
+            .is_err());
+        assert!(coupon
+            .overnight_rate(friday + 1, |_| Ok(1.0), |_| Ok(None))
+            .is_err());
+        let negative = coupon.overnight_rate(friday, |_| Ok(1.0), |_| Ok(Some(-0.005)))?;
+        assert!((negative + 0.005).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
     fn overnight_requires_all_historical_fixings() -> Result<()> {
         let coupon = coupon(Date::new(2026, 1, 2), Date::new(2026, 1, 6), 0.0)?;
         assert!(coupon
@@ -699,15 +697,14 @@ mod tests {
     }
 
     #[test]
-    fn overnight_today_projects_even_when_a_fixing_is_available() -> Result<()> {
+    fn overnight_friday_accrues_the_published_rate_over_the_weekend() -> Result<()> {
         let start = Date::new(2026, 1, 2);
         let end = Date::new(2026, 1, 5);
         let coupon = coupon(start, end, 0.0)?;
-        let projected = coupon.overnight_rate(
-            start,
-            |date| Ok((-0.04 * DayCounter::Actual360.year_fraction(start, date)).exp()),
-            |_| Ok(Some(0.03)),
-        )?;
+        let discount = |date| Ok((-0.04 * DayCounter::Actual360.year_fraction(start, date)).exp());
+        let published = coupon.overnight_rate(start, discount, |_| Ok(Some(0.03)))?;
+        assert!((published - 0.03).abs() < 1e-12);
+        let projected = coupon.overnight_rate(start, discount, |_| Ok(None))?;
         let tau = DayCounter::Actual360.year_fraction(start, end);
         assert!((projected - (0.04 * tau).exp_m1() / tau).abs() < 1e-12);
         Ok(())
@@ -749,6 +746,10 @@ mod tests {
                 .with_lookback_days(1)
                 .with_lockout_days(2),
         )?;
+        assert_eq!(
+            coupon.overnight_fixing_dates(end)?,
+            vec![Date::new(2026, 1, 2)]
+        );
         let locked = coupon.overnight_rate(end, |_| panic!("realized"), fixings)?;
         assert!((locked - ((1.0 + 0.03_f64 / 360.0).powi(3) - 1.0) / (3.0 / 360.0)).abs() < 1e-12);
         Ok(())

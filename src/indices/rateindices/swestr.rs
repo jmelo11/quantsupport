@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for SWESTR (Swedish krona Short-Term Rate).
     /// Overnight unsecured rate published by the Riksbank.

@@ -6,19 +6,14 @@
 //! cashflows. Each set's [discount policy](crate::core::collateral::DiscountPolicy)
 //! selects the applicable discount curves.
 //!
-//! The executor collects the [simulation requests](crate::xva::visitors::preprocessorexecutor::SimulationRequest) and
+//! The executor collects the [simulation requests](crate::simulations::SimulationRequest) and
 //! records the starting index of each claim's responses. The evaluator uses
 //! these indices to find the required market data on each path.
 
 use std::{collections::HashMap, fmt::Display};
 
 use crate::{
-    core::marketdatahandling::{
-        discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
-        fxrequest::FXRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
-    },
-    time::date::Date,
-    utils::errors::Result,
+    core::marketdatahandling::discountrequest::DiscountRequest, utils::errors::Result,
     xva::nettingset::NettingSet,
 };
 
@@ -27,106 +22,7 @@ use super::{
     claimpreprocessor::ClaimPreprocessor,
 };
 
-/// Declares the market data a [`ContingentClaim`](crate::xva::contigentclaim::ContingentClaim) needs for simulation.
-///
-/// Each field is optional — `None` means the claim does not require that
-/// data category. The [`PreprocessorExecutor`] collects each claim's complete
-/// response block and passes the flat list to the
-/// [`MarketModel`](super::marketmodel::MarketModel).
-#[derive(Default, Clone, PartialEq, Eq, Hash)]
-pub struct SimulationRequest {
-    /// Exclusive cutoff: inactive on and after this date.
-    expiration_date: Option<Date>,
-    /// Discount factor request.
-    discount_request: Option<DiscountRequest>,
-    /// Forward rate request.
-    forward_rate_request: Option<ForwardRateRequest>,
-    /// FX rate request.
-    fx_request: Option<FXRequest>,
-    /// Spot observation request.
-    spot_request: Option<SpotRequest>,
-    /// Path-dependent observation request.
-    path_dependent_request: Option<PathDependentRequest>,
-}
-
-impl SimulationRequest {
-    /// Sets the first inactive simulation date. With `None` the request stays active.
-    pub const fn set_expiration_date(&mut self, expiration_date: Option<Date>) {
-        self.expiration_date = expiration_date;
-    }
-
-    /// Requests the discount factor for a payment date.
-    #[must_use]
-    pub fn with_discount_request(mut self, request: DiscountRequest) -> Self {
-        self.discount_request = Some(request);
-        self
-    }
-
-    /// Returns the discount request, if specified.
-    #[must_use]
-    pub const fn discount_request(&self) -> Option<&DiscountRequest> {
-        self.discount_request.as_ref()
-    }
-
-    /// Requests the forward rate for a fixing and accrual period.
-    #[must_use]
-    pub fn with_forward_rate_request(mut self, request: ForwardRateRequest) -> Self {
-        self.forward_rate_request = Some(request);
-        self
-    }
-
-    /// Returns the forward-rate request, if specified.
-    #[must_use]
-    pub const fn forward_rate_request(&self) -> Option<&ForwardRateRequest> {
-        self.forward_rate_request.as_ref()
-    }
-
-    /// Requests the currency conversion for a payment.
-    #[must_use]
-    pub const fn with_fx_request(mut self, request: FXRequest) -> Self {
-        self.fx_request = Some(request);
-        self
-    }
-
-    /// Returns the FX request, if specified.
-    #[must_use]
-    pub const fn fx_request(&self) -> Option<&FXRequest> {
-        self.fx_request.as_ref()
-    }
-
-    /// Requests the spot value on an observation date.
-    #[must_use]
-    pub fn with_spot_request(mut self, request: SpotRequest) -> Self {
-        self.spot_request = Some(request);
-        self
-    }
-
-    /// Returns the spot request, if specified.
-    #[must_use]
-    pub const fn spot_request(&self) -> Option<&SpotRequest> {
-        self.spot_request.as_ref()
-    }
-
-    /// Requests the observation over a sequence of dates.
-    #[must_use]
-    pub fn with_path_dependent_request(mut self, request: PathDependentRequest) -> Self {
-        self.path_dependent_request = Some(request);
-        self
-    }
-
-    /// Returns the path-dependent request, if specified.
-    #[must_use]
-    pub const fn path_dependent_request(&self) -> Option<&PathDependentRequest> {
-        self.path_dependent_request.as_ref()
-    }
-
-    /// Returns whether the request is needed at `evaluation_date`.
-    #[must_use]
-    pub fn is_active_on(&self, evaluation_date: Date) -> bool {
-        self.expiration_date
-            .is_none_or(|expiration| evaluation_date < expiration)
-    }
-}
+use crate::simulations::SimulationRequest;
 
 /// Collects [`SimulationRequest`]s from a set of [`NettingSet`]s.
 ///
@@ -139,7 +35,7 @@ impl SimulationRequest {
 /// 3. Resolves the discount curve using each netting set's own
 ///    [`DiscountPolicy`](crate::core::collateral::DiscountPolicy).
 /// 4. Shares identical complete request blocks and assigns their flat-vector
-///    indices, locating the corresponding [`SimulationResponse`](super::marketmodel::SimulationResponse).
+///    indices, locating the corresponding [`SimulationResponse`](crate::simulations::SimulationResponse).
 #[derive(Default)]
 pub struct PreprocessorExecutor {
     requests: Vec<SimulationRequest>,
@@ -245,10 +141,12 @@ impl PreprocessorExecutor {
                 })?;
                 let mut requests = claim.simulation_requests();
                 for request in &mut requests {
-                    request.expiration_date = Some(claim.payment_date());
+                    request.set_expiration_date(Some(claim.payment_date()));
                 }
-                requests[0].discount_request =
-                    Some(DiscountRequest::new(discount_index, claim.payment_date()));
+                requests[0].set_discount_request(DiscountRequest::new(
+                    discount_index,
+                    claim.payment_date(),
+                ));
                 let index = *blocks.entry(requests).or_insert_with_key(|block| {
                     let index = prepared_requests.len();
                     prepared_requests.extend_from_slice(block);
@@ -290,16 +188,14 @@ mod tests {
             nodes::event::{CodedEvent, EventStream},
             product::ScriptedProduct,
         },
+        simulations::MarketModel,
         time::{date::Date, daycounter::DayCounter},
         utils::errors::{QSError, Result},
         xva::{
             claimevaluationstrategy::ClaimEvaluationStrategy,
             contigentclaim::ContingentClaim,
             nettingset::NettingSet,
-            visitors::{
-                exposureevaluator::{ExposureEvaluator, ExposureResult},
-                marketmodel::MarketModel,
-            },
+            visitors::exposureevaluator::{ExposureEvaluator, ExposureResult},
         },
         TestResult,
     };
@@ -447,9 +343,9 @@ mod tests {
             claim.set_idx(requests.len());
             let mut block = claim.simulation_requests();
             for request in &mut block {
-                request.expiration_date = Some(claim.payment_date());
+                request.set_expiration_date(Some(claim.payment_date()));
             }
-            block[0].discount_request = Some(DiscountRequest::new(
+            block[0].set_discount_request(DiscountRequest::new(
                 MarketIndex::SOFR,
                 claim.payment_date(),
             ));

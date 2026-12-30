@@ -43,12 +43,9 @@ use crate::{
             varindexer::VarIndexer,
         },
     },
+    simulations::{MarketModel, PathScenario, SimulationRequest, SimulationResponse},
     time::date::Date,
     utils::errors::{QSError, Result},
-    xva::visitors::{
-        marketmodel::{MarketModel, PathScenario, SimulationResponse},
-        preprocessorexecutor::SimulationRequest,
-    },
 };
 
 #[derive(Clone, Copy)]
@@ -1485,10 +1482,7 @@ mod tests {
 
     use crate::{
         ad::{scalar::Scalar, Recording},
-        core::marketdatahandling::{
-            forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
-            pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
-        },
+        core::marketdatahandling::forwardraterequest::ForwardRateRequest,
         math::interpolation::interpolator::Interpolator,
         models::lgm::{lgmcomponents::LGMRateModel, lgmmarketmodel::LGMMarketModel},
         rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
@@ -1522,21 +1516,6 @@ mod tests {
             &self,
             _date: Date,
             _request: &ForwardRateRequest,
-        ) -> Result<Recorded> {
-            Ok(Recorded::zero())
-        }
-        /// Resolves the requested currency observation for script evaluation.
-        fn resolve_fx_request(&self, _date: Date, _request: &FXRequest) -> Result<Recorded> {
-            Ok(Recorded::one())
-        }
-        /// Resolves the requested dated spot observation for script evaluation.
-        fn resolve_spot_request(&self, _date: Date, _request: &SpotRequest) -> Result<Recorded> {
-            Ok(Recorded::one())
-        }
-        fn resolve_path_dependent_request(
-            &self,
-            _date: Date,
-            _request: &PathDependentRequest,
         ) -> Result<Recorded> {
             Ok(Recorded::zero())
         }

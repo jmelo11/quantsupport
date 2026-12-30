@@ -119,6 +119,7 @@ where
 }
 
 /// Represents a trade of a deposit instrument.
+#[derive(Clone)]
 pub struct FixedRateDepositTrade<T: Scalar> {
     instrument: FixedRateDeposit<T>,
     trade_date: Date,

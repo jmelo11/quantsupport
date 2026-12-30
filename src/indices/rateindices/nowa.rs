@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for NOWA (Norwegian Overnight Weighted Average).
     /// Overnight unsecured rate published by Norges Bank.

@@ -28,13 +28,13 @@ use crate::{
         nodes::{event::EventStream, node::Node},
         runtime::ScriptEngine,
     },
+    simulations::{SimulationRequest, SimulationResponse},
     time::date::Date,
     utils::errors::{QSError, Result},
     xva::{
         claimevaluationstrategy::ClaimEvaluationStrategy,
         contigentclaim::ContingentClaim,
         makecontigentclaim::{IntoContingentClaims, MakeContingentClaim},
-        visitors::{marketmodel::SimulationResponse, preprocessorexecutor::SimulationRequest},
     },
 };
 

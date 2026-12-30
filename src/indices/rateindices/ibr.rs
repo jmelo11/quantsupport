@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 /// Regular swaps use a single fixed coupon through 18 months, then quarterly.
 /// Overnight swaps take both frequencies from their own OIS conventions.
 const fn ibr_fixed_frequency(tenor: Period) -> Frequency {

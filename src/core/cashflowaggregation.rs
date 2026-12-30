@@ -23,7 +23,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Owned numeric contractual terms of a reported coupon.
+/// Signed numeric coupon terms retained in a cashflow report.
+///
+/// The report can outlive the pricing state. It records a signed principal
+/// and annual rate or spread so compatible payments can be combined using
+/// notional weights. Two receiving positions of 100 at 4% and 300 at 6%
+/// therefore report 400 at 5.5% for matching dates and conventions.
+/// The original [`CashflowType`] remains on the instrument for valuation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CouponDetails {
     /// Contractual accrual start date.

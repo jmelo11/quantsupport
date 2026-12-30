@@ -2,7 +2,7 @@
 
 use crate::{
     ad::{scalar::Scalar, CompileError, CompiledProgram, Recorded, Recording, RecordingScope},
-    models::lgm::marketpathplan::MarketPathPlan,
+    simulations::MarketPathPlan,
     time::date::Date,
     utils::errors::{QSError, Result},
     xva::{

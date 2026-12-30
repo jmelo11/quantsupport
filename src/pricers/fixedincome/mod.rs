@@ -22,5 +22,7 @@ pub mod backwardfourierevolutionbondpricer;
 mod bondanalytics;
 /// Maps contractual cashflows and issuer-call decisions onto a bond-pricing time grid.
 mod bondevents;
+/// Shared settlement, quote anchoring and valuation across bond engines.
+mod bondvaluation;
 /// Prepares the model and exercise information shared by callable-bond pricing methods.
 mod callablebond;

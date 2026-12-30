@@ -21,13 +21,13 @@ use crate::utils::plot::{
 use crate::{
     ad::{scalar::Scalar, Recorded, Recording},
     math::solvers::solvertraits::Matrix,
+    simulations::{MarketModel, PathScenario, SimulationResponse},
     time::date::Date,
     utils::errors::{QSError, Result},
     xva::{
         aggregator::{AggregatorBundle, XVAAggregatorFactory},
         contigentclaim::ContingentClaim,
         csa::CSATerms,
-        visitors::marketmodel::{MarketModel, PathScenario, SimulationResponse},
     },
 };
 
@@ -846,7 +846,6 @@ impl Plot for NPVCube {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::xva::visitors::preprocessorexecutor::SimulationRequest;
     use crate::{
         ad::{scalar::Scalar, Recorded},
         core::{
@@ -861,6 +860,7 @@ mod tests {
             compounding::Compounding, interestrate::RateDefinition,
             yieldtermstructure::discounttermstructure::DiscountTermStructure,
         },
+        simulations::SimulationRequest,
         time::{
             daycounter::DayCounter,
             enums::{Frequency, TimeUnit},
@@ -901,8 +901,6 @@ mod tests {
 
     #[test]
     fn variation_margin_uses_collateral_currency_and_checks_market_data() -> Result<()> {
-        use crate::xva::visitors::marketmodel::SimulationResponse;
-
         let terms = CSATerms::new(MarketIndex::SOFR, Currency::EUR, 0.01, 0.4)
             .with_variation_margin(true)
             .with_margin_amounts(10.0, 20.0, 0.0);

@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for SARON (Swiss Average Rate Overnight).
     /// Overnight secured rate published by SIX Swiss Exchange.

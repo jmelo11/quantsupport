@@ -333,20 +333,12 @@ where
         for leg in legs {
             for cashflow in leg.cashflows() {
                 if let CashflowType::FloatingRateCoupon(coupon) = cashflow {
-                    if !anchor_fixings {
-                        continue;
-                    }
                     let index = leg.forward_index().unwrap_or_else(|| coupon.market_index());
-                    if coupon.overnight_conventions().is_some() {
-                        for date in coupon.overnight_fixing_dates(evaluation_date)? {
-                            if date < evaluation_date {
-                                fixing_requests.push(FixingRequest::new(index.clone(), date));
-                            }
-                        }
-                    } else if coupon.fixing_date() < evaluation_date {
-                        fixing_requests
-                            .push(FixingRequest::new(index.clone(), coupon.fixing_date()));
-                    }
+                    fixing_requests.extend(coupon.rate_fixing_requests(
+                        index,
+                        evaluation_date,
+                        anchor_fixings,
+                    )?);
                 }
             }
         }
@@ -397,32 +389,33 @@ where
         forward_index: &MarketIndex,
         state: &DCFState<'_>,
     ) -> Result<Recorded> {
+        let response = state
+            .get_market_data_reponse()
+            .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available".into()))?;
         if coupon.overnight_conventions().is_some() {
             let curve = state.get_discount_curve_element(forward_index)?.curve();
-            let response = state
-                .get_market_data_reponse()
-                .ok_or_else(|| QSError::NotFoundErr("MarketDataResponse not available".into()))?;
             return coupon.overnight_rate_with_fixing_policy(
                 state.eval_date,
                 response.anchor_fixings(),
                 |date| curve.discount_factor(date),
                 |date| {
-                    Ok(response.fixings().get(forward_index).and_then(|values| {
-                        (date < state.eval_date)
-                            .then(|| values.get(&date).copied())
-                            .flatten()
-                    }))
+                    Ok(response
+                        .fixings()
+                        .get(forward_index)
+                        .and_then(|values| values.get(&date))
+                        .copied())
                 },
             );
         }
-        if state
-            .get_market_data_reponse()
-            .is_none_or(MarketData::anchor_fixings)
-            && coupon.fixing_date() < state.eval_date
-        {
-            return state
-                .get_fixing(forward_index, coupon.fixing_date())
-                .map(Recorded::new);
+        if let Some(fixing) = FixingRequest::for_rate(
+            forward_index,
+            coupon.fixing_date(),
+            state.eval_date,
+            response.anchor_fixings(),
+        ) {
+            if let Some(rate) = fixing.published_rate(response)? {
+                return Ok(Recorded::constant(rate));
+            }
         }
 
         let forward_curve = state.get_discount_curve_element(forward_index)?.curve();

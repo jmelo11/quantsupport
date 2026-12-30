@@ -1,5 +1,5 @@
 //! Contractual cashflows and issuer-call obstacles on an evolution time grid.
-use super::bondpricer::ResolvedCashflow;
+use super::bondvaluation::ResolvedCashflow;
 use crate::{
     ad::{scalar::Scalar, Recorded},
     core::pricerconfiguration::TimeGridConfiguration,

@@ -21,7 +21,6 @@ use crate::{
         pricingcontext::PricingContext,
     },
     indices::marketindex::MarketIndex,
-    models::modelconfiguration::{ModelConfiguration, ParameterSource},
     quotes::{quote::Quote, quoteselector::QuoteSelector, scenario::Scenario},
     rates::bootstrapping::{
         bootstrapdiscountpolicy::BootstrapDiscountPolicy, bootstrappedcurve::BootstrappedCurve,
@@ -538,24 +537,7 @@ impl<'a> MarketView<'a> {
                 QSError::NotFoundErr(format!("No simulation configuration for {index}"))
             })?;
         let mut affected = self.ensure_curve(index, &mut HashSet::new())?;
-        let calibration = match configuration.model() {
-            ModelConfiguration::HullWhite {
-                parameter_source, ..
-            }
-            | ModelConfiguration::LGM {
-                parameter_source, ..
-            } => match parameter_source {
-                ParameterSource::Calibrated(configuration) => Some(configuration),
-                ParameterSource::Fixed(_) => None,
-            },
-            ModelConfiguration::BrownianMotion {
-                parameter_source, ..
-            } => match parameter_source {
-                ParameterSource::Calibrated(configuration) => Some(configuration),
-                ParameterSource::Fixed(_) => None,
-            },
-        };
-        if let Some(calibration) = calibration {
+        if let Some(calibration) = configuration.model().calibration() {
             affected |= self.ensure_calibration(calibration)?;
         }
         if !affected {

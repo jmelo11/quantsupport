@@ -39,6 +39,8 @@ use crate::{
     volatility::modelcalibration::ModelCalibrationConfiguration,
 };
 
+use super::bondpricing::BondFactors;
+
 /// One-factor LGM interest-rate model.
 ///
 /// The two model parameters have distinct roles:
@@ -188,7 +190,9 @@ impl<'a> LGMRateModel<'a, f64> {
     /// `Fixed` supplies LGM sigma directly. `Calibrated` derives LGM sigma
     /// from prices of instruments quoted through a volatility surface or cube.
     ///
-    /// `configuration` supplies `lambda` and the parameter source.
+    /// A Hull–White configuration uses its reversion speed `alpha` as LGM
+    /// `lambda`. Both parameterizations use the same absolute short-rate
+    /// volatility in this library. This mapping belongs to the Gaussian model.
     /// `discount_curve`, `store`, `selector`, and `level` provide the market
     /// inputs described by [`Self::calibrated`]. Fixed sigma values use
     /// absolute rate units per square-root year.
@@ -203,28 +207,45 @@ impl<'a> LGMRateModel<'a, f64> {
         selector: &dyn QuoteSelector,
         level: Level,
     ) -> Result<Self> {
-        let ModelConfiguration::LGM {
-            lambda,
-            parameter_source,
-        } = configuration
-        else {
-            return Err(QSError::InvalidValueErr(format!(
-                "LGMRateModel::from_configuration expects an LGM model, got {configuration:?}"
-            )));
+        let (lambda, parameter_source) = match configuration {
+            ModelConfiguration::LGM {
+                lambda,
+                parameter_source,
+            }
+            | ModelConfiguration::HullWhite {
+                alpha: lambda,
+                parameter_source,
+            } => (*lambda, parameter_source),
+            ModelConfiguration::BrownianMotion { .. } => {
+                return Err(QSError::InvalidValueErr(
+                    "Expected Gaussian rate dynamics".into(),
+                ));
+            }
         };
+        if !lambda.is_finite() || lambda < 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Rate model mean reversion must be finite and non-negative".into(),
+            ));
+        }
         match parameter_source {
             ParameterSource::Fixed(fixed) => {
                 fixed.validate()?;
-                Ok(Self::new(*lambda, fixed.sigma(), discount_curve))
+                Ok(Self::new(lambda, fixed.sigma(), discount_curve))
             }
             ParameterSource::Calibrated(calibration) => {
-                Self::calibrated(*lambda, discount_curve, calibration, store, selector, level)
+                Self::calibrated(lambda, discount_curve, calibration, store, selector, level)
             }
         }
     }
 }
 
 impl<T: Scalar> LGMRateModel<'_, T> {
+    /// Speed of reversion of the short rate in inverse years.
+    #[must_use]
+    pub const fn mean_reversion(&self) -> T {
+        self.lambda
+    }
+
     /// Returns the piecewise-constant short-rate volatility schedule.
     ///
     /// Each tuple is `(start_time_in_years, sigma)`. `sigma` is annualized
@@ -331,6 +352,12 @@ impl<T: Scalar> LGMRateModel<'_, T> {
         total
     }
 
+    /// Initial term structure used to fit zero-coupon prices at time zero.
+    #[must_use]
+    pub const fn discount_curve(&self) -> &dyn InterestRatesTermStructure<T> {
+        self.discount_curve
+    }
+
     /// Computes the model discount factor `P(t, maturity | z_t)`.
     ///
     /// # Arguments
@@ -348,19 +375,9 @@ impl<T: Scalar> LGMRateModel<'_, T> {
     /// Returns an error if discount factor lookup fails.
     #[allow(non_snake_case)]
     pub fn P_discount(&self, t: f64, T: f64, z_t: T) -> Result<T> {
-        let p0_t = self.discount_curve.discount_factor_from_time(t)?;
-        let p0_T = self.discount_curve.discount_factor_from_time(T)?;
-        let h_t = self.H(t);
-        let h_T = self.H(T);
-        let zeta_t = self.zeta(t);
-        // exponent = -(H(T) - H(t)) * z_t - 0.5 * (H(T)² - H(t)²) * ζ(t)
-        let dh = h_T.sub_val(h_t);
-        let h_sq_diff = h_T.mul_val(h_T).sub_val(h_t.mul_val(h_t));
-        let exponent = dh
-            .neg_val()
-            .mul_val(z_t)
-            .sub_val(T::scalar(0.5).mul_val(h_sq_diff).mul_val(zeta_t));
-        Ok(p0_T.div_val(p0_t).mul_val(exponent.exp()))
+        let observation = BondFactors::new(self, t)?;
+        let maturity = BondFactors::new(self, T)?;
+        Ok(observation.discount(maturity, self.zeta(t), z_t))
     }
 
     /// Returns the LGM numeraire associated with the driftless state measure.
@@ -807,25 +824,39 @@ impl<T: Scalar> LGMEquityModel<'_, T> {
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc, str::FromStr};
 
-    use super::*;
     use crate::{
-        ad::Recorded,
-        core::elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+        ad::{Recorded, Recording, RecordingScope},
+        core::{
+            elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+            marketdatahandling::constructedelementstore::ConstructedElementStore,
+        },
         indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
-        models::modelconfiguration::GaussianRateModelParameters,
+        models::{
+            hullwhite::hullwhitemodel::HullWhite,
+            modelconfiguration::{
+                GaussianRateModelParameters, ModelConfiguration, ParameterSource,
+            },
+            montecarloengine::PathGenerator,
+        },
         quotes::{
-            quote::{Quote, QuoteDetails, QuoteLevels},
+            quote::{Level, Quote, QuoteDetails, QuoteLevels},
             quotestore::QuoteStore,
         },
-        rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
+        rates::yieldtermstructure::{
+            discounttermstructure::DiscountTermStructure,
+            interestratestermstructure::InterestRatesTermStructure,
+        },
         time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
+        utils::errors::{QSError, Result},
         volatility::{
             interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-            modelcalibration::CalibrationSource,
+            modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
             volatilityindexing::{F64Key, SmileType, VolatilityType},
         },
     };
+
+    use super::LGMRateModel;
 
     const QUOTE_IDS: [&str; 2] = [
         "CapletFloorlet_USD_SOFR_3M_6M_Absolute_0.045_Straddle_Black",
@@ -1031,8 +1062,6 @@ mod tests {
 
     #[test]
     fn local_forward_preserves_node_risk_and_last_supported_maturity() -> Result<()> {
-        use crate::ad::{Recording, RecordingScope};
-
         let reference = Date::new(2025, 1, 1);
         let dates = vec![reference, reference + 365, reference + 730];
         for method in [Interpolator::Linear, Interpolator::CubicSpline] {

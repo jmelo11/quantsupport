@@ -100,6 +100,23 @@ impl Shock {
         }
     }
 
+    /// Check the selector and shock size independently of any market snapshot.
+    ///
+    /// An absolute move adds the value in quote units. A relative move scales
+    /// the quote by one plus the value. A negative move is valid in either case.
+    /// The scenario checks whether the selector finds a quote in its market.
+    ///
+    /// # Errors
+    /// Rejects an empty target or a nonfinite shock size.
+    pub fn validate_parameters(&self) -> Result<()> {
+        if self.target.is_empty() || !self.value.is_finite() {
+            return Err(QSError::InvalidValueErr(
+                "Scenario shocks require a nonempty target and a finite value".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether matching requires a full quote identifier.
     #[must_use]
     pub const fn is_exact(&self) -> bool {
@@ -219,11 +236,7 @@ impl Scenario {
     /// Returns an error for an invalid shock or a selector matching no market inputs.
     pub fn validate(&self, context: &PricingContext) -> Result<()> {
         for shock in &self.shocks {
-            if shock.target().is_empty() || !shock.value().is_finite() {
-                return Err(QSError::InvalidValueErr(
-                    "Scenario shocks require a nonempty target and a finite value".into(),
-                ));
-            }
+            shock.validate_parameters()?;
             let quoted = context
                 .quote_store()
                 .quotes()
@@ -285,6 +298,20 @@ mod tests {
             store.add_quote(Quote::new(details, QuoteLevels::with_mid(*mid)));
         }
         Ok(store)
+    }
+
+    #[test]
+    fn shock_parameters_are_checked_independently_of_quote_matching() {
+        for shock in [
+            Shock::new("", 0.001, ScenarioType::Absolute),
+            Shock::exact("OIS_USD_SOFR_1Y", f64::NAN, ScenarioType::Relative),
+            Shock::new("SOFR", f64::INFINITY, ScenarioType::Absolute),
+        ] {
+            assert!(shock.validate_parameters().is_err());
+        }
+        assert!(Shock::new("SOFR", -0.001, ScenarioType::Absolute)
+            .validate_parameters()
+            .is_ok());
     }
 
     #[test]

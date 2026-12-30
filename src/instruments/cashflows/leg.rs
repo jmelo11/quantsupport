@@ -3,7 +3,9 @@ use crate::{
     core::{collateral::Discountable, instrument::AssetClass, trade::Side},
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    instruments::cashflows::{cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon},
+    instruments::cashflows::{
+        cashflowtype::CashflowType, coupons::LinearCoupon, floatingratecoupon::FloatingRateCoupon,
+    },
     rates::interestrate::InterestRate,
     time::{date::Date, daycounter::DayCounter},
 };
@@ -84,6 +86,24 @@ where
     #[must_use]
     pub fn cashflows(&self) -> &[CashflowType<T>] {
         &self.cashflows
+    }
+
+    /// Borrow linear coupons in payment order, starting at an absolute cashflow index.
+    ///
+    /// Each item includes its original index in [`Self::cashflows`]. A caller
+    /// settling a coupon can resume at the next index, skipping principal
+    /// exchanges and other cashflows without scanning past periods again.
+    pub fn linear_coupons_from(
+        &self,
+        first_cashflow: usize,
+    ) -> impl Iterator<Item = (usize, &dyn LinearCoupon<T>)> {
+        self.cashflows
+            .iter()
+            .enumerate()
+            .skip(first_cashflow)
+            .filter_map(|(cashflow_index, cashflow)| {
+                Some((cashflow_index, cashflow.linear_coupon()?))
+            })
     }
 
     /// Returns mutable cashflows for market-data resolution by a pricer.

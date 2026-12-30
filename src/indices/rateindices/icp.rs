@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Overnight CLP funding measured by the Índice de Cámara Promedio (ICP).
     ///

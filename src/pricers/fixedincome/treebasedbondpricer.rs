@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     bondanalytics::{bracketed_root, BondRoot},
     bondevents::{bond_event_grid, BondEventGrid},
-    bondpricer::{BondPricingEngine, BondState, BondValuation},
+    bondvaluation::{BondPricingEngine, BondState, BondValuation},
     callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
 };
 use crate::{
@@ -534,8 +534,9 @@ mod tests {
                 fixed_bond, fixed_pricer, fixed_value, provider_with_method, TestProvider, ALPHA,
                 FACE, RATE,
             },
-            BondPricer, ResolvedCashflow,
+            BondPricer,
         },
+        bondvaluation::ResolvedCashflow,
     };
     use super::{lattice_value, test_support::*, TreeBasedBondPricer};
     use crate::prelude::*;

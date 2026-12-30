@@ -51,7 +51,7 @@ impl<T: Scalar> Loan<T> {
     ///
     /// # Errors
     /// Rejects invalid principal, inconsistent coupon/redemption schedules,
-    /// missing floating observations, invalid credit/recovery terms, or a
+    /// missing floating observations, invalid prepayment or credit terms, or a
     /// discount curve stored on the supplied leg.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -82,13 +82,10 @@ impl<T: Scalar> Loan<T> {
                 "Invalid loan principal or credit terms".into(),
             ));
         }
-        if let Some(LoanRepaymentStructure::Balloon { residual_fraction }) = &repayment {
-            if !residual_fraction.is_finite() || !(0.0..=1.0).contains(residual_fraction) {
-                return Err(QSError::InvalidValueErr(
-                    "Loan balloon fraction must be in [0, 1]".into(),
-                ));
-            }
+        if let Some(repayment_terms) = &repayment {
+            repayment_terms.validate_parameters()?;
         }
+        prepayment.validate_parameters()?;
         validate_loan_cashflows(&leg, notional, &observations)?;
         Ok(Self {
             identifier,
@@ -150,12 +147,16 @@ impl<T: Scalar> Loan<T> {
     pub const fn contractual_leg(&self) -> &Leg<T> {
         &self.leg
     }
-    /// Coupon observations; consecutive coupons may share an annual reset.
+    /// One slot per coupon in payment order. Fixed rates have no request.
+    /// Consecutive floating coupons may share an annual reset even if paid monthly.
+    /// Principal exchanges do not consume a slot.
     #[must_use]
     pub fn coupon_rate_observations(&self) -> &[Option<ForwardRateRequest>] {
         &self.observations
     }
-    /// Prepayment function evaluated on the pricer's market and balance state.
+    /// The borrower's conditional repayment rule on contractual coupon dates.
+    /// A portfolio can override this rule on its own review calendar while the
+    /// signed loan keeps the original assumption for independent valuation.
     #[must_use]
     pub fn prepayment_model(&self) -> &dyn PrepaymentModel<T> {
         self.prepayment.as_ref()
@@ -167,12 +168,15 @@ impl<T: Scalar> Loan<T> {
     /// Supply an equivalent model for `U`, such as the same portable prepayment
     /// configuration or a custom model that retains the required AD dependencies.
     /// All other contract terms are preserved.
-    #[must_use]
-    pub fn into_scalar<U: Scalar>(self, prepayment: Arc<dyn PrepaymentModel<U>>) -> Loan<U>
+    ///
+    /// # Errors
+    /// Returns the target model's parameter error before converting the leg.
+    pub fn into_scalar<U: Scalar>(self, prepayment: Arc<dyn PrepaymentModel<U>>) -> Result<Loan<U>>
     where
         Leg<U>: From<Leg<T>>,
     {
-        Loan {
+        prepayment.validate_parameters()?;
+        Ok(Loan {
             identifier: self.identifier,
             notional: self.notional,
             leg: self.leg.into(),
@@ -182,7 +186,7 @@ impl<T: Scalar> Loan<T> {
             credit_index: self.credit_index,
             recovery: self.recovery,
             initial_amortization_rate: self.initial_amortization_rate,
-        }
+        })
     }
     /// Builder-provided structure for optional fair-rate schedule rebuilding.
     #[must_use]
@@ -246,78 +250,82 @@ fn validate_loan_cashflows<T: Scalar>(
     notional: f64,
     observations: &[Option<ForwardRateRequest>],
 ) -> Result<()> {
-    let mut balance = notional;
-    let mut coupons = 0;
-    let mut previous_end = Some(leg.first_payment_date());
+    let mut outstanding_principal = notional;
+    let mut coupon_count = 0;
+    let mut previous_accrual_end = Some(leg.first_payment_date());
     let mut redemption_date = None;
-    let mut disbursements = 0;
+    let mut advance_count = 0;
     for cashflow in leg.cashflows() {
-        let (opening, start, end, payment, index) = match cashflow {
-            CashflowType::FixedRateCoupon(coupon) => (
-                coupon.notional(),
-                coupon.accrual_start_date(),
-                coupon.accrual_end_date(),
-                coupon.payment_date(),
-                None,
-            ),
-            CashflowType::FloatingRateCoupon(coupon) => (
-                coupon.notional(),
-                coupon.accrual_start_date(),
-                coupon.accrual_end_date(),
-                coupon.payment_date(),
-                Some(coupon.market_index()),
-            ),
-            CashflowType::OptionEmbeddedCoupon(coupon) => (
-                coupon.notional(),
-                coupon.accrual_start_date(),
-                coupon.accrual_end_date(),
-                coupon.payment_date(),
-                Some(coupon.market_index()),
-            ),
-            CashflowType::Redemption(redemption) => {
-                let amount = redemption.amount()?;
-                if redemption_date != Some(redemption.payment_date())
-                    || !amount.is_finite()
-                    || amount < 0.0
-                    || amount > notional.mul_add(1e-10, balance)
-                {
-                    return Err(QSError::InvalidValueErr(
-                        "Invalid contractual loan redemption".into(),
-                    ));
+        let (opening_principal, accrual_start, accrual_end, payment_date, coupon_index) =
+            if let Some(coupon) = cashflow.linear_coupon() {
+                (
+                    coupon.notional(),
+                    coupon.accrual_start_date(),
+                    coupon.accrual_end_date(),
+                    coupon.payment_date(),
+                    coupon.index_reset().map(|(coupon_index, _)| coupon_index),
+                )
+            } else {
+                match cashflow {
+                    CashflowType::OptionEmbeddedCoupon(coupon) => (
+                        coupon.notional(),
+                        coupon.accrual_start_date(),
+                        coupon.accrual_end_date(),
+                        coupon.payment_date(),
+                        Some(coupon.market_index()),
+                    ),
+                    CashflowType::Redemption(redemption) => {
+                        let redemption_amount = redemption.amount()?;
+                        if redemption_date != Some(redemption.payment_date())
+                            || !redemption_amount.is_finite()
+                            || redemption_amount < 0.0
+                            || redemption_amount > notional.mul_add(1e-10, outstanding_principal)
+                        {
+                            return Err(QSError::InvalidValueErr(
+                                "Invalid contractual loan redemption".into(),
+                            ));
+                        }
+                        outstanding_principal =
+                            (outstanding_principal - redemption_amount).max(0.0);
+                        continue;
+                    }
+                    CashflowType::Disbursement(advance) => {
+                        if coupon_count != 0
+                            || advance_count != 0
+                            || advance.payment_date() != leg.first_payment_date()
+                            || (advance.amount()? - notional).abs() > notional * 1e-10
+                        {
+                            return Err(QSError::InvalidValueErr(
+                                "Loan leg requires one initial principal advance".into(),
+                            ));
+                        }
+                        advance_count += 1;
+                        continue;
+                    }
+                    _ => {
+                        return Err(QSError::InvalidValueErr(
+                            "Loan legs require coupons, redemptions and an initial advance".into(),
+                        ))
+                    }
                 }
-                balance = (balance - amount).max(0.0);
-                continue;
-            }
-            CashflowType::Disbursement(advance) => {
-                if coupons != 0
-                    || disbursements != 0
-                    || advance.payment_date() != leg.first_payment_date()
-                    || (advance.amount()? - notional).abs() > notional * 1e-10
-                {
-                    return Err(QSError::InvalidValueErr(
-                        "Loan leg requires one initial principal advance".into(),
-                    ));
-                }
-                disbursements += 1;
-                continue;
-            }
-            _ => {
-                return Err(QSError::InvalidValueErr(
-                    "Loan legs require coupons, redemptions and an initial advance".into(),
-                ))
-            }
-        };
+            };
         cashflow.validate_coupon()?;
-        validate_loan_observation(index, observations.get(coupons))?;
-        validate_coupon_balance_and_accrual_dates(balance, opening, start, end, previous_end)?;
-        previous_end = Some(end);
-        redemption_date = Some(payment);
-        coupons += 1;
+        validate_loan_observation(coupon_index, observations.get(coupon_count))?;
+        validate_coupon_balance_and_accrual_dates(
+            outstanding_principal,
+            opening_principal,
+            accrual_start,
+            accrual_end,
+            previous_accrual_end,
+        )?;
+        previous_accrual_end = Some(accrual_end);
+        redemption_date = Some(payment_date);
+        coupon_count += 1;
     }
-    if disbursements != 1
-        || coupons == 0
-        || coupons != observations.len()
-        || balance > notional * 1e-10
+    if advance_count != 1
+        || coupon_count == 0
+        || coupon_count != observations.len()
+        || outstanding_principal > notional * 1e-10
     {
         return Err(QSError::InvalidValueErr(
             "Loan cashflows must repay the full original principal".into(),
@@ -328,17 +336,17 @@ fn validate_loan_cashflows<T: Scalar>(
 
 /// Checks opening balances and contiguous accrual dates to relative tolerance 1e-10.
 fn validate_coupon_balance_and_accrual_dates(
-    balance: f64,
-    notional: f64,
-    start: Date,
-    end: Date,
-    previous_end: Option<Date>,
+    outstanding_principal: f64,
+    coupon_notional: f64,
+    accrual_start: Date,
+    accrual_end: Date,
+    previous_accrual_end: Option<Date>,
 ) -> Result<()> {
-    if !notional.is_finite()
-        || notional <= 0.0
-        || (balance - notional).abs() > balance.max(1.0) * 1e-10
-        || start >= end
-        || previous_end.is_some_and(|previous| previous != start)
+    if !coupon_notional.is_finite()
+        || coupon_notional <= 0.0
+        || (outstanding_principal - coupon_notional).abs() > outstanding_principal.max(1.0) * 1e-10
+        || accrual_start >= accrual_end
+        || previous_accrual_end.is_some_and(|previous| previous != accrual_start)
     {
         return Err(QSError::InvalidValueErr("Loan coupons must use the contractual outstanding principal and contiguous accrual periods".into()));
     }
@@ -394,16 +402,21 @@ impl<T: Scalar> LoanTrade<T> {
     ///
     /// Preserves the trade date and side. See [`Loan::into_scalar`] for model
     /// conversion requirements.
-    #[must_use]
-    pub fn into_scalar<U: Scalar>(self, prepayment: Arc<dyn PrepaymentModel<U>>) -> LoanTrade<U>
+    ///
+    /// # Errors
+    /// Returns the target prepayment model's parameter error.
+    pub fn into_scalar<U: Scalar>(
+        self,
+        prepayment: Arc<dyn PrepaymentModel<U>>,
+    ) -> Result<LoanTrade<U>>
     where
         Leg<U>: From<Leg<T>>,
     {
-        LoanTrade::new(
-            self.instrument.into_scalar(prepayment),
+        Ok(LoanTrade::new(
+            self.instrument.into_scalar(prepayment)?,
             self.trade_date,
             self.side,
-        )
+        ))
     }
 }
 impl<T: Scalar> Trade<Loan<T>> for LoanTrade<T> {

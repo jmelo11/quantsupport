@@ -23,12 +23,10 @@ use crate::{
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
+    simulations::{SimulationRequest, SimulationResponse},
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
-    xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy,
-        visitors::{marketmodel::SimulationResponse, preprocessorexecutor::SimulationRequest},
-    },
+    xva::claimevaluationstrategy::ClaimEvaluationStrategy,
 };
 
 /// A single contingent cashflow — the atomic building block for XVA exposure.
@@ -565,12 +563,10 @@ mod tests {
         core::trade::Side,
         currencies::currency::Currency,
         instruments::cashflows::payoffops::PayoffOps,
+        simulations::SimulationResponse,
         time::{date::Date, daycounter::DayCounter},
         utils::errors::{QSError, Result},
-        xva::{
-            claimevaluationstrategy::{ClaimEvaluationStrategy, PathAggregator},
-            visitors::marketmodel::SimulationResponse,
-        },
+        xva::claimevaluationstrategy::{ClaimEvaluationStrategy, PathAggregator},
     };
 
     fn payment(strategy: ClaimEvaluationStrategy, side: Side) -> ContingentClaim {

@@ -326,7 +326,7 @@ impl ClosedFormHullWhiteSwaptionPricer {
         } else {
             forward_index.clone()
         };
-        let rate_definition = super::simple_index_definition(&forward_index)?;
+        let rate_definition = super::optionlet::simple_index_definition(&forward_index)?;
         let forward_curve = state.get_discount_curve_element(&forward_index)?.curve();
         let reference_date = forward_curve.reference_date();
         let model_day_counter = parameters

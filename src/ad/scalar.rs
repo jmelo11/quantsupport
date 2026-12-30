@@ -23,6 +23,12 @@ pub trait Scalar:
     fn scalar(v: f64) -> Self;
     /// Returns the underlying `f64` value.
     fn value(&self) -> f64;
+    /// Whether this zero can be omitted from a calculation without losing
+    /// derivatives. A recorded zero may still depend on active inputs.
+    #[must_use]
+    fn is_constant_zero(self) -> bool {
+        self == 0.0
+    }
     /// The additive identity.
     fn zero() -> Self;
     /// The multiplicative identity.
@@ -210,3 +216,16 @@ pub trait InnerScalar:
 }
 
 impl InnerScalar for f64 {}
+
+#[cfg(test)]
+mod tests {
+    use super::Scalar;
+
+    #[test]
+    fn only_exact_zero_is_omitted_from_plain_arithmetic() {
+        assert!(0.0_f64.is_constant_zero());
+        assert!((-0.0_f64).is_constant_zero());
+        assert!(!f64::MIN_POSITIVE.is_constant_zero());
+        assert!(!f64::NAN.is_constant_zero());
+    }
+}

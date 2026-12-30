@@ -4,9 +4,8 @@ use crate::{
     core::{
         cashflowaggregation::{CashflowAggregator, GrossCashflowAggregator},
         evaluationresults::EvaluationResults,
-        makeportfolioaccumulator::MakePortfolioAccumulator,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
-        portfolio::{Portfolio, PortfolioAccumulator},
+        portfolio::Portfolio,
         pricer::Pricer,
         request::Request,
     },
@@ -76,22 +75,12 @@ where
         requests: &[Request],
         context: &impl MarketDataProvider,
     ) -> Result<EvaluationResults> {
-        let mut accumulator = MakePortfolioAccumulator::default()
-            .with_requests(requests)
-            .with_cashflow_aggregator((self.cashflow_aggregator)())
-            .build()?;
-        let requests = accumulator.requests().to_vec();
-        if requests.is_empty() {
-            return Ok(EvaluationResults::new(
-                context.evaluation_date(),
-                portfolio.identifier().to_owned(),
-            ));
-        }
-        for (index, trade) in portfolio.trades().iter().enumerate() {
-            let result = self.evaluate_member(trade, &requests, context, index)?;
-            accumulate_member_result(&mut accumulator, &result, index)?;
-        }
-        accumulator.into_evaluation_results(portfolio.identifier().to_owned())
+        portfolio.evaluate_members(
+            context.evaluation_date(),
+            requests,
+            (self.cashflow_aggregator)(),
+            |trade, member_requests| self.member_pricer.evaluate(trade, member_requests, context),
+        )
     }
 
     fn market_data_request(&self, _portfolio: &Self::Item) -> Option<MarketDataRequest> {
@@ -106,42 +95,6 @@ where
     fn discount_policy(&self) -> Option<&Self::Policy> {
         self.member_pricer.discount_policy()
     }
-}
-
-impl<P, F> PortfolioPricer<P, F>
-where
-    P: Pricer,
-    F: Send + Sync,
-{
-    /// Prices one member and adds its portfolio position to any valuation error.
-    fn evaluate_member(
-        &self,
-        trade: &P::Item,
-        requests: &[Request],
-        context: &impl MarketDataProvider,
-        index: usize,
-    ) -> Result<EvaluationResults> {
-        self.member_pricer
-            .evaluate(trade, requests, context)
-            .map_err(|error| error.context(format!("pricing portfolio member {}", index + 1)))
-    }
-}
-
-/// Adds one completed result and identifies the member if numerical aggregation fails.
-fn accumulate_member_result<A: CashflowAggregator>(
-    accumulator: &mut PortfolioAccumulator<A>,
-    result: &EvaluationResults,
-    index: usize,
-) -> Result<()> {
-    accumulator
-        .accumulate_trade_result(result)
-        .map_err(|error| {
-            error.context(format!(
-                "aggregating portfolio member {} ({})",
-                index + 1,
-                result.identifier()
-            ))
-        })
 }
 
 #[cfg(test)]

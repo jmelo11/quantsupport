@@ -1,4 +1,3 @@
-use super::optionlet::{Model, Position};
 use crate::{
     core::{
         collateral::DiscountPolicy,
@@ -8,6 +7,7 @@ use crate::{
         request::Request,
     },
     instruments::rates::capfloor::CapFloorTrade,
+    pricers::rates::optionlet::{Model, Position},
     utils::errors::Result,
 };
 
@@ -17,7 +17,8 @@ use crate::{
 /// determines time to expiry. A coupon day-count override changes only the
 /// accrual fraction used to scale the payoff. Rates, strikes and annualized
 /// Black volatilities are decimals. With historical fixings enabled, past
-/// observations determine fixed but unpaid coupons.
+/// observations determine fixed but unpaid coupons. A published rate
+/// for today overrides the projected rate, even when the publication is zero.
 ///
 /// For future fixings, the pricer resolves `Strike::ATM` to each coupon's forward and
 /// `Strike::Relative(p)` to `forward * (1 + p)` before querying the surface.

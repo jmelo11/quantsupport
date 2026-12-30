@@ -30,7 +30,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Model {
+pub enum Model {
     Black,
     HullWhite { alpha: f64, sigma: f64 },
 }
@@ -49,7 +49,7 @@ impl Model {
 }
 
 /// Keep trade direction and size outside the model-specific unit payoff.
-pub(super) struct Position<'a> {
+pub struct Position<'a> {
     instrument: &'a dyn Discountable,
     identifier: String,
     optionlets: &'a [CapletFloorlet],
@@ -113,15 +113,19 @@ impl Position<'_> {
         )
     }
 
-    fn historical_fixings(&self, ctx: &impl MarketDataProvider) -> Vec<FixingRequest> {
-        if !ctx.anchor_fixings() {
-            return Vec::new();
-        }
+    fn rate_fixings(&self, ctx: &impl MarketDataProvider) -> Vec<FixingRequest> {
         let today = ctx.evaluation_date();
         self.optionlets
             .iter()
-            .filter(|coupon| coupon.fixing_date() < today && coupon.payment_date() >= today)
-            .map(|coupon| FixingRequest::new(coupon.market_index(), coupon.fixing_date()))
+            .filter(|coupon| coupon.payment_date() >= today)
+            .filter_map(|coupon| {
+                FixingRequest::for_rate(
+                    &coupon.market_index(),
+                    coupon.fixing_date(),
+                    today,
+                    ctx.anchor_fixings(),
+                )
+            })
             .collect()
     }
 
@@ -147,13 +151,15 @@ impl Position<'_> {
         model.validate()?;
         let request = self
             .market_data_request(model, policy)
-            .with_fixings_request(self.historical_fixings(ctx));
+            .with_fixings_request(self.rate_fixings(ctx));
         let discount_index = match policy {
             Some(policy) => policy.accept(self.instrument)?,
             None => self.index.clone(),
         };
         let mut market = OptionletMarket {
-            data: ctx.handle_request(&request)?,
+            data: ctx
+                .handle_request(&request)?
+                .with_anchor_fixings(ctx.anchor_fixings()),
             today,
             projection_index: self.index,
             discount_index,
@@ -200,7 +206,7 @@ impl Position<'_> {
 }
 
 /// Curves and fixings for the benchmark and for discounting the coupon payment.
-pub(super) struct OptionletMarket {
+pub struct OptionletMarket {
     data: MarketData,
     today: Date,
     projection_index: MarketIndex,
@@ -238,10 +244,15 @@ impl OptionletMarket {
         coupon: &CapletFloorlet,
         index_rate: RateDefinition,
     ) -> Result<Recorded> {
-        if coupon.fixing_date() < self.today && self.data.anchor_fixings() {
-            return Ok(Recorded::from(
-                self.get_fixing(&self.projection_index, coupon.fixing_date())?,
-            ));
+        if let Some(fixing) = FixingRequest::for_rate(
+            &self.projection_index,
+            coupon.fixing_date(),
+            self.today,
+            self.data.anchor_fixings(),
+        ) {
+            if let Some(rate) = fixing.published_rate(&self.data)? {
+                return Ok(Recorded::constant(rate));
+            }
         }
         // The curve supplies discount factors. The index convention determines
         // how to annualize the implied return over the accrual period.
@@ -267,7 +278,7 @@ impl OptionletMarket {
     fn unit_value(&self, coupon: &CapletFloorlet, model: Model) -> Result<Recorded> {
         let index_rate =
             if matches!(model, Model::HullWhite { .. }) && coupon.fixing_date() > self.today {
-                super::simple_index_definition(&self.projection_index)?
+                simple_index_definition(&self.projection_index)?
             } else {
                 self.projection_index
                     .rate_index_details()?
@@ -337,7 +348,7 @@ impl OptionletMarket {
 }
 
 /// Benchmark fixing or forward, resolved strike and payment conventions for one coupon.
-pub(super) struct OptionletInputs<'a> {
+pub struct OptionletInputs<'a> {
     coupon: &'a CapletFloorlet,
     rate: Recorded,
     strike: f64,
@@ -386,8 +397,23 @@ impl OptionletInputs<'_> {
 }
 
 /// Market and contracts shared by the Black and Hull–White examples.
+/// A bond ratio represents one plus the simple index rate times accrual.
+/// Compound or continuous index quotes do not satisfy that payoff identity.
+pub fn simple_index_definition(
+    index: &crate::indices::marketindex::MarketIndex,
+) -> crate::utils::errors::Result<crate::rates::interestrate::RateDefinition> {
+    use crate::{rates::compounding::Compounding, utils::errors::QSError};
+    let definition = index.rate_index_details()?.rate_definition();
+    if definition.compounding() != Compounding::Simple {
+        return Err(QSError::InvalidValueErr(format!(
+            "Hull-White bond options require a simple interest index, received {index}"
+        )));
+    }
+    Ok(definition)
+}
+
 #[cfg(test)]
-pub(super) mod test_support {
+pub mod test_support {
     use crate::{prelude::*, volatility::volatilityindexing::F64Key};
     use std::{
         cell::RefCell,

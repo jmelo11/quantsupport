@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for NZONIA (New Zealand Overnight Index Average).
     /// Overnight unsecured rate based on the RBNZ Official Cash Rate.

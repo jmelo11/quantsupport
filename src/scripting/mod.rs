@@ -19,7 +19,7 @@ This attribution and license notice must be preserved at the top of this file.
 //!
 //! Scripts are parsed into an event stream, indexed into the library's
 //! market-data request types, and evaluated against paths produced by the
-//! existing [`MarketModel`](crate::xva::visitors::marketmodel::MarketModel)
+//! existing [`MarketModel`](crate::simulations::MarketModel)
 //! abstraction.
 
 // The parser and AST intentionally favor explicit match arms and stateful

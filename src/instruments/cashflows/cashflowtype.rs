@@ -2,7 +2,7 @@ use crate::{
     ad::{scalar::Scalar, Recorded},
     indices::marketindex::MarketIndex,
     instruments::cashflows::{
-        cashflow::SimpleCashflow, fixedratecoupon::FixedRateCoupon,
+        cashflow::SimpleCashflow, coupons::LinearCoupon, fixedratecoupon::FixedRateCoupon,
         floatingratecoupon::FloatingRateCoupon, optionembeddedcashflow::OptionEmbeddedCashflow,
         optionembeddedcoupon::OptionEmbeddedCoupon, payoffops::PayoffOps,
     },
@@ -34,6 +34,19 @@ pub enum CashflowType<T: Scalar> {
 }
 
 impl<T: Scalar> CashflowType<T> {
+    /// Borrow the native fixed or floating coupon for rate and accrual calculations.
+    ///
+    /// Principal exchanges, fees and option payoffs have different economics
+    /// and return `None`. Borrowing keeps the original dates and fixings intact.
+    #[must_use]
+    pub fn linear_coupon(&self) -> Option<&dyn LinearCoupon<T>> {
+        match self {
+            Self::FixedRateCoupon(coupon) => Some(coupon),
+            Self::FloatingRateCoupon(coupon) => Some(coupon),
+            _ => None,
+        }
+    }
+
     /// Creates a fixed coupon template for a schedule-generating builder.
     ///
     /// The annual decimal rate accrues as simple interest on the contractual
@@ -102,20 +115,17 @@ impl<T: Scalar> CashflowType<T> {
     /// # Errors
     /// Rejects non-coupon variants, non-finite rates, and invalid payoff bounds.
     pub fn validate_coupon(&self) -> Result<()> {
-        let rate = match self {
-            Self::FixedRateCoupon(coupon) => coupon.rate().rate().value(),
-            Self::FloatingRateCoupon(coupon) => coupon.spread().value(),
-            Self::OptionEmbeddedCoupon(coupon) => {
-                validate_coupon_payoff(coupon.payoff_ops())?;
-                coupon.spread().value()
-            }
-            _ => {
-                return Err(QSError::InvalidValueErr(
-                    "Coupon schedules require coupon cashflows".into(),
-                ))
-            }
+        let rate_or_spread = if let Some(coupon) = self.linear_coupon() {
+            coupon.fixed_rate_or_spread()
+        } else if let Self::OptionEmbeddedCoupon(coupon) = self {
+            validate_coupon_payoff(coupon.payoff_ops())?;
+            coupon.spread()
+        } else {
+            return Err(QSError::InvalidValueErr(
+                "Coupon schedules require coupon cashflows".into(),
+            ));
         };
-        if !rate.is_finite() {
+        if !rate_or_spread.value().is_finite() {
             return Err(QSError::InvalidValueErr(
                 "Coupon rates and spreads must be finite".into(),
             ));

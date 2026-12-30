@@ -1,10 +1,11 @@
-//! Aggregate completed, numeric trade results without retaining an AD graph.
+//! Signed portfolios and aggregation of completed numerical valuations.
 
 use crate::{
     core::{
         cashflowaggregation::{CashflowAggregator, GrossCashflowAggregator},
         evaluationresults::{CashflowKind, CashflowsTable, EvaluationResults, SensitivityMap},
         instrument::Instrument,
+        makeportfolioaccumulator::MakePortfolioAccumulator,
         request::Request,
     },
     currencies::currency::Currency,
@@ -12,14 +13,72 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
-/// Ordered trade collection. Repeated entries represent repeated positions.
+/// A shared native transaction in a mixed [`Portfolio`].
 ///
-/// Valuation belongs to [`PortfolioPricer`](crate::pricers::portfoliopricer::PortfolioPricer).
-pub struct Portfolio<T> {
+/// This is an ownership handle to the original Rust trade. The underlying
+/// type is preserved for [`Evaluator`](crate::core::evaluator::Evaluator)
+/// dispatch and typed access with `downcast_ref`. Cloning the handle shares
+/// the same contract, including its payment schedule and historical fixings.
+pub type AnyTrade = Arc<dyn Any + Send + Sync>;
+
+/// An ordered book of contracts with a common business identifier.
+///
+/// Repeated entries represent repeated positions. Use [`Self::new`] for
+/// signed business or [`Self::empty`] for a book that will receive future
+/// trades. Use [`Portfolio::mixed`] and [`Portfolio::add_trade`] when
+/// several instruments belong to the same portfolio.
+/// [`PortfolioPricer`](crate::pricers::portfoliopricer::PortfolioPricer)
+/// values the book.
+#[derive(Clone)]
+pub struct Portfolio<T = AnyTrade> {
     identifier: String,
     trades: Vec<T>,
+}
+
+impl Portfolio<AnyTrade> {
+    /// Start a mixed book of native trades with a common business identifier.
+    ///
+    /// For example, use the same lending desk for receiving loans and paying
+    /// term deposits. The portfolio preserves the order of both products.
+    /// Each consumer determines which products it can price or project.
+    ///
+    /// # Errors
+    /// Rejects a blank identifier.
+    pub fn mixed(identifier: String) -> Result<Self> {
+        Self::empty(identifier)
+    }
+}
+
+impl<T: Send + Sync + 'static> Portfolio<T> {
+    /// Share the original transactions for type-based pricing and projection.
+    ///
+    /// Use this to add a second product to a previously homogeneous book.
+    /// Passing an existing mixed portfolio through this method preserves the
+    /// native type and the identity of every shared contract.
+    #[must_use]
+    pub fn into_mixed(self) -> Portfolio<AnyTrade> {
+        let trades = self
+            .trades
+            .into_iter()
+            .map(|trade| -> AnyTrade {
+                if let Some(shared_trade) = (&trade as &dyn Any).downcast_ref::<AnyTrade>() {
+                    Arc::clone(shared_trade)
+                } else {
+                    Arc::new(trade)
+                }
+            })
+            .collect();
+        Portfolio {
+            identifier: self.identifier,
+            trades,
+        }
+    }
 }
 
 impl<T> Portfolio<T> {
@@ -41,10 +100,96 @@ impl<T> Portfolio<T> {
         Ok(Self { identifier, trades })
     }
 
+    /// Start a named portfolio before any business has been signed.
+    ///
+    /// # Errors
+    /// Rejects a blank identifier.
+    pub fn empty(identifier: String) -> Result<Self> {
+        if identifier.trim().is_empty() {
+            return Err(QSError::InvalidValueErr(
+                "A portfolio requires an identifier".into(),
+            ));
+        }
+        Ok(Self {
+            identifier,
+            trades: Vec::new(),
+        })
+    }
+
+    /// Append a transaction, preserving trade order and multiplicity.
+    ///
+    /// For a typed book, pass the signed trade directly. For a mixed book,
+    /// use `book.add_trade(Arc::new(trade))` to share the native contract.
+    /// Two entries in the same instrument count as two separate positions.
+    pub fn add_trade(&mut self, trade: T) {
+        self.trades.push(trade);
+    }
+
+    /// Value a book in entry order with a supplied per-trade pricing function.
+    ///
+    /// Typed portfolio pricers and the mixed-book evaluator use the same
+    /// accumulation rules. The pricing function receives only supported,
+    /// distinct requests. A missing measure on one member is absent from
+    /// the aggregate. Repeated positions contribute once per entry.
+    ///
+    /// # Errors
+    /// Propagates invalid requests, pricing failures and incompatible member
+    /// results. Member errors identify the one-based position in this portfolio.
+    pub fn evaluate_members(
+        &self,
+        evaluation_date: Date,
+        requests: &[Request],
+        cashflow_aggregator: impl CashflowAggregator,
+        mut price_trade: impl FnMut(&T, &[Request]) -> Result<EvaluationResults>,
+    ) -> Result<EvaluationResults> {
+        let mut accumulator = MakePortfolioAccumulator::default()
+            .with_requests(requests)
+            .with_cashflow_aggregator(cashflow_aggregator)
+            .build()?;
+        let member_requests = accumulator.requests().to_vec();
+        if member_requests.is_empty() {
+            return Ok(EvaluationResults::new(
+                evaluation_date,
+                self.identifier.clone(),
+            ));
+        }
+        for (position, trade) in self.trades.iter().enumerate() {
+            let member_result = price_trade(trade, &member_requests).map_err(|error| {
+                error.context(format!("pricing portfolio member {}", position + 1))
+            })?;
+            accumulator
+                .accumulate_trade_result(&member_result)
+                .map_err(|error| {
+                    error.context(format!(
+                        "aggregating portfolio member {} ({})",
+                        position + 1,
+                        member_result.identifier()
+                    ))
+                })?;
+        }
+        accumulator.into_evaluation_results(self.identifier.clone())
+    }
+
+    /// Update positions without changing the membership or order of the portfolio.
+    pub fn trades_mut(&mut self) -> &mut [T] {
+        &mut self.trades
+    }
+
+    /// Keep the positions selected by `keep` in their original order.
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.trades.retain(keep);
+    }
+
     /// Returns the caller-supplied portfolio identifier.
     #[must_use]
     pub fn identifier(&self) -> &str {
         &self.identifier
+    }
+
+    /// Transfer the collection without cloning the underlying contracts.
+    #[must_use]
+    pub fn into_parts(self) -> (String, Vec<T>) {
+        (self.identifier, self.trades)
     }
 
     /// Returns the original trade list.
@@ -122,7 +267,7 @@ struct CashflowSums {
 
 /// Incrementally combines numeric results using an injected cashflow strategy.
 ///
-/// Use [`MakePortfolioAccumulator`](crate::core::makeportfolioaccumulator::MakePortfolioAccumulator) for stepwise construction.
+/// Use [`MakePortfolioAccumulator`] for stepwise construction.
 pub struct PortfolioAccumulator<A = GrossCashflowAggregator> {
     requests: Vec<Request>,
     unavailable: HashSet<Request>,

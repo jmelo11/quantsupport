@@ -282,10 +282,10 @@ where
             for cashflow in leg.cashflows() {
                 match cashflow {
                     CashflowType::FixedRateCoupon(coupon) => {
-                        report_fixed_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
+                        report_linear_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
                     }
                     CashflowType::FloatingRateCoupon(coupon) => {
-                        report_floating_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
+                        report_linear_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
                     }
                     CashflowType::OptionEmbeddedCoupon(coupon) => {
                         report_option_coupon(&mut cashflows_table, leg_index, leg, coupon)?;
@@ -322,97 +322,52 @@ where
     }
 }
 
-fn report_fixed_coupon(
-    cashflows_table: &mut CashflowsTable,
+/// Store signed numeric terms for reporting. The contractual coupon itself
+/// keeps its original notional and market observations.
+fn report_linear_coupon(
+    cashflows: &mut CashflowsTable,
     leg_index: usize,
     leg: &Leg<Recorded>,
-    coupon: &crate::instruments::cashflows::fixedratecoupon::FixedRateCoupon<Recorded>,
+    coupon: &dyn LinearCoupon<Recorded>,
 ) -> Result<()> {
-    let currency = leg.currency();
-    let side = leg.side().sign();
-
-    let amount = coupon.amount()?.value() * side;
-    let payment_date = coupon.payment_date();
-    let accrual_start = coupon.accrual_start_date();
-    let accrual_end = coupon.accrual_end_date();
-    let accrual_period = coupon
-        .rate()
-        .day_counter()
-        .year_fraction(accrual_start, accrual_end);
-
-    cashflows_table.add_cashflow(
-        payment_date,
-        CashflowKind::FixedRateCoupon,
-        amount,
-        None,
-        accrual_period,
-        currency,
+    let payment_sign = leg.side().sign();
+    let details = CouponDetails::new(
+        coupon.accrual_start_date(),
+        coupon.accrual_end_date(),
+        coupon.notional() * payment_sign,
+        coupon.day_counter(),
+    );
+    let agreed_rate = coupon.fixed_rate_or_spread().value();
+    let (cashflow_kind, details) = match coupon.index_reset() {
+        None => (
+            CashflowKind::FixedRateCoupon,
+            details.with_fixed_rate(agreed_rate),
+        ),
+        Some((index, fixing_date)) => (
+            CashflowKind::FloatingRateCoupon,
+            details
+                .with_floating_rate(leg.forward_index().unwrap_or(index).clone(), agreed_rate)
+                .with_fixing_date(
+                    coupon
+                        .overnight_conventions()
+                        .is_none()
+                        .then_some(fixing_date),
+                )
+                .with_overnight_conventions(coupon.overnight_conventions().cloned()),
+        ),
+    };
+    cashflows.add_cashflow(
+        coupon.payment_date(),
+        cashflow_kind,
+        coupon.amount()?.value() * payment_sign,
+        coupon.index_fixing().map(|fixing| fixing.value()),
+        coupon.accrual_year_fraction(),
+        leg.currency(),
         None,
         None,
         leg_index,
     );
-    cashflows_table.set_last_coupon_details(
-        CouponDetails::new(
-            accrual_start,
-            accrual_end,
-            coupon.notional() * side,
-            coupon.rate().day_counter(),
-        )
-        .with_fixed_rate(coupon.rate().rate().value()),
-    );
-    Ok(())
-}
-
-fn report_floating_coupon(
-    cashflows_table: &mut CashflowsTable,
-    leg_index: usize,
-    leg: &Leg<Recorded>,
-    coupon: &crate::instruments::cashflows::floatingratecoupon::FloatingRateCoupon<Recorded>,
-) -> Result<()> {
-    let currency = leg.currency();
-    let side = leg.side().sign();
-
-    let amount = coupon.amount()?.value() * side;
-    let payment_date = coupon.payment_date();
-    let accrual_start = coupon.accrual_start_date();
-    let accrual_end = coupon.accrual_end_date();
-    let accrual_period = coupon
-        .day_counter()
-        .year_fraction(accrual_start, accrual_end);
-    let fixing = coupon.fixing().map(|f| f.value());
-
-    cashflows_table.add_cashflow(
-        payment_date,
-        CashflowKind::FloatingRateCoupon,
-        amount,
-        fixing,
-        accrual_period,
-        currency,
-        None,
-        None,
-        leg_index,
-    );
-    cashflows_table.set_last_coupon_details(
-        CouponDetails::new(
-            accrual_start,
-            accrual_end,
-            coupon.notional() * side,
-            coupon.day_counter(),
-        )
-        .with_floating_rate(
-            leg.forward_index()
-                .unwrap_or_else(|| coupon.market_index())
-                .clone(),
-            coupon.spread().value(),
-        )
-        .with_fixing_date(
-            coupon
-                .overnight_conventions()
-                .is_none()
-                .then(|| coupon.fixing_date()),
-        )
-        .with_overnight_conventions(coupon.overnight_conventions().cloned()),
-    );
+    cashflows.set_last_coupon_details(details);
     Ok(())
 }
 

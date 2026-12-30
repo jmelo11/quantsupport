@@ -192,6 +192,47 @@ pub enum ModelConfiguration {
     },
 }
 
+impl ModelConfiguration {
+    /// Whether this configuration supplies interest-rate dynamics for a curve.
+    #[must_use]
+    pub const fn is_rate_model(&self) -> bool {
+        matches!(self, Self::HullWhite { .. } | Self::LGM { .. })
+    }
+
+    /// The option market and basket needed to infer volatility, if any.
+    /// Fixed parameters require no surface or cube. Both scenario rebuilding
+    /// and dated projection use this selection.
+    #[must_use]
+    pub const fn calibration(&self) -> Option<&ModelCalibrationConfiguration> {
+        match self {
+            Self::HullWhite {
+                parameter_source: ParameterSource::Calibrated(config),
+                ..
+            }
+            | Self::LGM {
+                parameter_source: ParameterSource::Calibrated(config),
+                ..
+            }
+            | Self::BrownianMotion {
+                parameter_source: ParameterSource::Calibrated(config),
+                ..
+            } => Some(config),
+            Self::HullWhite {
+                parameter_source: ParameterSource::Fixed(_),
+                ..
+            }
+            | Self::LGM {
+                parameter_source: ParameterSource::Fixed(_),
+                ..
+            }
+            | Self::BrownianMotion {
+                parameter_source: ParameterSource::Fixed(_),
+                ..
+            } => None,
+        }
+    }
+}
+
 /// Uses 1000 simulation paths when configuration omits the path count.
 const fn default_n_paths() -> usize {
     1000

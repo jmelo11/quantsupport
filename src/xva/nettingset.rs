@@ -127,7 +127,7 @@ mod tests {
             aggregator::{CVAAggregator, XVAAggregator},
             claimevaluationstrategy::ClaimEvaluationStrategy,
             engine::{LGMModelConfig, XVAEngine, XVAEngineConfig},
-            visitors::exposureevaluator::ExposureResult,
+            visitors::exposureevaluator::{ExposureResult, XVAValue},
         },
     };
 
@@ -195,7 +195,7 @@ mod tests {
         result
             .xva_values()
             .and_then(|values| values.iter().find(|value| value.measure() == "CVA"))
-            .map(|value| value.value())
+            .map(XVAValue::value)
             .ok_or_else(|| QSError::NotFoundErr("CVA test result".into()))
     }
 

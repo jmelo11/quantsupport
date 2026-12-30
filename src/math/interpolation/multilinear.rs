@@ -9,6 +9,7 @@ pub struct PreparedGrid<Key, const N: usize> {
 
 impl<Key, const N: usize> PreparedGrid<Key, N> {
     /// Validates and sorts the grid once, retaining distinct inner axes per slice.
+    #[must_use]
     pub fn new(mut nodes: Vec<([f64; N], Key)>) -> Option<Self> {
         if nodes.is_empty() {
             return None;

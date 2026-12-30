@@ -17,8 +17,6 @@ use crate::{
     },
 };
 
-use super::macros::rate_index;
-
 rate_index! {
     /// Details for SONIA (Sterling Overnight Index Average).
     /// Overnight unsecured rate administered by the Bank of England.

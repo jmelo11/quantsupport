@@ -1,11 +1,12 @@
-//! Prepared LGM path arithmetic with external, reproducible Brownian increments.
+//! Optional path arithmetic with external, reproducible Brownian increments.
 
 use crate::{
     ad::{operation::Operation, scalar::Scalar},
-    models::lgm::lgmmarketmodel::sobol_path_normal,
+    math::random::sobol_path_normal,
     utils::errors::{QSError, Result},
-    xva::visitors::marketmodel::{PathScenario, SimulationResponse},
 };
+
+use super::{PathScenario, SimulationResponse};
 
 /// Operation indices supplying one simulated market-response slot.
 #[derive(Clone, Default)]
@@ -63,11 +64,14 @@ enum Instruction {
     Arithmetic(Operation),
 }
 
-/// A numerical path program with setup-time coefficients and external Sobol draws.
+/// A reusable set of calculations mapping model parameters and random draws to market observations.
 ///
-/// The plan contains no borrowed model and can be replayed using ordinary or
-/// recorded scalars. Numerical coefficients retain setup/calibration dependencies
-/// until the caller explicitly linearizes them into published risk coordinates.
+/// Replaying a path with the same innovations holds market shocks fixed
+/// when comparing a rate bump or differentiating a forecast. [`PathResponseLayout`]
+/// maps the computed values back to the requested discounts, fixings or
+/// other responses. The coefficients keep their calibration dependencies
+/// until explicitly expressed in the desired risk coordinates. The plan
+/// can use ordinary or recorded scalars without borrowing the model.
 #[derive(Clone)]
 pub struct MarketPathPlan<T: Scalar> {
     parameters: Vec<T>,
@@ -160,7 +164,7 @@ impl<T: Scalar> MarketPathPlan<T> {
             seed: self.seed,
         }
     }
-    /// Generates exactly the current LGM model's date-major correlated Brownian increments.
+    /// Generates the model's date-major correlated Brownian increments.
     ///
     /// # Errors
     /// Rejects mismatched buffers or invalid correlation layouts.
@@ -190,6 +194,18 @@ impl<T: Scalar> MarketPathPlan<T> {
         }
         Ok(())
     }
+    /// Generates a path using this plan's coefficients and random sequence.
+    ///
+    /// # Errors
+    /// Propagates invalid draw layouts and unsupported instructions.
+    pub fn generate_path(&self, index: usize) -> Result<PathScenario<T>> {
+        let mut draws = vec![0.0; self.draw_count()];
+        let mut scratch = vec![0.0; self.factor_count()];
+        self.fill_draws(index, &mut draws, &mut scratch)?;
+        let increments: Vec<_> = draws.into_iter().map(T::scalar).collect();
+        self.replay(self.parameters(), &increments)
+    }
+
     /// Replays the prepared path arithmetic with supplied coefficients and external draws.
     ///
     /// # Errors
