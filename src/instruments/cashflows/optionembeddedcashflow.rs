@@ -5,7 +5,7 @@ use crate::{
 };
 
 /// A cashflow with an embedded option payoff (e.g. cap/floor).
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct OptionEmbeddedCashflow<T: Scalar> {
     payoff_ops: PayoffOps,
     market_index: MarketIndex,

@@ -15,10 +15,10 @@ use crate::{
 
 /// A [`Swap`] represents a vanilla fixed-float interest rate swap with two legs:
 /// a fixed-rate leg and a floating-rate leg.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Swap<T: Scalar> {
     identifier: String,
-    legs: Vec<Leg<T>>,
+    legs: [Leg<T>; 2],
     forward_index: MarketIndex,
     currency: Currency,
 }
@@ -31,7 +31,7 @@ where
     ///
     /// `legs[0]` is the fixed leg; `legs[1]` is the floating leg.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         identifier: String,
         fixed_leg: Leg<T>,
         floating_leg: Leg<T>,
@@ -40,7 +40,7 @@ where
     ) -> Self {
         Self {
             identifier,
-            legs: vec![fixed_leg, floating_leg],
+            legs: [fixed_leg, floating_leg],
             forward_index,
             currency,
         }
@@ -48,13 +48,13 @@ where
 
     /// Returns a reference to the fixed leg (leg 0).
     #[must_use]
-    pub fn fixed_leg(&self) -> &Leg<T> {
+    pub const fn fixed_leg(&self) -> &Leg<T> {
         &self.legs[0]
     }
 
     /// Returns a reference to the floating leg (leg 1).
     #[must_use]
-    pub fn floating_leg(&self) -> &Leg<T> {
+    pub const fn floating_leg(&self) -> &Leg<T> {
         &self.legs[1]
     }
 
@@ -90,7 +90,7 @@ where
 }
 
 /// Represents a trade of an interest rate swap.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SwapTrade<T: Scalar> {
     instrument: Swap<T>,
     trade_date: Date,
@@ -146,28 +146,26 @@ where
     }
 }
 
-#[allow(clippy::expect_used)]
 impl From<Swap<f64>> for Swap<Recorded> {
     fn from(value: Swap<f64>) -> Self {
-        let mut legs = value.legs.into_iter();
+        let [fixed_leg, floating_leg] = value.legs;
         Self::new(
             value.identifier,
-            legs.next().expect("fixed leg must exist").into(),
-            legs.next().expect("floating leg must exist").into(),
+            fixed_leg.into(),
+            floating_leg.into(),
             value.forward_index,
             value.currency,
         )
     }
 }
 
-#[allow(clippy::expect_used)]
 impl From<Swap<Recorded>> for Swap<f64> {
     fn from(value: Swap<Recorded>) -> Self {
-        let mut legs = value.legs.into_iter();
+        let [fixed_leg, floating_leg] = value.legs;
         Self::new(
             value.identifier,
-            legs.next().expect("fixed leg must exist").into(),
-            legs.next().expect("floating leg must exist").into(),
+            fixed_leg.into(),
+            floating_leg.into(),
             value.forward_index,
             value.currency,
         )
@@ -214,8 +212,7 @@ impl SwapTrade<f64> {
 mod tests {
     use crate::prelude::*;
 
-    #[test]
-    fn borrowed_swap_legs_keep_each_claim_in_contract_order() -> Result<()> {
+    fn swap_trade() -> Result<SwapTrade<f64>> {
         let start = Date::new(2026, 1, 15);
         let swap = MakeSwap::<f64>::default()
             .with_identifier("USD_IRS_30Y".into())
@@ -234,7 +231,40 @@ mod tests {
             .with_fixed_leg_frequency(Frequency::Quarterly)
             .with_floating_leg_frequency(Frequency::Semiannual)
             .build()?;
-        let trade = SwapTrade::new(swap, start, 10_000_000.0, Side::LongReceive);
+        Ok(SwapTrade::new(swap, start, 10_000_000.0, Side::LongReceive))
+    }
+
+    #[test]
+    fn portable_swap_retains_resolved_fixings_and_requires_both_legs() -> crate::TestResult {
+        let trade = swap_trade()?;
+        let first_coupon = trade
+            .instrument()
+            .floating_leg()
+            .cashflows()
+            .iter()
+            .find_map(|flow| {
+                if let CashflowType::FloatingRateCoupon(coupon) = flow {
+                    Some(coupon)
+                } else {
+                    None
+                }
+            })
+            .ok_or("Missing floating swap coupon")?;
+        first_coupon.set_fixing(0.028);
+        let mut saved = serde_json::to_value(&trade)?;
+        let restored: SwapTrade<f64> = serde_json::from_value(saved.clone())?;
+        assert!(restored.instrument().floating_leg().cashflows().iter().any(|flow|
+            matches!(flow, CashflowType::FloatingRateCoupon(coupon) if coupon.fixing() == Some(0.028))
+        ));
+        assert_eq!(serde_json::to_value(restored)?, saved);
+        saved["instrument"]["legs"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<SwapTrade<f64>>(saved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_swap_legs_keep_each_claim_in_contract_order() -> Result<()> {
+        let trade = swap_trade()?;
         let actual = trade.into_contingent_claims()?;
         let mut expected = Vec::new();
         for leg in trade.legs() {

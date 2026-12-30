@@ -19,7 +19,7 @@ use crate::{
 /// A directly supplied payoff therefore bounds the fixing before spread is
 /// added. The `floating_cashflow` factory instead adjusts its payoff so its
 /// requested bounds apply to the all-in coupon rate.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct OptionEmbeddedCoupon<T: Scalar> {
     notional: f64,
     fixing: Option<T>,

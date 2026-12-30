@@ -1,7 +1,7 @@
 use crate::{core::instrument::Instrument, time::date::Date};
 
 /// Direction of a position or cashflow leg.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Side {
     /// Short position or paying leg.
     ShortPay,

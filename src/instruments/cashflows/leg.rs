@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// A [`Leg`] represents a sequence of cashflows associated to a particular instrument.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Leg<T: Scalar> {
     /// identifier for the leg, used for referencing in pricers and other components
     id: usize,

@@ -20,7 +20,7 @@ where
 }
 
 /// A [`SimpleCashflow`] is the most basic representation of a payable cashflow.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SimpleCashflow<T = f64>
 where
     T: Scalar,

@@ -15,7 +15,7 @@ use crate::{
 
 /// A [`FixedRateDeposit`] represents a fixed-rate cash deposit with a single payment at
 /// the end (capital plus interest).
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FixedRateDeposit<T: Scalar> {
     identifier: String,
     units: f64,
@@ -119,7 +119,7 @@ where
 }
 
 /// Represents a trade of a deposit instrument.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FixedRateDepositTrade<T: Scalar> {
     instrument: FixedRateDeposit<T>,
     trade_date: Date,

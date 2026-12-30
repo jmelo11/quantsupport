@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Request for a forward rate between two dates for a given market index.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ForwardRateRequest {
     market_index: MarketIndex,
     fixing_date: Date,

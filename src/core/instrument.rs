@@ -1,5 +1,5 @@
 /// [`AssetClass`] represents the different asset classes that an instrument can be part of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AssetClass {
     /// Fixed income products (bonds, deposits and other cash-associated products).
     FixedIncome,

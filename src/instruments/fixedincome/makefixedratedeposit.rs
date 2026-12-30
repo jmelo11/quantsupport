@@ -48,7 +48,7 @@ use std::marker::PhantomData;
 ///
 /// assert_eq!(deposit.identifier(), "DEPO-3M");
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MakeFixedRateDeposit<T: Scalar> {
     start_tenor: Option<Period>,
     maturity_tenor: Option<Period>,
@@ -62,6 +62,7 @@ pub struct MakeFixedRateDeposit<T: Scalar> {
     discount_index: Option<MarketIndex>,
     currency: Option<Currency>,
     side: Option<Side>,
+    #[serde(skip)]
     _marker: PhantomData<T>,
 }
 
@@ -73,6 +74,18 @@ where
     #[must_use]
     pub const fn currency(&self) -> Option<Currency> {
         self.currency
+    }
+
+    /// Relative interval from the valuation date to the contractual start, if specified.
+    #[must_use]
+    pub const fn start_tenor(&self) -> Option<Period> {
+        self.start_tenor
+    }
+
+    /// Relative interval from the contractual start to maturity, if specified.
+    #[must_use]
+    pub const fn maturity_tenor(&self) -> Option<Period> {
+        self.maturity_tenor
     }
 
     /// Absolute start date, available after resolving a relative start tenor.
@@ -312,6 +325,32 @@ mod tests {
         core::makeinstrument::test_support::{assert_legs, empty_market, p, reference},
         prelude::*,
     };
+
+    #[test]
+    fn portable_deposit_preserves_tenors_and_signed_notional() -> crate::TestResult {
+        let maker = MakeFixedRateDeposit::<f64>::default()
+            .with_identifier("Deposit".into())
+            .with_start_tenor(p("1M")?)
+            .with_maturity_tenor(p("3M")?)
+            .with_rate(0.02)
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual360,
+                Compounding::Simple,
+                Frequency::Annual,
+            ))
+            .with_currency(Currency::EUR)
+            .with_notional(500.0);
+        let copy: MakeFixedRateDeposit<f64> =
+            serde_json::from_value(serde_json::to_value(&maker)?)?;
+        assert_eq!(copy.start_tenor(), maker.start_tenor());
+        assert_eq!(copy.maturity_tenor(), maker.maturity_tenor());
+        let deposit = copy.resolve_dates(reference())?.build()?;
+        let trade = FixedRateDepositTrade::new(deposit, reference(), 750.0, Side::ShortPay);
+        let saved = serde_json::to_value(trade)?;
+        let restored: FixedRateDepositTrade<f64> = serde_json::from_value(saved.clone())?;
+        assert_eq!(serde_json::to_value(restored)?, saved);
+        Ok(())
+    }
 
     #[test]
     fn deposit_resolves_relative_start_and_maturity() -> Result<()> {

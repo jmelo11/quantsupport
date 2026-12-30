@@ -59,7 +59,8 @@ use crate::{
 /// Coupon templates and custom prepayment models use the same scalar type `T`.
 /// Coupon templates are positional, as for the stepped-coupon bond: the final
 /// entry repeats through maturity. Floating-index changes start new reset grids.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MakeLoan<T: Scalar = f64> {
     start_tenor: Option<Period>,
     maturity_tenor: Option<Period>,
@@ -87,7 +88,22 @@ pub struct MakeLoan<T: Scalar = f64> {
     index_tenor: Option<Period>,
     calendar: Option<Calendar>,
     business_day_convention: Option<BusinessDayConvention>,
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "reject_custom_prepayment"
+    )]
     prepayment_function: Option<Arc<dyn PrepaymentModel<T>>>,
+}
+
+// Only invoked when a callback has replaced the portable prepayment assumption.
+fn reject_custom_prepayment<T, S: serde::Serializer>(
+    _: &T,
+    _: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(
+        "A custom prepayment function cannot be serialized",
+    ))
 }
 
 impl<T: Scalar> MakeLoan<T> {
@@ -97,10 +113,28 @@ impl<T: Scalar> MakeLoan<T> {
         self.currency
     }
 
+    /// Relative interval from the valuation date to the contractual start, if specified.
+    #[must_use]
+    pub const fn start_tenor(&self) -> Option<Period> {
+        self.start_tenor
+    }
+
+    /// Relative interval from the contractual start to maturity, if specified.
+    #[must_use]
+    pub const fn maturity_tenor(&self) -> Option<Period> {
+        self.maturity_tenor
+    }
+
     /// Absolute start date, available after resolving a relative start tenor.
     #[must_use]
     pub const fn start_date(&self) -> Option<Date> {
         self.start_date
+    }
+
+    /// Absolute maturity, available after resolving a relative maturity tenor.
+    #[must_use]
+    pub const fn maturity_date(&self) -> Option<Date> {
+        self.maturity_date
     }
 
     /// Sets start date as a tenor from the context evaluation date.
@@ -408,7 +442,8 @@ impl<T: Scalar> MakeLoan<T> {
 
     /// Attaches an arbitrary conditional prepayment function for the pricer.
     ///
-    /// Overrides the portable configuration and is omitted from serialization.
+    /// Overrides the portable configuration. Makers carrying a custom function
+    /// cannot be serialized because the callback cannot be reconstructed.
     /// The model's state and returned probability use the builder's scalar type `T`.
     /// The function must return a finite interval probability in [0, 1]. A custom
     /// model needing a refinancing observation must implement
@@ -1292,6 +1327,62 @@ mod tests {
             .with_notional(100_000.0)
             .with_currency(Currency::EUR)
             .with_coupons(vec![CashflowType::fixed(0.06, DayCounter::Actual365)])
+    }
+
+    #[test]
+    fn portable_loan_preserves_contractual_payments_and_early_fixings() -> crate::TestResult {
+        let start = Date::new(2026, 1, 15);
+        let maker = default_loan_builder()
+            .with_start_tenor(Period::new(0, TimeUnit::Days))
+            .with_maturity_tenor(Period::new(2, TimeUnit::Years))
+            .with_coupons(vec![
+                CashflowType::fixed(0.035, DayCounter::Actual365),
+                CashflowType::floating(MarketIndex::EURIBOR12m, 0.012, None, None)?,
+            ])
+            .with_fixing_lag_business_days(20)
+            .with_coupon_reset_frequency(Frequency::Annual)
+            .with_prepayment_configuration(PrepaymentModelConfiguration::constant_cpr(0.04)?)
+            .with_initial_amortization_rate(0.035);
+        let copy: MakeLoan = serde_json::from_value(serde_json::to_value(&maker)?)?;
+        assert_eq!(copy.start_tenor(), maker.start_tenor());
+        assert_eq!(copy.maturity_tenor(), maker.maturity_tenor());
+        assert_eq!(copy.maturity_date(), None);
+        let resolved = copy.resolve_dates(start)?;
+        let loan = resolved.build()?;
+        let observations = loan.coupon_rate_observations().to_vec();
+        let first = observations[1].as_ref().ok_or("Missing annual reset")?;
+        assert!(Some(first.fixing_date()) < first.start_date());
+        assert_eq!(observations[1], observations[2]);
+        let trade = LoanTrade::new(loan, start, Side::ShortPay);
+        let encoded = serde_json::to_value(&trade)?;
+        let restored: LoanTrade = serde_json::from_value(encoded.clone())?;
+        assert_eq!(
+            restored.instrument().coupon_rate_observations(),
+            observations
+        );
+        assert_eq!(
+            restored.instrument().initial_amortization_rate(),
+            Some(0.035)
+        );
+        assert_eq!(restored.side(), Side::ShortPay);
+        assert_eq!(serde_json::to_value(restored)?, encoded);
+
+        let mut invalid = encoded;
+        invalid["instrument"]["observations"][1] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<LoanTrade>(invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn portable_loan_rejects_nonportable_callbacks_and_invalid_cpr() -> crate::TestResult {
+        let maker = default_loan_builder()
+            .with_custom_prepayment_model(|_: &PrepaymentModelState<f64>| Ok(0.01));
+        assert!(serde_json::to_value(&maker).is_err());
+        assert!(serde_json::to_value(maker.build()?).is_err());
+        let mut invalid = serde_json::to_value(default_loan_builder().build()?)?;
+        invalid["prepayment"] = serde_json::json!({"Cpr": 1.1});
+        assert!(serde_json::from_value::<Loan>(invalid).is_err());
+        Ok(())
     }
 
     #[test]

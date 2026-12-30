@@ -410,6 +410,38 @@ mod tests {
     };
 
     #[test]
+    fn portable_bond_preserves_settlement_and_spread_conventions() -> crate::TestResult {
+        let bond = MakeFixedRateBond::<f64>::default()
+            .with_identifier("Sovereign".into())
+            .with_start_date(reference())
+            .with_maturity_date(reference() + p("5Y")?)
+            .with_rate(0.04)
+            .with_notional(100_000.0)
+            .with_currency(Currency::EUR)
+            .with_discount_index(MarketIndex::ESTR)
+            .with_rate_definition(RateDefinition::new(
+                DayCounter::Actual365,
+                Compounding::Simple,
+                Frequency::Annual,
+            ))
+            .with_payment_frequency(Frequency::Semiannual)
+            .build()?;
+        let position = FixedRateBondTrade::new(
+            bond,
+            reference(),
+            100_000.0,
+            Side::LongReceive,
+            BondPricingAnchor::ZSpread(0.002),
+        )
+        .with_spread_day_counter(DayCounter::Actual360)
+        .with_settlement_date(reference() + 2);
+        let saved = serde_json::to_value(position)?;
+        let restored: FixedRateBondTrade<f64> = serde_json::from_value(saved.clone())?;
+        assert_eq!(serde_json::to_value(restored)?, saved);
+        Ok(())
+    }
+
+    #[test]
     fn bond_resolves_relative_start_maturity_and_first_coupon() -> Result<()> {
         let market = empty_market(reference());
         let ctx = &market;

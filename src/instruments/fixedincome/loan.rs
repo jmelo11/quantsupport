@@ -17,11 +17,15 @@ use crate::{
         fixedincome::loanrepaymentstructure::LoanRepaymentStructure,
     },
     math::compensatedsum::CompensatedSum,
-    models::prepaymentmodel::PrepaymentModel,
+    models::{
+        prepaymentmodel::PrepaymentModel,
+        prepaymentmodelconfiguration::PrepaymentModelConfiguration,
+    },
     time::date::Date,
     utils::errors::{QSError, Result},
 };
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::Arc;
 
 /// A generic loan contract assembled from the library's existing cashflows.
@@ -31,17 +35,69 @@ use std::sync::Arc;
 /// is a separate function evaluated by the pricer; it never modifies this leg.
 /// Both the leg and the prepayment model use the scalar type `T`.
 /// Schedule generation and repayment defaults belong to [`super::makeloan::MakeLoan`].
-#[derive(Clone)]
+/// Serialization preserves the resolved leg and the exact rate observations.
+/// A custom prepayment model must expose a portable configuration to be saved.
+#[derive(Clone, Serialize)]
 pub struct Loan<T: Scalar = f64> {
     identifier: String,
     notional: f64,
     leg: Leg<T>,
     observations: Vec<Option<ForwardRateRequest>>,
+    #[serde(serialize_with = "serialize_prepayment")]
     prepayment: Arc<dyn PrepaymentModel<T>>,
     repayment: Option<LoanRepaymentStructure>,
     credit_index: Option<MarketIndex>,
     recovery: f64,
     initial_amortization_rate: Option<f64>,
+}
+
+fn serialize_prepayment<T: Scalar + Serialize, S: Serializer>(
+    model: &Arc<dyn PrepaymentModel<T>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    model
+        .configuration()
+        .ok_or_else(|| {
+            serde::ser::Error::custom("Loan prepayment model has no portable configuration")
+        })?
+        .serialize(serializer)
+}
+
+impl<'de, T: Scalar + Deserialize<'de> + 'static> Deserialize<'de> for Loan<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Terms<T: Scalar> {
+            identifier: String,
+            notional: f64,
+            leg: Leg<T>,
+            observations: Vec<Option<ForwardRateRequest>>,
+            prepayment: PrepaymentModelConfiguration<T>,
+            repayment: Option<LoanRepaymentStructure>,
+            credit_index: Option<MarketIndex>,
+            recovery: f64,
+            initial_amortization_rate: Option<f64>,
+        }
+
+        let terms = Terms::deserialize(deserializer)?;
+        let loan = Self::new(
+            terms.identifier,
+            terms.notional,
+            terms.leg,
+            terms.observations,
+            Arc::new(terms.prepayment),
+            terms.repayment,
+            terms.credit_index,
+            terms.recovery,
+        )
+        .map_err(serde::de::Error::custom)?;
+        match terms.initial_amortization_rate {
+            Some(rate) if !rate.is_finite() => Err(serde::de::Error::custom(
+                "Invalid initial amortization rate",
+            )),
+            Some(rate) => Ok(loan.with_initial_amortization_rate(rate)),
+            None => Ok(loan),
+        }
+    }
 }
 
 impl<T: Scalar> Loan<T> {
@@ -377,7 +433,8 @@ impl<T: Scalar> Discountable for Loan<T> {
 }
 
 /// A signed position in a loan contract.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(bound(deserialize = "Loan<T>: Deserialize<'de>"))]
 pub struct LoanTrade<T: Scalar = f64> {
     instrument: Loan<T>,
     trade_date: Date,

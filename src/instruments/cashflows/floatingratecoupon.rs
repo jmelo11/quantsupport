@@ -34,7 +34,7 @@ use crate::{
 pub struct FloatingRateCoupon<T: Scalar> {
     notional: f64,
     spread: T,
-    #[serde(skip)]
+    #[serde(default)]
     fixing: RwLock<Option<T>>,
     index: MarketIndex,
     start_date: Date,

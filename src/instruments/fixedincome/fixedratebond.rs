@@ -23,7 +23,7 @@ use crate::{
 
 /// A [`FixedRateBond`] represents a bond that pays periodic fixed-rate coupons
 /// and repays its principal at maturity.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FixedRateBond<T: Scalar> {
     identifier: String,
     units: f64,
@@ -103,7 +103,7 @@ where
 }
 
 /// Represents a trade of a fixed rate bond instrument.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FixedRateBondTrade<T: Scalar> {
     instrument: FixedRateBond<T>,
     trade_date: Date,
