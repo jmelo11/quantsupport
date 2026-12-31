@@ -1,10 +1,17 @@
 //! Calibrated XVA pricing workload for repeated runs and market refreshes.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    mem,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use quantsupport::prelude::*;
 
 use crate::xva_fixture::{load_credit_curve_specs, load_curve_specs, load_quotes, load_vol_specs};
+
+const CLP_PER_USD: f64 = 900.0;
 
 /// A calibrated USD IRS and USD/CLP cross-currency portfolio in one netting set.
 ///
@@ -20,27 +27,30 @@ pub struct XVAPricingFixture {
 impl XVAPricingFixture {
     /// Constructs the fixed-seed, monthly, five-year pricing workload.
     ///
-    /// Preparation is explicit so a benchmark can exclude it from repeated-run
-    /// timings. Use the standalone XVA driver to measure first-call compilation
-    /// in a fresh process.
+    /// With no margin override the portfolio uses the CSA from the data file.
+    /// The multiplier scales the USD value of one CLP without changing either
+    /// trade's contractual notionals. Preparation is timed separately.
     ///
     /// # Errors
-    /// Rejects zero paths and propagates fixture loading, calibration and trade errors.
-    pub fn new(paths: usize, variation_margin: bool) -> Result<Self> {
+    /// Rejects zero paths and invalid FX multipliers. Propagates fixture loading,
+    /// calibration and trade errors.
+    pub fn new(paths: usize, variation_margin: Option<bool>, fx_multiplier: f64) -> Result<Self> {
         if paths == 0 {
             return Err(QSError::InvalidValueErr(
                 "The XVA pricing benchmark requires a positive path count".into(),
             ));
         }
-        let context = pricing_context()?;
+        let context = pricing_context(fx_multiplier)?;
         let claims = portfolio_claims(context.evaluation_date())?;
         let mut config: XVAEngineConfig =
             serde_json::from_str(include_str!("../data/xva/xva_config.json"))
                 .map_err(|error| QSError::InvalidValueErr(format!("XVA configuration: {error}")))?;
         config = config.with_n_paths(paths);
-        let csa = serde_json::from_str::<CSATerms>(include_str!("../data/xva/csa_terms.json"))
-            .map_err(|error| QSError::InvalidValueErr(format!("CSA terms: {error}")))?
-            .with_variation_margin(variation_margin);
+        let mut csa = serde_json::from_str::<CSATerms>(include_str!("../data/xva/csa_terms.json"))
+            .map_err(|error| QSError::InvalidValueErr(format!("CSA terms: {error}")))?;
+        if let Some(enabled) = variation_margin {
+            csa = csa.with_variation_margin(enabled);
+        }
         let engine = XVAEngine::new(&context, config)?;
         Ok(Self {
             context,
@@ -50,6 +60,14 @@ impl XVAPricingFixture {
                 NettingSet::with_csa_terms(claims, csa),
             )]),
         })
+    }
+
+    /// Reports whether the portfolio's CSA requires variation margin.
+    #[must_use]
+    pub fn variation_margin(&self) -> bool {
+        self.netting_sets["portfolio"]
+            .csa_terms()
+            .is_some_and(CSATerms::variation_margin)
     }
 
     /// Captures and compiles the engine's path, exposure and adjustment calculation.
@@ -68,32 +86,28 @@ impl XVAPricingFixture {
         self.engine.run(&mut self.netting_sets)
     }
 
-    /// Refreshes the CLP/USD spot, rebinds the current market and prices the portfolio.
+    /// Refreshes CLP/USD and prepares the portfolio for the next valuation.
     ///
-    /// The multiplier applies to the original spot of one USD per 900 CLP.
-    /// This includes market initialization, engine refresh, preparation and a
-    /// complete run, so the benchmark measures the cost of pricing changed data.
+    /// Returns elapsed times for rebuilding the pricing context, updating
+    /// the engine and preparing the path program, in that order. The next
+    /// call to [`Self::run`] measures valuation separately.
     ///
     /// # Errors
     /// Rejects nonpositive or nonfinite multipliers and propagates market or pricing errors.
-    pub fn reprice_fx(&mut self, multiplier: f64) -> Result<ExposureResult> {
-        if !multiplier.is_finite() || multiplier <= 0.0 {
-            return Err(QSError::InvalidValueErr(
-                "The FX multiplier must be finite and positive".into(),
-            ));
-        }
-        let mut fx = FXStore::new();
-        fx.add_fx_rate(
-            Currency::CLP,
-            Currency::USD,
-            Recorded::from(multiplier / 900.0),
-        );
-        let mut context = self.context.clone().with_fx_store(fx);
-        context.initialize()?;
-        self.engine.update_market(&context)?;
-        self.context = context;
+    pub fn prepare_fx(&mut self, multiplier: f64) -> Result<(Duration, Duration, Duration)> {
+        let start = Instant::now();
+        let fx = fx_store(multiplier)?;
+        self.context = mem::take(&mut self.context).with_fx_store(fx);
+        self.context.initialize()?;
+        let context_update = start.elapsed();
+
+        let start = Instant::now();
+        self.engine.update_market(&self.context)?;
+        let engine_update = start.elapsed();
+
+        let start = Instant::now();
         self.prepare()?;
-        self.run()
+        Ok((context_update, engine_update, start.elapsed()))
     }
 
     /// Reports whether the latest preparation reused its compiled path program.
@@ -103,8 +117,25 @@ impl XVAPricingFixture {
     }
 }
 
-/// Loads the rate, credit, volatility and FX markets used by the comparison driver.
-fn pricing_context() -> Result<PricingContext> {
+/// Scales the original spot for both initial valuation and market refreshes.
+fn fx_store(multiplier: f64) -> Result<FXStore> {
+    if !multiplier.is_finite() || multiplier <= 0.0 {
+        return Err(QSError::InvalidValueErr(
+            "The FX multiplier must be finite and positive".into(),
+        ));
+    }
+    let mut fx = FXStore::new();
+    fx.add_fx_rate(
+        Currency::CLP,
+        Currency::USD,
+        Recorded::from(multiplier / CLP_PER_USD),
+    );
+    Ok(fx)
+}
+
+/// Loads the rate, credit, volatility and FX markets for the portfolio.
+fn pricing_context(fx_multiplier: f64) -> Result<PricingContext> {
+    let fx = fx_store(fx_multiplier)?;
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/xva");
     let quote_store = load_quotes(&data.join("quotes.json"))?;
     let curve_specs = load_curve_specs(&data.join("curve_specs.json"))?
@@ -113,8 +144,6 @@ fn pricing_context() -> Result<PricingContext> {
         .collect();
     let credit_specs = load_credit_curve_specs(&data.join("credit_curve_specs.json"))?;
     let (surfaces, cubes) = load_vol_specs(&data.join("vol_specs.json"))?.into_configurations();
-    let mut fx = FXStore::new();
-    fx.add_fx_rate(Currency::CLP, Currency::USD, Recorded::from(1.0 / 900.0));
     let mut context = PricingContext::new()
         .with_quote_store(quote_store)
         .with_fx_store(fx)
@@ -128,7 +157,7 @@ fn pricing_context() -> Result<PricingContext> {
     Ok(context)
 }
 
-/// Builds the same two trades as the standalone cross-branch XVA comparison.
+/// Builds the USD swap and the CLP/USD swap at their original contractual notionals.
 fn portfolio_claims(reference: Date) -> Result<Vec<ContingentClaim>> {
     let maturity = reference.advance(5, TimeUnit::Years)?;
     let notional = 10_000_000.0;
@@ -156,7 +185,7 @@ fn portfolio_claims(reference: Date) -> Result<Vec<ContingentClaim>> {
         .with_start_date(reference)
         .with_maturity_date(maturity)
         .with_domestic_notional(notional)
-        .with_foreign_notional(notional * 900.0)
+        .with_foreign_notional(notional * CLP_PER_USD)
         .with_domestic_spread(0.0)
         .with_foreign_spread(0.002)
         .with_domestic_currency(Currency::USD)
@@ -178,8 +207,11 @@ fn portfolio_claims(reference: Date) -> Result<Vec<ContingentClaim>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeMap;
+
+    use quantsupport::prelude::{ExposureResult, Result};
+
+    use super::XVAPricingFixture;
 
     /// Checks finite values under the price and risk tolerances used by the branch comparison.
     fn assert_close(left: f64, right: f64, relative: f64, absolute: f64) {
@@ -263,7 +295,8 @@ mod tests {
     #[test]
     fn refreshed_pricing_matches_a_fresh_engine_and_reuses_code() -> Result<()> {
         for margin in [false, true] {
-            let mut fixture = XVAPricingFixture::new(16, margin)?;
+            let mut fixture = XVAPricingFixture::new(16, Some(margin), 1.0)?;
+            assert_eq!(fixture.variation_margin(), margin);
             fixture.prepare()?;
             let initial = fixture.run()?;
             assert_eq!(fixture.netting_sets["portfolio"].claims().len(), 58);
@@ -276,15 +309,16 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(_, value)| value.abs() > 0.0));
-            let updated = fixture.reprice_fx(1.01)?;
+            fixture.prepare_fx(1.01)?;
+            let updated = fixture.run()?;
             assert!(fixture.preparation_reused_code());
             assert!(initial
                 .cubes()
                 .iter()
                 .zip(updated.cubes())
                 .any(|(old, new)| old.npvs() != new.npvs()));
-            let mut fresh = XVAPricingFixture::new(16, margin)?;
-            let expected = fresh.reprice_fx(1.01)?;
+            let mut fresh = XVAPricingFixture::new(16, Some(margin), 1.01)?;
+            let expected = fresh.run()?;
             assert_pricing_matches(&updated, &expected);
             assert_pricing_matches(&updated, &fixture.run()?);
         }

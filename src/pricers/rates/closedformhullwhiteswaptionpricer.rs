@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, HashSet};
+
+use super::optionlet::OptionletMarket;
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::fxrequest::FXRequest,
         },
         pricer::Pricer,
         pricerstate::PricerState,
@@ -29,9 +32,8 @@ use crate::{
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     time::date::Date,
     utils::errors::{QSError, Result},
-    volatility::modelcalibration::CalibrationSource,
+    volatility::calibration::modelcalibration::CalibrationSource,
 };
-use std::collections::{BTreeMap, HashSet};
 
 /// Prices European payer and receiver swaptions in the one-factor Hull-White model.
 ///
@@ -326,7 +328,7 @@ impl ClosedFormHullWhiteSwaptionPricer {
         } else {
             forward_index.clone()
         };
-        let rate_definition = super::simple_index_definition(&forward_index)?;
+        let rate_definition = OptionletMarket::simple_index_definition(&forward_index)?;
         let forward_curve = state.get_discount_curve_element(&forward_index)?.curve();
         let reference_date = forward_curve.reference_date();
         let model_day_counter = parameters
@@ -645,7 +647,7 @@ impl Pricer for ClosedFormHullWhiteSwaptionPricer {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{
             collateral::SingleCurveCSADiscountPolicy,
             elements::curveelement::DiscountCurveElement,

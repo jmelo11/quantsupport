@@ -6,8 +6,8 @@ pub mod hullwhite;
 pub mod lgm;
 /// Defines serializable model parameters and calibration sources.
 pub mod modelconfiguration;
-/// Provides the common Monte Carlo engine interface.
-pub mod montecarloengine;
+/// Provides the common interface for models that generate paths.
+pub mod pathgeneratormodel;
 /// Provides the conditional loan prepayment model interface.
 pub mod prepaymentmodel;
 /// Provides the portable conditional prepayment model definitions.

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     math::interpolation::interpolator::StaticInterpolate,
     utils::errors::{QSError, Result},
 };
@@ -93,11 +93,11 @@ impl StaticInterpolate<Recorded> for LinearInterpolator {
 
 #[cfg(test)]
 mod tests {
-    use crate::ad::Recorded;
-    use crate::ad::Recording;
-
     use super::LinearInterpolator;
-    use super::StaticInterpolate;
+    use crate::{
+        ad::{recorded::Recorded, recording::Recording},
+        math::interpolation::interpolator::StaticInterpolate,
+    };
 
     #[test]
     fn linear_interpolation_extends_the_endpoint_segment_only_when_enabled() -> crate::TestResult {

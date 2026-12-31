@@ -15,9 +15,14 @@ Wiley, 2018
 This attribution and license notice must be preserved at the top of this file.
 */
 
-use crate::utils::errors::{QSError, Result};
+use crate::{
+    ad::recorded::Recorded,
+    utils::errors::{QSError, Result},
+};
 
-use crate::scripting::NumericType;
+/// Numeric representation used while evaluating scripts.
+pub type NumericType = Recorded;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 /// Market observations available while evaluating one scripted event.
 pub struct SimulationData {

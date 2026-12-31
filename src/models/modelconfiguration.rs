@@ -35,7 +35,7 @@ use crate::{
     indices::marketindex::MarketIndex,
     time::{daycounter::DayCounter, enums::Frequency, period::Period},
     utils::errors::{QSError, Result},
-    volatility::modelcalibration::ModelCalibrationConfiguration,
+    volatility::calibration::modelcalibration::ModelCalibrationConfiguration,
 };
 
 /// Describes how a stochastic model obtains its parameters.
@@ -150,7 +150,7 @@ pub type LognormalParameterSource =
 /// piecewise-constant forward-volatility curve from Black implied
 /// volatilities. The stripping algorithm reproduces total variance at each
 /// selected expiry and is implemented by
-/// [`bootstrap_black_term_volatility`](crate::volatility::volatilitysource::bootstrap_black_term_volatility).
+/// [`bootstrap_black_term_volatility`](crate::volatility::calibration::blacktermvolatility::bootstrap_black_term_volatility).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ModelConfiguration {

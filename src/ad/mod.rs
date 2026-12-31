@@ -1,21 +1,22 @@
 //! Automatic differentiation compiled to native code with Cranelift.
 //!
-//! A calculation starts with [`Recorded`] scalar arithmetic. [`Graph`] captures
-//! that arithmetic as numerical instructions, and [`CompiledKernel`] compiles
-//! the instructions and their derivatives into reusable machine code. Executing
-//! the kernel with new input values reuses the code without calling the original
-//! Rust closure again.
+//! A calculation starts with [`Recorded`](recorded::Recorded) scalar arithmetic.
+//! [`Graph`](expressions::graph::Graph) captures that arithmetic as numerical instructions,
+//! and [`CompiledKernel`](execution::compiledkernel::CompiledKernel) compiles the instructions
+//! and their derivatives into reusable machine code. Executing the kernel with
+//! new input values reuses the code without calling the original Rust closure again.
 //!
-//! Compilation selects the derivative order explicitly. The default
-//! [`DerivativeOrder::First`] generates a value and gradient; selecting
-//! [`DerivativeOrder::Second`] also provides Hessian-vector products and dense
-//! Hessians. A first-order execution does not calculate second derivatives.
+//! By default, [`DerivativeOrder::First`](execution::derivativeorder::DerivativeOrder::First)
+//! generates a value and gradient. Select
+//! [`DerivativeOrder::Second`](execution::derivativeorder::DerivativeOrder::Second)
+//! to also calculate Hessian-vector products and dense Hessians.
 //!
-//! For calculations with several outputs, [`CompiledFunction`] generates
-//! Jacobians and optional output Hessians. [`ImplicitDerivatives`] connects those
-//! partial derivatives through a calibrated system. Ordinary library pricers
-//! manage their own [`Recording`] scopes and market-input registration, so an
-//! application can request sensitivities through the existing pricing interface.
+//! For calculations with several outputs, [`CompiledFunction`](execution::compiledfunction::CompiledFunction)
+//! generates Jacobians and optional output Hessians.
+//! [`ImplicitDerivatives`](implicitderivatives::ImplicitDerivatives) connects those
+//! partial derivatives through a calibrated system. Library pricers manage their
+//! own [`Recording`](recording::Recording) scopes and market-input registration,
+//! so an application can request sensitivities through the pricing interface.
 //!
 //! ```
 //! use quantsupport::prelude::*;
@@ -31,49 +32,17 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-/// Checks that a reused program still follows the Rust comparisons observed during capture.
-pub mod comparisonguard;
-/// Evaluates residual vectors and their generated Jacobians or optional Hessians.
-pub mod compiledfunction;
-/// Owns a reusable native scalar calculation and the requested derivative kernels.
-pub mod compiledkernel;
-/// Runs multiple native outputs with explicit active inputs and comparison guards.
-pub mod compiledprogram;
-/// Reports failures in capture, graph validation, native compilation and execution.
-pub mod compileerror;
-/// Selects whether a kernel provides first derivatives or also second derivatives.
-pub mod derivativeorder;
-/// Divides large derivative graphs into bounded native compilation units.
-pub mod gradientkernel;
-/// Stores validated numerical instructions and generates derivative expressions from them.
-pub mod graph;
+/// Generates native code and reports compilation and execution errors.
+pub mod compiler;
+/// Evaluates compiled calculations and their requested derivatives.
+pub mod execution;
+/// Describes numerical graphs and the comparisons recorded during capture.
+pub mod expressions;
 /// Connects calibrated states to their inputs through implicit first and second derivatives.
 pub mod implicitderivatives;
-/// Lowers the numerical instructions and derivative calculations to Cranelift machine code.
-pub mod jit;
-/// Owns executable memory and checks the buffers passed to a native function.
-pub mod nativekernel;
-/// Stores instruction dependencies inline while numerical programs are constructed.
-pub mod operands;
-/// Defines the numerical instructions accepted by the AD graph.
-pub mod operation;
-/// Stores unnormalized path values and gradient sums from parallel reductions.
-pub mod pathsums;
 /// Represents persistent numerical values and arithmetic inside a compiler capture.
 pub mod recorded;
 /// Manages pricing captures and restores enclosing captures after isolated work.
 pub mod recording;
-
-pub use compiledfunction::CompiledFunction;
-pub use compiledkernel::CompiledKernel;
-pub use compiledprogram::CompiledProgram;
-pub use compileerror::CompileError;
-pub use derivativeorder::DerivativeOrder;
-pub use graph::Graph;
-pub use implicitderivatives::ImplicitDerivatives;
-pub use pathsums::PathSums;
-pub use recorded::Recorded;
-pub use recording::{Recording, RecordingScope};
-
 /// Defines the numerical operations shared by plain and recorded scalar calculations.
 pub mod scalar;

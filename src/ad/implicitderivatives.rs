@@ -8,8 +8,8 @@
 use nalgebra::DMatrix;
 
 use super::{
-    compiledfunction::CompiledFunction, compileerror::CompileError,
-    derivativeorder::DerivativeOrder,
+    compiler::compileerror::CompileError,
+    execution::{compiledfunction::CompiledFunction, derivativeorder::DerivativeOrder},
 };
 
 /// AD derivatives through a converged calibration, without differentiating solver iterations.
@@ -209,7 +209,11 @@ fn row_major(matrix: &DMatrix<f64>) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::ImplicitDerivatives;
+    use crate::ad::{
+        compiler::compileerror::CompileError,
+        execution::{compiledfunction::CompiledFunction, derivativeorder::DerivativeOrder},
+    };
 
     /// Checks inclusion of calibration curvature in observation hessians.
     #[test]

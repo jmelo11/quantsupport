@@ -1,7 +1,10 @@
+//! Shared calibration criteria, pillar times and dependencies for curve bootstrapping.
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     indices::marketindex::MarketIndex,
+    math::solvers::solvertraits::{OptimizerSolution, SolutionStatus},
     quotes::calibrationinstrument::CalibrationInstrument,
     rates::bootstrapping::{
         bootstrapdiscountpolicy::BootstrapDiscountPolicy, curveconfiguration::CurveConfiguration,
@@ -9,6 +12,27 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
+
+/// Absolute residual tolerance used to solve and accept curve calibrations.
+pub const CALIBRATION_TOLERANCE: f64 = 1e-12;
+
+/// Checks that a curve calibration converged within [`CALIBRATION_TOLERANCE`].
+///
+/// # Errors
+/// Returns a solver error if the iteration budget ran out or the absolute
+/// residual is outside the tolerance, even when a candidate and Jacobian exist.
+pub fn require_convergence<T>(solution: &OptimizerSolution<T>) -> Result<()> {
+    if matches!(solution.status(), SolutionStatus::Converged)
+        && solution.f().abs() < CALIBRATION_TOLERANCE
+    {
+        return Ok(());
+    }
+    Err(QSError::SolverErr(format!(
+        "calibration status {:?}, residual {:e}, tolerance {CALIBRATION_TOLERANCE:e}",
+        solution.status(),
+        solution.f()
+    )))
+}
 
 /// Computes the pillar time grid from instruments.
 #[must_use]

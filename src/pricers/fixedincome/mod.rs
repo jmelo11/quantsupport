@@ -19,8 +19,8 @@ pub mod treebasedbondpricer;
 pub mod backwardfourierevolutionbondpricer;
 
 /// Provides the yield, spread and duration calculations shared by the bond pricers.
-mod bondanalytics;
+pub mod bondanalytics;
 /// Maps contractual cashflows and issuer-call decisions onto a bond-pricing time grid.
-mod bondevents;
+pub mod bondevents;
 /// Prepares the model and exercise information shared by callable-bond pricing methods.
-mod callablebond;
+pub mod callablebond;

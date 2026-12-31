@@ -26,8 +26,13 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::execution::{ScriptExecution, ScriptLayout};
 use crate::{
-    ad::{CompileError, CompiledProgram, Recorded, Recording, RecordingScope},
-    core::marketdatahandling::discountrequest::DiscountRequest,
+    ad::{
+        compiler::compileerror::CompileError,
+        execution::compiledprogram::CompiledProgram,
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
+    core::marketdatahandling::marketrequesttypes::discountrequest::DiscountRequest,
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
     scripting::{
@@ -45,7 +50,7 @@ use crate::{
     },
     time::date::Date,
     utils::errors::{QSError, Result},
-    xva::visitors::{
+    xva::processors::{
         marketmodel::{MarketModel, PathScenario, SimulationResponse},
         preprocessorexecutor::SimulationRequest,
     },
@@ -1484,8 +1489,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::{
-        ad::{scalar::Scalar, Recording},
-        core::marketdatahandling::{
+        ad::{recording::Recording, scalar::Scalar},
+        core::marketdatahandling::marketrequesttypes::{
             forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
             pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
         },

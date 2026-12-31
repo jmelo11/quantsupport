@@ -1,5 +1,5 @@
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::{
         elements::{
             curveelement::{CreditCurveElement, DiscountCurveElement, DividendCurveElement},
@@ -15,7 +15,7 @@ use crate::{
     quotes::fxstore::FXStore,
     time::date::Date,
     utils::errors::{QSError, Result},
-    volatility::orientedfxvolsurface::OrientedFXVolSurface,
+    volatility::surfaces::orientedfxvolsurface::OrientedFXVolSurface,
 };
 
 /// The [`PricerState`] trait defines the interface for accessing

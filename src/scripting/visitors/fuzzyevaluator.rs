@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::{
     scripting::{
-        data::simulationdata::{SimulationData, SimulationPath},
+        data::simulationdata::{NumericType, SimulationData, SimulationPath},
         nodes::{
             node::{
                 CompData, ForEachData, IfData, IndexData, Node, NodeData, PaysData, SpotUnderlying,
@@ -28,7 +28,6 @@ use crate::{
             traits::NodeConstVisitor,
         },
         visitors::evaluator::{CapturedCashflow, NumericVisitor, Value},
-        NumericType,
     },
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
@@ -768,7 +767,7 @@ impl FuzzyEvaluator<'_> {
 mod tests {
     use super::*;
     use crate::{
-        ad::Recording,
+        ad::recording::Recording,
         scripting::{
             nodes::traits::NodeVisitor,
             visitors::{

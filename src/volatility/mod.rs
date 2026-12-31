@@ -1,29 +1,15 @@
-//! Volatility surface and cube definitions.
+//! Volatility markets and model inputs.
 //!
-//! Interpolated volatility surfaces, volatility cubes, and
-//! quote-indexing types for equity and rates vol.
+//! Surfaces and cubes share smile coordinates and quoting conventions.
+//! Models can sample a market directly or use a calibrated volatility schedule.
 
-/// Provides the interpolated three-dimensional volatility cube.
-pub mod interpolatedvolatilitycube;
-/// Provides the interpolated two-dimensional volatility surface.
-pub mod interpolatedvolatilitysurface;
-/// Provides the model calibration configuration.
-pub mod modelcalibration;
-/// Reorients FX volatility requests between the canonical and requested currency pairs.
-pub mod orientedfxvolsurface;
-/// Defines the query interface for three-dimensional volatility data.
-pub mod volatilitycube;
-/// Constructs volatility cubes from market quotes and configuration.
-pub mod volatilitycubebuilder;
-/// Provides the serializable volatility-cube configuration.
-pub mod volatilitycubeconfiguration;
-/// Provides the quote coordinates used to address volatility data.
+/// Selects calibration instruments and fits model volatility schedules.
+pub mod calibration;
+/// Builds and queries volatility by expiry, underlying tenor and smile coordinate.
+pub mod cubes;
+/// Builds and queries volatility by expiry and smile coordinate.
+pub mod surfaces;
+/// Defines strike coordinates, smile conventions and volatility quote types.
 pub mod volatilityindexing;
-/// Supplies the volatility data required by a valuation.
+/// Supplies time-dependent volatility from schedules and market observations.
 pub mod volatilitysource;
-/// Defines the query interface for two-dimensional volatility data.
-pub mod volatilitysurface;
-/// Constructs volatility surfaces from market quotes and configuration.
-pub mod volatilitysurfacebuilder;
-/// Provides the serializable volatility-surface configuration.
-pub mod volatilitysurfaceconfiguration;

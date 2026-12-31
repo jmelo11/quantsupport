@@ -1,5 +1,8 @@
+//! Yield curves built from quoted discount factors or zero rates and their original labels.
+
+use super::{bootstrappedcurve::BootstrappedCurve, curveconfiguration::CurveConfiguration};
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::elements::curveelement::ADCurveElement,
     quotes::quote::{Level, Quote, QuoteInstrument},
     rates::{
@@ -14,8 +17,6 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-use super::{bootstrappedcurve::BootstrappedCurve, curveconfiguration::CurveConfiguration};
-
 /// Resolved direct market observations, sorted together with their original labels.
 #[derive(Clone)]
 pub struct QuotedCurve {
@@ -26,7 +27,12 @@ pub struct QuotedCurve {
 }
 
 impl QuotedCurve {
-    /// Resolves discount-factor or zero-rate pillar quotes into a direct-quote curve definition.
+    /// Resolves discount-factor or zero-rate quotes in maturity order.
+    /// Returns `None` if all quotes require instrument calibration.
+    ///
+    /// # Errors
+    /// Rejects inconsistent instruments, indices, currencies or conventions,
+    /// missing or invalid values, and invalid or duplicate pillar dates.
     pub fn resolve(
         quotes: &[Quote],
         reference_date: Date,
@@ -126,6 +132,10 @@ impl QuotedCurve {
     }
 
     /// Constructs a zero-rate or discount-factor term structure from the resolved pillar values.
+    ///
+    /// # Errors
+    /// Returns an error if the reference date is missing or the specified
+    /// interpolation and curve conventions cannot represent the resolved pillars.
     pub fn construct(
         &self,
         spec: &CurveConfiguration,
@@ -196,7 +206,25 @@ impl QuotedCurve {
 
 #[cfg(test)]
 mod tests {
-    use crate::prelude::*;
+    use crate::{
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        math::interpolation::interpolator::Interpolator,
+        quotes::{
+            quote::{Level, Quote, QuoteDetails, QuoteLevels},
+            quotestore::QuoteStore,
+        },
+        rates::{
+            bootstrapping::{
+                bootstrapdiscountpolicy::BootstrapDiscountPolicy,
+                curveconfiguration::CurveConfiguration,
+                multicurvebootstrapper::MultiCurveBootstrapper,
+            },
+            compounding::Compounding,
+        },
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::Result,
+    };
 
     fn inputs(observations: &[(&str, f64)]) -> Result<(QuoteStore, CurveConfiguration)> {
         let mut store = QuoteStore::new(Date::new(2026, 2, 24));

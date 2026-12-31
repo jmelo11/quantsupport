@@ -1,14 +1,16 @@
 use crate::{
-    ad::{Recorded, Recording, RecordingScope},
+    ad::{
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{fixingrequest::FixingRequest, fxrequest::FXRequest},
         },
         pricer::Pricer,
         pricerstate::PricerState,
@@ -16,8 +18,9 @@ use crate::{
         trade::Trade,
     },
     instruments::equity::equityeuropeanoption::{EquityEuropeanOptionTrade, EuroOptionType},
-    models::brownianmotion::BrownianMotion,
+    models::brownianmotion::brownianmotionmodel::BrownianMotion,
     utils::errors::{QSError, Result},
+    volatility::volatilityindexing::{SmileType, VolatilityType},
 };
 
 /// Keeps the option value, observed spot and market inputs for the risk calculation.
@@ -159,7 +162,6 @@ impl HandleValue<EquityEuropeanOptionTrade, EquityOptionState> for BlackEuropean
         let volatility = if tau <= 0.0 {
             Recorded::zero()
         } else {
-            use crate::volatility::volatilityindexing::{SmileType, VolatilityType};
             let surface = state.get_volatility_surface_element(&index)?.surface();
             if surface.smile_type() != SmileType::Strike
                 || surface.volatility_type() != VolatilityType::Black
@@ -370,7 +372,10 @@ mod tests {
     };
 
     use crate::{
-        ad::Recorded,
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
         core::{
             elements::{
                 curveelement::{DiscountCurveElement, DividendCurveElement},
@@ -400,9 +405,11 @@ mod tests {
         time::{date::Date, enums::TimeUnit, period::Period},
         utils::errors::{QSError, Result},
         volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            surfaces::{
+                interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+                volatilitysurface::VolatilitySurface,
+            },
             volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
-            volatilitysurface::VolatilitySurface,
         },
     };
 
@@ -643,7 +650,6 @@ mod tests {
 
     #[test]
     fn strike_smile_and_position_risk_preserve_enclosing_capture() -> crate::TestResult {
-        use crate::ad::{Recording, RecordingScope};
         let _scope = RecordingScope::new();
         let today = Date::new(2026, 1, 15);
         let expiry = Date::new(2027, 1, 15);

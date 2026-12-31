@@ -19,17 +19,13 @@ This attribution and license notice must be preserved at the top of this file.
 //!
 //! Scripts are parsed into an event stream, indexed into the library's
 //! market-data request types, and evaluated against paths produced by the
-//! existing [`MarketModel`](crate::xva::visitors::marketmodel::MarketModel)
+//! existing [`MarketModel`](crate::xva::processors::marketmodel::MarketModel)
 //! abstraction.
-
-// The parser and AST intentionally favor explicit match arms and stateful
-// visitors. Those patterns are clearer for this small interpreter even when
-// they conflict with crate-wide style lints aimed at numerical kernels.
-#![allow(clippy::cargo, clippy::nursery, clippy::pedantic)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
 
 /// Provides the runtime market-data values supplied to scripts.
 pub mod data;
+/// Executes a prepared native program with the current market binding.
+pub mod execution;
 /// Builds scripted event schedules from terms resolved against a pricing context.
 pub mod makescriptedproduct;
 /// Provides the abstract syntax tree nodes and event streams.
@@ -44,9 +40,3 @@ pub mod request;
 pub mod runtime;
 /// Traverses the script syntax tree to prepare event metadata and evaluate payoffs.
 pub mod visitors;
-
-/// Numeric representation used while evaluating scripts.
-pub use crate::ad::Recorded as NumericType;
-
-/// Executes a prepared native program with the current market binding.
-mod execution;

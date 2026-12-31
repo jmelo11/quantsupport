@@ -4,7 +4,7 @@ use super::{
     bondpricinganchor::BondPricingAnchor, bondterms::BondTerms, callschedule::CallScheduleEntry,
 };
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::Discountable,
         instrument::{AssetClass, Instrument},
@@ -18,7 +18,7 @@ use crate::{
     rates::interestrate::RateDefinition,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
-    xva::{contigentclaim::ContingentClaim, makecontigentclaim::IntoContingentClaims},
+    xva::claims::{contingentclaim::ContingentClaim, makecontingentclaim::IntoContingentClaims},
 };
 
 /// A [`FixedRateBond`] represents a bond that pays periodic fixed-rate coupons

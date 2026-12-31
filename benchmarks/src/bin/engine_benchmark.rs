@@ -2,19 +2,13 @@
 //!
 //! Run: `engine_benchmark case samples repeats result.json`.
 
-use quantsupport::{
-    prelude::*,
-    pricers::rates::{
-        closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
-        closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
-    },
-    volatility::volatilityindexing::F64Key,
-};
-use serde_json::{json, Value};
 use std::{
     cell::RefCell, collections::BTreeMap, env::args, error::Error, fs, hint::black_box, rc::Rc,
     result::Result as StdResult, time::Instant,
 };
+
+use quantsupport::prelude::*;
+use serde_json::{json, Value};
 
 type BenchmarkScalar = Recorded;
 type BenchResult<T> = StdResult<T, Box<dyn Error>>;

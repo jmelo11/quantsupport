@@ -30,10 +30,14 @@ use crate::{
     time::{date::Date, datetime::DateTime},
     utils::errors::{QSError, Result},
     volatility::{
-        volatilitycubebuilder::VolatilityCubeBuilder,
-        volatilitycubeconfiguration::VolatilityCubeConfiguration,
-        volatilitysurfacebuilder::VolatilitySurfaceBuilder,
-        volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
+        cubes::{
+            volatilitycubebuilder::VolatilityCubeBuilder,
+            volatilitycubeconfiguration::VolatilityCubeConfiguration,
+        },
+        surfaces::{
+            volatilitysurfacebuilder::VolatilitySurfaceBuilder,
+            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
+        },
     },
 };
 

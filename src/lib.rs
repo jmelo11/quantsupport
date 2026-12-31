@@ -127,6 +127,11 @@ pub mod pricers;
 pub mod quotes;
 pub mod rates;
 /// Payoff scripting language and model-backed evaluation runtime.
+// The parser and AST intentionally favor explicit match arms and stateful
+// visitors. Those patterns are clearer for this small interpreter even when
+// they conflict with crate-wide style lints aimed at numerical kernels.
+#[allow(clippy::cargo, clippy::nursery, clippy::pedantic)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 pub mod scripting;
 pub mod simulations;
 pub mod time;

@@ -1,8 +1,9 @@
+use nalgebra::{DMatrix, DVector};
+
 use crate::{
     math::solvers::solvertraits::{JacobianFunc, OptimizerSolution, SolutionStatus},
     utils::errors::{QSError, Result},
 };
-use nalgebra::{DMatrix, DVector};
 
 /// Dense Newton solver for vector systems $F(x)=0$.
 ///
@@ -148,11 +149,9 @@ where
 mod tests {
     use std::sync::Mutex;
 
+    use super::VectorNewton;
     use crate::{
-        math::solvers::{
-            solvertraits::{ContFunc, JacobianFunc, VectorFunc},
-            vectornewton::VectorNewton,
-        },
+        math::solvers::solvertraits::{ContFunc, JacobianFunc, VectorFunc},
         utils::errors::Result,
     };
 

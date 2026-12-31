@@ -31,12 +31,12 @@ use crate::{
     models::{
         hullwhite::hullwhitemodel::HullWhite,
         modelconfiguration::{ModelConfiguration, ParameterSource},
-        montecarloengine::PathGenerator,
+        pathgeneratormodel::PathGeneratorModel,
     },
     quotes::{quote::Level, quoteselector::QuoteSelector},
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     utils::errors::{QSError, Result},
-    volatility::modelcalibration::ModelCalibrationConfiguration,
+    volatility::calibration::modelcalibration::ModelCalibrationConfiguration,
 };
 
 /// One-factor LGM interest-rate model.
@@ -51,7 +51,7 @@ use crate::{
 /// The borrowed discount curve supplies `P(0, t)` and the initial forward
 /// curve. It is therefore both the calibration anchor and the source of the
 /// model's exact time-zero curve fit. Use [`f64`] for ordinary valuation and an
-/// AD scalar such as [`Recorded`](crate::ad::Recorded) when parameter or
+/// AD scalar such as [`Recorded`](crate::ad::recorded::Recorded) when parameter or
 /// curve sensitivities are required.
 pub struct LGMRateModel<'a, T: Scalar> {
     lambda: T,
@@ -133,7 +133,7 @@ impl<'a> LGMRateModel<'a, f64> {
     /// Creates an LGM rate model whose short-rate volatility is calibrated to
     /// market vols read from a constructed volatility surface or cube, as
     /// specified by the configuration's
-    /// [`CalibrationSource`](crate::volatility::modelcalibration::CalibrationSource).
+    /// [`CalibrationSource`](crate::volatility::calibration::modelcalibration::CalibrationSource).
     ///
     /// The calibration is performed with the (mathematically equivalent)
     /// Hull-White parametrisation via
@@ -503,7 +503,7 @@ impl<T: Scalar> LGMRateModel<'_, T> {
     }
 }
 
-impl PathGenerator<f64> for LGMRateModel<'_, f64> {
+impl PathGeneratorModel<f64> for LGMRateModel<'_, f64> {
     /// Generates a short-rate path by evolving the Gaussian factor under its
     /// own measure with Euler steps and mapping it to `r(t|z_t)`.
     fn generate(&self, times: &[f64], draws: &[f64], scenario: &mut [f64]) -> Result<()> {
@@ -807,22 +807,38 @@ impl<T: Scalar> LGMEquityModel<'_, T> {
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc, str::FromStr};
 
-    use super::*;
+    use super::LGMRateModel;
     use crate::{
-        ad::Recorded,
-        core::elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
+        core::{
+            elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+            marketdatahandling::constructedelementstore::ConstructedElementStore,
+        },
         indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
-        models::modelconfiguration::GaussianRateModelParameters,
+        models::{
+            hullwhite::hullwhitemodel::HullWhite,
+            modelconfiguration::{
+                GaussianRateModelParameters, ModelConfiguration, ParameterSource,
+            },
+            pathgeneratormodel::PathGeneratorModel,
+        },
         quotes::{
-            quote::{Quote, QuoteDetails, QuoteLevels},
+            quote::{Level, Quote, QuoteDetails, QuoteLevels},
             quotestore::QuoteStore,
         },
-        rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
+        rates::yieldtermstructure::{
+            discounttermstructure::DiscountTermStructure,
+            interestratestermstructure::InterestRatesTermStructure,
+        },
         time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
+        utils::errors::{QSError, Result},
         volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-            modelcalibration::CalibrationSource,
+            calibration::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
             volatilityindexing::{F64Key, SmileType, VolatilityType},
         },
     };
@@ -1031,8 +1047,6 @@ mod tests {
 
     #[test]
     fn local_forward_preserves_node_risk_and_last_supported_maturity() -> Result<()> {
-        use crate::ad::{Recording, RecordingScope};
-
         let reference = Date::new(2025, 1, 1);
         let dates = vec![reference, reference + 365, reference + 730];
         for method in [Interpolator::Linear, Interpolator::CubicSpline] {

@@ -14,8 +14,8 @@ use std::{collections::HashMap, f64::consts::TAU};
 use sobol_burley::sample as sobol_sample;
 
 use crate::{
-    ad::{operation::Operation as Op, scalar::Scalar},
-    core::marketdatahandling::{
+    ad::{expressions::operation::Operation as Op, scalar::Scalar},
+    core::marketdatahandling::marketrequesttypes::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
         fxrequest::FXRequest, pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
     },
@@ -29,7 +29,7 @@ use crate::{
     },
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
-    xva::visitors::{
+    xva::processors::{
         marketmodel::{MarketModel, PathScenario, SimulationResponse},
         preprocessorexecutor::SimulationRequest,
     },
@@ -1545,13 +1545,13 @@ impl<T: Scalar> LGMMarketModel<'_, T> {
 mod sampling_tests {
     use super::*;
     use crate::{
-        core::marketdatahandling::discountrequest::DiscountRequest,
+        core::marketdatahandling::marketrequesttypes::discountrequest::DiscountRequest,
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
         time::date::Date,
-        xva::visitors::preprocessorexecutor::SimulationRequest,
+        xva::processors::preprocessorexecutor::SimulationRequest,
     };
 
     #[test]

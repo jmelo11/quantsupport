@@ -2,12 +2,12 @@
 //! [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder).
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::{
         elements::montecarlosimulationelement::ADMonteCarloSimulationElement, pillars::Pillars,
     },
     indices::marketindex::MarketIndex,
-    simulations::simulation::MonteCarloSimulation,
+    simulations::montecarlosimulation::MonteCarloSimulation,
     time::date::Date,
 };
 

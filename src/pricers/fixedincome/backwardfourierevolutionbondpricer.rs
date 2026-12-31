@@ -1,12 +1,12 @@
 //! Backward Fourier evolution valuation of callable bond trades.
 
 use super::{
-    bondevents::{bond_event_grid, BondEventGrid},
+    bondevents::BondEventGrid,
     bondpricer::{BondPricingEngine, BondState, BondValuation},
-    callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
+    callablebond::CallableBondModel,
 };
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::DiscountPolicy,
         evaluationresults::EvaluationResults,
@@ -157,71 +157,74 @@ fn fourier_curve_shifts<T: Scalar>(
     Ok(shifts)
 }
 
-/// Prices an issuer-call bond by backward Fourier evolution under the
-/// curve-fitted one-factor Hull-White model.
-///
-/// The Gaussian expectation is evaluated spectrally. The mean-reversion map
-/// `x -> exp(-alpha dt) x` is then evaluated by linear interpolation before
-/// discounting and application of the issuer-call obstacle.
-///
-/// # Errors
-/// Returns an error if grid controls, model transitions or discount factors are
-/// invalid, curve evaluation fails, or a Fourier transform fails.
-///
-/// # Panics
-/// Panics if the event grid lacks cashflow or call entries for its steps.
-#[allow(clippy::cast_precision_loss)]
-pub fn backward_fourier_value<T: Scalar>(
-    discount_factor: impl FnMut(f64) -> Result<T>,
-    terms: &BondEventGrid<T>,
-    alpha: f64,
-    sigma_schedule: &[(f64, T)],
-    spread: T,
-    grid: FourierGridConfiguration,
-) -> Result<T> {
-    grid.validate()?;
-    let time_step = terms.time_step();
-    let decay = (-alpha * time_step).exp();
-    let variances = transition_variances(alpha, sigma_schedule, terms.steps(), time_step)?;
-    let mut state_variance = T::zero();
-    let mut maximum_variance = T::zero();
-    let mut maximum_innovation = T::zero();
-    for &variance in &variances {
-        state_variance = state_variance
-            .mul_val(T::scalar(decay * decay))
-            .add_val(variance);
-        maximum_variance = maximum_variance.max_val(state_variance);
-        maximum_innovation = maximum_innovation.max_val(variance);
-    }
-    let half_width = maximum_variance
-        .sqrt()
-        .mul_val(T::scalar(grid.standard_deviations()))
-        .max_val(maximum_innovation.sqrt().mul_val(T::scalar(6.0)))
-        .max_val(T::scalar(1.0e-4));
-    let points = grid.points();
-    let spacing = half_width.mul_val(T::scalar(2.0 / points as f64));
-    let lower = half_width.neg_val();
-    let states = (0..points)
-        .map(|index| spacing.mul_val(T::scalar(index as f64)).add_val(lower))
-        .collect::<Vec<_>>();
-    let shifts = fourier_curve_shifts(discount_factor, time_step, alpha, &variances)?;
-
-    let mut values = vec![terms.cashflows()[terms.steps()]; points];
-    for step in (0..terms.steps()).rev() {
-        let evolved = gaussian_fourier_evolution(&values, variances[step], spacing)?;
-        let event = terms.calls()[step];
-        let cashflow = terms.cashflows()[step];
-        let mut previous = Vec::with_capacity(points);
-        for state in &states {
-            let expectation =
-                interpolate_uniform(&evolved, lower, spacing, state.mul_val(T::scalar(decay)));
-            let short_rate = shifts[step].add_val(*state).add_val(spread);
-            let continuation = expectation.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
-            previous.push(event.apply(continuation, cashflow));
+impl<T: Scalar> BondEventGrid<T> {
+    /// Prices an issuer-call bond by backward Fourier evolution under the
+    /// curve-fitted one-factor Hull-White model.
+    ///
+    /// The Gaussian expectation is evaluated spectrally. The mean-reversion map
+    /// `x -> exp(-alpha dt) x` is then evaluated by linear interpolation before
+    /// discounting and application of the issuer-call obstacle.
+    ///
+    /// # Errors
+    /// Returns an error if grid controls, model transitions or discount factors are
+    /// invalid, curve evaluation fails, or a Fourier transform fails.
+    ///
+    /// # Panics
+    /// Panics if the event grid lacks cashflow or call entries for its steps.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn backward_fourier_value(
+        &self,
+        discount_factor: impl FnMut(f64) -> Result<T>,
+        alpha: f64,
+        sigma_schedule: &[(f64, T)],
+        spread: T,
+        grid: FourierGridConfiguration,
+    ) -> Result<T> {
+        grid.validate()?;
+        let time_step = self.time_step();
+        let decay = (-alpha * time_step).exp();
+        let variances = transition_variances(alpha, sigma_schedule, self.steps(), time_step)?;
+        let mut state_variance = T::zero();
+        let mut maximum_variance = T::zero();
+        let mut maximum_innovation = T::zero();
+        for &variance in &variances {
+            state_variance = state_variance
+                .mul_val(T::scalar(decay * decay))
+                .add_val(variance);
+            maximum_variance = maximum_variance.max_val(state_variance);
+            maximum_innovation = maximum_innovation.max_val(variance);
         }
-        values = previous;
+        let half_width = maximum_variance
+            .sqrt()
+            .mul_val(T::scalar(grid.standard_deviations()))
+            .max_val(maximum_innovation.sqrt().mul_val(T::scalar(6.0)))
+            .max_val(T::scalar(1.0e-4));
+        let points = grid.points();
+        let spacing = half_width.mul_val(T::scalar(2.0 / points as f64));
+        let lower = half_width.neg_val();
+        let states = (0..points)
+            .map(|index| spacing.mul_val(T::scalar(index as f64)).add_val(lower))
+            .collect::<Vec<_>>();
+        let shifts = fourier_curve_shifts(discount_factor, time_step, alpha, &variances)?;
+
+        let mut values = vec![self.cashflows()[self.steps()]; points];
+        for step in (0..self.steps()).rev() {
+            let evolved = gaussian_fourier_evolution(&values, variances[step], spacing)?;
+            let event = self.calls()[step];
+            let cashflow = self.cashflows()[step];
+            let mut previous = Vec::with_capacity(points);
+            for state in &states {
+                let expectation =
+                    interpolate_uniform(&evolved, lower, spacing, state.mul_val(T::scalar(decay)));
+                let short_rate = shifts[step].add_val(*state).add_val(spread);
+                let continuation =
+                    expectation.mul_val(short_rate.mul_val(T::scalar(-time_step)).exp());
+                previous.push(event.apply(continuation, cashflow));
+            }
+            values = previous;
+        }
+        Ok(interpolate_uniform(&values, lower, spacing, T::zero()))
     }
-    Ok(interpolate_uniform(&values, lower, spacing, T::zero()))
 }
 
 impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
@@ -244,13 +247,14 @@ impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
             let market = context.handle_request(&request)?;
             return Ok((market, (None, FourierGridConfiguration::default())));
         }
-        let configuration = pricer_configuration(Self::INSTRUMENT_TYPE, context)?;
+        let configuration =
+            CallableBondModel::pricer_configuration(Self::INSTRUMENT_TYPE, context)?;
         let (time_grid, grid) = match configuration.pricer() {
             PricerImplementation::BackwardFourierEvolution { time_grid, fourier_grid } => (*time_grid, *fourier_grid),
             actual => return Err(QSError::InvalidValueErr(format!("BackwardFourierEvolutionBondPricer requires a BackwardFourierEvolution context configuration, got {actual:?}"))),
         };
         let (market, model) =
-            prepare_callable_bond(trade, index, context, &configuration, time_grid)?;
+            CallableBondModel::prepare(trade, index, context, &configuration, time_grid)?;
         Ok((market, (Some(model), grid)))
     }
     fn ad_model(
@@ -274,7 +278,7 @@ impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
         spread: T,
     ) -> Result<T> {
         if let Some(callable) = &model.0 {
-            let terms = bond_event_grid(
+            let terms = BondEventGrid::new(
                 valuation.leg(),
                 valuation.units(),
                 valuation.calls(),
@@ -282,9 +286,8 @@ impl BondPricingEngine for BackwardFourierEvolutionBondPricer {
                 valuation.reference_date(),
                 callable.time_grid(),
             )?;
-            backward_fourier_value(
+            terms.backward_fourier_value(
                 |time| valuation.curve().discount_factor_from_time(time),
-                &terms,
                 callable.parameters().alpha(),
                 callable.parameters().sigma_schedule(),
                 spread,

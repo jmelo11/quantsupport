@@ -1,6 +1,6 @@
 //! Read-only scalar view of an AD discount curve.
 use crate::{
-    ad::{Recorded, RecordingScope},
+    ad::{recorded::Recorded, recording::RecordingScope},
     rates::{
         compounding::Compounding,
         yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,

@@ -2,11 +2,10 @@ use crate::{
     ad::scalar::Scalar,
     math::probability::normcdf::norm_cdf,
     models::{
-        hullwhite::{
-            hullwhitecalibration::HullWhiteTimeDependentVolatility,
-            hullwhitecalibrationquality::HullWhiteCalibrationQuality,
+        hullwhite::hullwhitecalibration::{
+            HullWhiteCalibrationQuality, HullWhiteTimeDependentVolatility,
         },
-        montecarloengine::PathGenerator,
+        pathgeneratormodel::PathGeneratorModel,
     },
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     utils::errors::{QSError, Result},
@@ -32,7 +31,7 @@ const FORWARD_DIFFERENCE_STEP: f64 = 1.0 / 365.0;
 /// [`LGMRateModel`](crate::models::lgm::lgmcomponents::LGMRateModel) supports
 /// zero mean reversion.
 ///
-/// [`PathGenerator::generate`] uses exact Gaussian transitions, including
+/// [`PathGeneratorModel::generate`] uses exact Gaussian transitions, including
 /// the zero mean-reversion limit. The short rate is the Gaussian state plus
 /// the initial forward and the covariance of the state with its time integral.
 /// The forward is estimated over a 1/365-year interval on the input curve.
@@ -472,7 +471,7 @@ impl PathMoments {
     }
 }
 
-impl PathGenerator<f64> for HullWhite<'_, f64> {
+impl PathGeneratorModel<f64> for HullWhite<'_, f64> {
     /// Simulates short rates at nondecreasing year fractions under the risk-neutral measure.
     ///
     /// Each standard-normal draw drives the exact Gaussian transition since
@@ -523,11 +522,21 @@ impl PathGenerator<f64> for HullWhite<'_, f64> {
 mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
-    use super::*;
+    use super::HullWhite;
     use crate::{
         math::{interpolation::interpolator::Interpolator, random::fill_std_normal},
-        rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
+        models::{
+            brownianmotion::brownianmotionmodel::BrownianMotion,
+            hullwhite::hullwhitecalibration::HullWhiteTimeDependentVolatility,
+            lgm::lgmcomponents::LGMRateModel, pathgeneratormodel::PathGeneratorModel,
+        },
+        rates::yieldtermstructure::{
+            discounttermstructure::DiscountTermStructure,
+            interestratestermstructure::InterestRatesTermStructure,
+        },
         time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
+        utils::errors::{QSError, Result},
+        volatility::volatilitysource::ConstantVolatility,
     };
 
     const RATE: f64 = 0.03;
@@ -776,16 +785,12 @@ mod tests {
 
     #[test]
     fn all_generators_reject_misaligned_buffers_before_writing() -> Result<()> {
-        use crate::{
-            models::{brownianmotion::BrownianMotion, lgm::lgmcomponents::LGMRateModel},
-            volatility::volatilitysource::ConstantVolatility,
-        };
         let curve = flat_curve()?;
         let hull_white = HullWhite::new(ALPHA, &curve).with_constant_volatility(SIGMA);
         let lgm = LGMRateModel::new(ALPHA, SIGMA, &curve);
         let brownian =
             BrownianMotion::new(100.0, 0.03, Box::new(ConstantVolatility::new(0.2)), None);
-        let models: [&dyn PathGenerator<f64>; 3] = [&hull_white, &lgm, &brownian];
+        let models: [&dyn PathGeneratorModel<f64>; 3] = [&hull_white, &lgm, &brownian];
         for model in models {
             for (draw_count, output_count) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
                 let mut output = vec![42.0; output_count];

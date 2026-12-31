@@ -2,11 +2,13 @@
 
 use crate::{
     core::{
-        cashflowaggregation::{CashflowAggregator, GrossCashflowAggregator},
         evaluationresults::EvaluationResults,
-        makeportfolioaccumulator::MakePortfolioAccumulator,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
-        portfolio::{Portfolio, PortfolioAccumulator},
+        portfolio::{
+            cashflowaggregation::{CashflowAggregator, GrossCashflowAggregator},
+            makeportfolioaccumulator::MakePortfolioAccumulator,
+            tradeportfolio::{Portfolio, PortfolioAccumulator},
+        },
         pricer::Pricer,
         request::Request,
     },

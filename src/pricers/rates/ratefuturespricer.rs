@@ -1,5 +1,8 @@
 use crate::{
-    ad::{Recorded, Recording, RecordingScope},
+    ad::{
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
     core::{
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
@@ -197,7 +200,7 @@ impl Pricer for RateFuturesPricer {
 mod tests {
     use super::RateFuturesPricer;
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{
             elements::curveelement::DiscountCurveElement,
             evaluationresults::EvaluationResults,

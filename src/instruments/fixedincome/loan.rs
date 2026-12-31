@@ -6,7 +6,7 @@ use crate::{
     core::{
         collateral::Discountable,
         instrument::{AssetClass, Instrument},
-        marketdatahandling::forwardraterequest::ForwardRateRequest,
+        marketdatahandling::marketrequesttypes::forwardraterequest::ForwardRateRequest,
         request::LegsProvider,
         trade::{Side, Trade},
     },

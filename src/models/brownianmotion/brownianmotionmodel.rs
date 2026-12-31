@@ -1,14 +1,15 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     math::probability::{
-        norm_pdf::FRAC_1_SQRT_2PI,
         normcdf::{norm_cdf, NormCDF},
+        normpdf::FRAC_1_SQRT_2PI,
     },
     models::{
-        montecarloengine::{PathGenerator, TimeDependentVolatility},
+        pathgeneratormodel::PathGeneratorModel,
         utils::{black_call, black_call_ad, black_put, black_put_ad, d1_d2, d1_d2_ad},
     },
     utils::errors::{QSError, Result},
+    volatility::volatilitysource::TimeDependentVolatility,
 };
 
 /// Geometric Brownian motion with continuous rate and dividend-yield inputs.
@@ -95,7 +96,7 @@ impl BrownianMotion<f64> {
     /// discounting nor spot-to-forward scaling is included.
     ///
     /// ```
-    /// use quantsupport::models::brownianmotion::brownianmotionmodel::BrownianMotion;
+    /// use quantsupport::prelude::*;
     ///
     /// let call = BrownianMotion::<f64>::delta(100.0, 100.0, 0.20, 1.0, true)?;
     /// let put_magnitude = BrownianMotion::<f64>::delta(100.0, 100.0, 0.20, 1.0, false)?;
@@ -282,7 +283,7 @@ impl BrownianMotion<Recorded> {
     }
 }
 
-impl PathGenerator<f64> for BrownianMotion<f64> {
+impl PathGeneratorModel<f64> for BrownianMotion<f64> {
     /// Evolves GBM from time zero, sampling volatility at each step's end.
     ///
     /// Times are year fractions and draws are standard normals. Nonnegative,
@@ -320,8 +321,11 @@ impl PathGenerator<f64> for BrownianMotion<f64> {
 mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
-    use super::*;
-    use crate::{math::random::fill_std_normal, volatility::volatilitysource::ConstantVolatility};
+    use super::BrownianMotion;
+    use crate::{
+        math::random::fill_std_normal, models::pathgeneratormodel::PathGeneratorModel,
+        utils::errors::Result, volatility::volatilitysource::ConstantVolatility,
+    };
 
     type Bm = BrownianMotion<f64>;
 

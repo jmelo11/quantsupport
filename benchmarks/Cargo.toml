@@ -9,6 +9,7 @@ readme = "../README.md"
 keywords = ["finance", "quant"]
 categories = ["finance"]
 publish = false
+autobins = false
 
 [dependencies]
 quantsupport = { path = ".." }
@@ -20,13 +21,33 @@ criterion = { version = "0.5", features = ["html_reports"] }
 pprof = { version = "0.15", features = ["prost-codec", "criterion"] }
 
 [[bench]]
-name = "swap_pfe"
-harness = false
-
-[[bench]]
 name = "ad_core"
+path = "src/bin/ad_core.rs"
 harness = false
 
-[[bench]]
-name = "xva_pricing"
+[[bin]]
+name = "engine_benchmark"
+path = "src/bin/engine_benchmark.rs"
+
+[[bin]]
+name = "monte_carlo_benchmark"
+path = "src/bin/monte_carlo_benchmark.rs"
+
+[[bin]]
+name = "pricing_benchmark"
+path = "src/bin/pricing_benchmark.rs"
+
+# Cargo bench runs Criterion on the same targets used for JSON comparisons.
+[[bin]]
+name = "pfe_benchmark"
+path = "src/bin/pfe_benchmark.rs"
+bench = true
+test = false
+harness = false
+
+[[bin]]
+name = "xva_benchmark"
+path = "src/bin/xva_benchmark.rs"
+bench = true
+test = false
 harness = false

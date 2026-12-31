@@ -563,7 +563,8 @@ impl<T: Scalar> MakeInstrument for MakeSteppedCouponBond<T> {
 mod tests {
     use super::*;
     use crate::{
-        ad::Recorded, indices::marketindex::MarketIndex, instruments::cashflows::cashflow::Cashflow,
+        ad::recorded::Recorded, indices::marketindex::MarketIndex,
+        instruments::cashflows::cashflow::Cashflow,
     };
 
     #[test]

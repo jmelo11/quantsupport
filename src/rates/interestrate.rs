@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
     utils::errors::{QSError, Result},
 };
@@ -358,7 +358,10 @@ impl InterestRate<Recorded> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ad::{Recorded, Recording, RecordingScope},
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
         rates::{
             compounding::Compounding,
             interestrate::{InterestRate, RateDefinition},

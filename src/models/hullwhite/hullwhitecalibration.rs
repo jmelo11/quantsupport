@@ -1,5 +1,6 @@
 //! Calibrates Hull–White short-rate volatilities and measures the pricing errors of the fitted schedule.
 
+use super::{hullwhitemodel::HullWhite, parameters::hull_white_piecewise_variance};
 use crate::{
     ad::scalar::Scalar,
     calibration::{
@@ -10,10 +11,7 @@ use crate::{
         bisection::Bisection,
         solvertraits::{ContFunc, SolutionStatus},
     },
-    models::{
-        montecarloengine::TimeDependentVolatility,
-        utils::{bachelier_call, black_call, swap_annuity_from_curve},
-    },
+    models::utils::{bachelier_call, black_call, swap_annuity_from_curve},
     quotes::{
         calibrationinstrument::CalibrationInstrument,
         quote::{CalibrationInstrumentType, Level, Quote},
@@ -23,12 +21,11 @@ use crate::{
     time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
-        modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+        calibration::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
         volatilityindexing::{Strike, VolatilityType},
+        volatilitysource::TimeDependentVolatility,
     },
 };
-
-use super::{hullwhitemodel::HullWhite, parameters::hull_white_piecewise_variance};
 
 /// Compares the market and Hull–White prices of one caplet or swaption at its expiry.
 ///
@@ -864,25 +861,33 @@ impl HullWhite<'_, f64> {
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc, str::FromStr};
 
-    use super::*;
+    use super::{bootstrap_variances, HullWhiteTimeDependentVolatility};
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{
             elements::volatilitysurfaceelement::VolatilitySurfaceElement,
             marketdatahandling::constructedelementstore::ConstructedElementStore,
         },
         indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
-        models::hullwhite::hullwhitemodel::HullWhite,
+        models::{hullwhite::hullwhitemodel::HullWhite, utils::bachelier_call},
         quotes::{
-            quote::{Quote, QuoteDetails, QuoteLevels},
+            quote::{Level, Quote, QuoteDetails, QuoteLevels},
             quotestore::QuoteStore,
         },
-        rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
+        rates::yieldtermstructure::{
+            discounttermstructure::DiscountTermStructure,
+            interestratestermstructure::InterestRatesTermStructure,
+        },
+        time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
+        utils::errors::{QSError, Result},
         volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-            modelcalibration::{CalibrationBasket, CalibrationSource},
-            volatilityindexing::{F64Key, SmileType, VolatilityType},
+            calibration::modelcalibration::{
+                CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration,
+            },
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
+            volatilitysource::TimeDependentVolatility,
         },
     };
 
@@ -1018,15 +1023,15 @@ mod tests {
     fn interval_volatilities_include_the_previous_quote_in_risk() -> Result<()> {
         for alpha in [0.0, 0.1] {
             let fits = [(0.5, 0.01, 1.0), (1.0, 0.012, 1.0), (1.5, 0.012, 1.0)];
-            let (_, jacobian) = super::bootstrap_variances(alpha, &fits)?;
+            let (_, jacobian) = bootstrap_variances(alpha, &fits)?;
             for column in 0..fits.len() {
                 let mut up = fits;
                 let mut down = fits;
                 let bump = 1e-7;
                 up[column].1 += bump;
                 down[column].1 -= bump;
-                let (high, _) = super::bootstrap_variances(alpha, &up)?;
-                let (low, _) = super::bootstrap_variances(alpha, &down)?;
+                let (high, _) = bootstrap_variances(alpha, &up)?;
+                let (low, _) = bootstrap_variances(alpha, &down)?;
                 for row in 0..fits.len() {
                     let bumped = (high[row].1 - low[row].1) / (2.0 * bump);
                     assert!((jacobian[row][column] - bumped).abs() < 1e-8);
@@ -1039,7 +1044,7 @@ mod tests {
     #[test]
     fn impossible_expiry_variances_are_rejected() {
         for second in [(1.0, 0.01, 1.0), (2.0, 0.001, 1.0)] {
-            assert!(super::bootstrap_variances(0.1, &[(1.0, 0.02, 1.0), second]).is_err());
+            assert!(bootstrap_variances(0.1, &[(1.0, 0.02, 1.0), second]).is_err());
         }
     }
 
@@ -1239,8 +1244,6 @@ mod tests {
 
     #[test]
     fn normal_and_black_quotes_calibrate_to_same_sigma() -> Result<()> {
-        use crate::models::utils::bachelier_call;
-
         let (mut quote_store, curve, _) = setup()?;
         let black_ids: Vec<String> = QUOTE_IDS.iter().map(ToString::to_string).collect();
 

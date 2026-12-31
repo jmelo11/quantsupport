@@ -1,6 +1,8 @@
-use crate::utils::errors::{QSError, Result};
-use nalgebra::{DMatrix, DVector};
 use std::ops::Sub;
+
+use nalgebra::{DMatrix, DVector};
+
+use crate::utils::errors::{QSError, Result};
 
 /// Dense matrix alias used by solver interfaces.
 pub type Matrix<T> = Vec<Vec<T>>;

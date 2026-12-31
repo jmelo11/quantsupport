@@ -1,12 +1,14 @@
 use std::cell::{Ref, RefCell, RefMut};
 
-use super::PillarSource;
 use crate::{
-    ad::Recorded,
-    core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
+    ad::recorded::Recorded,
+    core::{
+        marketdatahandling::constructedelementstore::SharedElement,
+        pillars::{PillarSource, Pillars},
+    },
     indices::marketindex::MarketIndex,
     utils::errors::{QSError, Result},
-    volatility::volatilitysurface::VolatilitySurface,
+    volatility::surfaces::volatilitysurface::VolatilitySurface,
 };
 
 /// [`ADVolatilitySurfaceElement`] is a trait to identify AD-enable volatility surfaces.

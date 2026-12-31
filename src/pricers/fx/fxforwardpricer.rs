@@ -1,14 +1,13 @@
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{fixingrequest::FixingRequest, fxrequest::FXRequest},
         },
         pillars::Pillars,
         pricer::Pricer,
@@ -427,7 +426,7 @@ impl Pricer for FXForwardPricer {
 mod tests {
     use super::FXForwardPricer;
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{
             collateral::DiscountPolicy,
             elements::curveelement::DiscountCurveElement,

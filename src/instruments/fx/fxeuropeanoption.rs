@@ -10,9 +10,9 @@ use crate::{
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::Strike,
-    xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim,
-        makecontigentclaim::MakeContingentClaim,
+    xva::claims::{
+        claimevaluationstrategy::ClaimEvaluationStrategy, contingentclaim::ContingentClaim,
+        makecontingentclaim::MakeContingentClaim,
     },
 };
 
@@ -165,7 +165,7 @@ impl FXEuropeanOptionTrade {
 
     /// Decomposes the FX option trade into contingent claims.
     ///
-    /// Produces a single [`ContingentClaim`] with a [`SpotPayoff`](crate::xva::claimevaluationstrategy::ClaimEvaluationStrategy::SpotPayoff) strategy:
+    /// Produces a single [`ContingentClaim`] with a [`SpotPayoff`](ClaimEvaluationStrategy::SpotPayoff) strategy:
     /// - Call: `max(S − K, 0)`
     /// - Put:  `max(K − S, 0)`
     ///

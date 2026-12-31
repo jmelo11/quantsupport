@@ -1,7 +1,7 @@
 //! Pricing-context orchestration for generated horizon markets.
 
 use crate::{
-    ad::RecordingScope,
+    ad::recording::RecordingScope,
     core::{
         marketdatahandling::{
             constructedelementstore::ConstructedElementStore, marketview::MarketView,
@@ -126,7 +126,10 @@ impl MarketView<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ad::{Recorded, Recording},
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
         calibration::impliedquote::ImpliedQuotePricer,
         core::{
             elements::curveelement::{DiscountCurveElement, DividendCurveElement},
@@ -142,8 +145,8 @@ mod tests {
                 constructedelementrequest::ConstructedElementRequest,
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketDataProvider, MarketDataRequest},
+                marketsnapshot::MarketSnapshot,
             },
-            marketsnapshot::MarketSnapshot,
             pricer::Pricer,
             pricingcontext::PricingContext,
             request::Request,
@@ -203,9 +206,9 @@ mod tests {
         },
         utils::errors::{QSError, Result},
         volatility::{
-            volatilitycubeconfiguration::VolatilityCubeConfiguration,
+            cubes::volatilitycubeconfiguration::VolatilityCubeConfiguration,
+            surfaces::volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
             volatilityindexing::{SmileType, Strike, VolatilityType},
-            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
         },
     };
     use std::{cell::RefCell, rc::Rc};
@@ -744,7 +747,7 @@ mod tests {
         for curve in [Fixture::curve(&before)?, Fixture::curve(&after)?] {
             assert!(curve.curve().discount_factor(maturity)?.value() < unshocked);
         }
-        let _scope = crate::ad::RecordingScope::new();
+        let _scope = RecordingScope::new();
         Recording::start();
         let mut input = Recorded::new(2.0);
         input.register_input();

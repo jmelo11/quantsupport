@@ -250,7 +250,6 @@ input and rejects an input that would take the other branch:
 ```rust
 # extern crate quantsupport;
 use quantsupport::prelude::*;
-use quantsupport::ad::CompileError;
 
 let program = CompiledProgram::trace(&[1.0], 1, |x| {
     let value = if x[0] > 0.0 { x[0] * x[0] } else { -x[0] };
@@ -366,11 +365,11 @@ risk only.
 | Implementation | Responsibility |
 | --- | --- |
 | [recorded.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/recorded.rs), [recording.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/recording.rs) | Scalar recording, capture ownership, export and ordinary-pricer code reuse |
-| [operation.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/operation.rs), [graph.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/graph.rs) | Indexed instructions, graph validation, pruning and symbolic directional derivatives |
-| [jit.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/jit.rs), [nativekernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/nativekernel.rs) | Forward/reverse lowering, native ABI, checked buffers and executable-memory ownership |
-| [gradientkernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/gradientkernel.rs) | Partitioned first-order execution and shared native blocks |
-| [compiledkernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiledkernel.rs), [compiledprogram.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiledprogram.rs) | Reusable scalar/path kernels, derivative orders and guarded multi-output programs |
-| [compiledfunction.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiledfunction.rs), [implicitderivatives.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/implicitderivatives.rs) | Vector residuals, Jacobians and derivatives through calibration |
+| [operation.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/expressions/operation.rs), [graph.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/expressions/graph.rs) | Indexed instructions, graph validation, pruning and symbolic directional derivatives |
+| [jit.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiler/jit.rs), [nativekernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiler/nativekernel.rs) | Forward/reverse lowering, native ABI, checked buffers and executable-memory ownership |
+| [gradientkernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/compiler/gradientkernel.rs) | Partitioned first-order execution and shared native blocks |
+| [compiledkernel.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/execution/compiledkernel.rs), [compiledprogram.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/execution/compiledprogram.rs) | Reusable scalar/path kernels, derivative orders and guarded multi-output programs |
+| [compiledfunction.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/execution/compiledfunction.rs), [implicitderivatives.rs](https://github.com/jmelo11/quantsupport/blob/main/src/ad/implicitderivatives.rs) | Vector residuals, Jacobians and derivatives through calibration |
 
 The [benchmark runners](https://github.com/jmelo11/quantsupport/blob/main/tools/README.md#benchmarks)
 time recording, compilation, market refresh, and repeated native runs

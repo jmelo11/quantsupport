@@ -4,15 +4,18 @@
 //! [`SimulationBuilder`](crate::simulations::simulationbuilder::SimulationBuilder)).
 
 use crate::{
-    ad::{Recorded, Recording, RecordingScope},
+    ad::{
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::fxrequest::FXRequest,
         },
         pricer::Pricer,
         pricerstate::PricerState,
@@ -318,7 +321,7 @@ mod tests {
         instruments::equity::equityeuropeanoption::EquityEuropeanOption,
         math::interpolation::interpolator::Interpolator,
         models::{
-            brownianmotion::BrownianMotion,
+            brownianmotion::brownianmotionmodel::BrownianMotion,
             modelconfiguration::{
                 LognormalModelParameters, ModelConfiguration, ParameterSource,
                 SimulationConfiguration,

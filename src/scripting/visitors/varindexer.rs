@@ -23,7 +23,7 @@ use std::{
 };
 
 use crate::{
-    core::marketdatahandling::{
+    core::marketdatahandling::marketrequesttypes::{
         discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest,
         fxrequest::FXRequest, spotrequest::SpotRequest,
     },

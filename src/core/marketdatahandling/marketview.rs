@@ -32,9 +32,9 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
     volatility::{
-        modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
-        volatilitycubebuilder::VolatilityCubeBuilder,
-        volatilitysurfacebuilder::VolatilitySurfaceBuilder,
+        calibration::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+        cubes::volatilitycubebuilder::VolatilityCubeBuilder,
+        surfaces::volatilitysurfacebuilder::VolatilitySurfaceBuilder,
     },
 };
 
@@ -711,13 +711,19 @@ impl MarketDataProvider for MarketView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prelude::{
-        CurveConfiguration, QuoteStore, Recorded, Recording, ScenarioType, Shock,
-    };
     use crate::{
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
         currencies::currency::Currency,
         math::interpolation::interpolator::Interpolator,
-        quotes::quote::{Quote, QuoteLevels},
+        quotes::{
+            quote::{Quote, QuoteLevels},
+            quotestore::QuoteStore,
+            scenario::{ScenarioType, Shock},
+        },
+        rates::bootstrapping::curveconfiguration::CurveConfiguration,
         time::daycounter::DayCounter,
     };
 
@@ -906,7 +912,7 @@ mod tests {
     fn unchanged_curve_copies_detach_recorded_inputs_and_preserve_base_pillars() -> Result<()> {
         let mut context = context()?;
         context.initialize()?;
-        let _scope = crate::ad::RecordingScope::new();
+        let _scope = RecordingScope::new();
         Recording::start();
         let mut base = context
             .constructed_elements()

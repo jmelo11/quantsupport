@@ -3,7 +3,7 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::{
         elements::curveelement::{
             ADCurveElement, CreditCurveElement, DiscountCurveElement, DividendCurveElement,
@@ -244,7 +244,7 @@ impl AdvanceInTime for CreditCurveElement {
 }
 
 /// Rebuilds composite curves from their advanced component curves.
-pub struct CompositeAdvancer<'a> {
+pub(super) struct CompositeAdvancer<'a> {
     source: &'a PricingContext,
     configuration: &'a ForwardMarketConfiguration,
 }

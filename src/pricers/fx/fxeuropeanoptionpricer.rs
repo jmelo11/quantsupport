@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 
 use crate::{
-    ad::{Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::fxrequest::FXRequest,
         },
         pillars::Pillars,
         pricer::Pricer,
@@ -21,7 +21,7 @@ use crate::{
     instruments::{
         equity::equityeuropeanoption::EuroOptionType, fx::fxeuropeanoption::FXEuropeanOptionTrade,
     },
-    models::brownianmotion::BrownianMotion,
+    models::brownianmotion::brownianmotionmodel::BrownianMotion,
     utils::errors::{QSError, Result},
 };
 
@@ -333,7 +333,7 @@ mod tests {
     };
 
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{
             collateral::DiscountPolicy,
             elements::{
@@ -363,7 +363,7 @@ mod tests {
         time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
         utils::errors::{QSError, Result},
         volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
             volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
         },
     };

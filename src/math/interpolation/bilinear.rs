@@ -1,6 +1,5 @@
-use crate::ad::{scalar::Scalar, Recorded};
-
-use super::extrapolation::ExtrapolationPolicy;
+use super::{extrapolation::ExtrapolationPolicy, multilinear::PreparedGrid};
+use crate::ad::{recorded::Recorded, scalar::Scalar};
 
 /// Numeric behavior required for bilinear interpolation.
 pub trait BilinearValue: Scalar {
@@ -70,7 +69,7 @@ impl BilinearInterpolator {
         points: Vec<BilinearPoint<T>>,
         extrapolation: ExtrapolationPolicy,
     ) -> Option<T> {
-        super::multilinear::interpolate(
+        PreparedGrid::interpolate_points(
             [x, y],
             points
                 .into_iter()
@@ -83,11 +82,8 @@ impl BilinearInterpolator {
 
 #[cfg(test)]
 mod tests {
-    use super::ExtrapolationPolicy;
-    use crate::{
-        ad::Recorded,
-        math::interpolation::bilinear::{BilinearInterpolator, BilinearPoint},
-    };
+    use super::{BilinearInterpolator, BilinearPoint};
+    use crate::{ad::recorded::Recorded, math::interpolation::extrapolation::ExtrapolationPolicy};
 
     fn point(x: f64, y: f64) -> BilinearPoint<f64> {
         BilinearPoint {

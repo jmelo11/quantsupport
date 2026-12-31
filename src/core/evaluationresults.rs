@@ -1,11 +1,12 @@
+use std::collections::HashMap;
+
 use crate::{
-    core::cashflowaggregation::CouponDetails,
+    core::portfolio::cashflowaggregation::CouponDetails,
     currencies::currency::Currency,
     rates::interestrate::{InterestRate, RateDefinition},
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::collections::HashMap;
 
 /// Classifies payments in cashflow reports and portfolio totals.
 ///

@@ -1,3 +1,5 @@
+//! Strike coordinates and quoting conventions shared by volatility surfaces and cubes.
+
 use std::{cmp::Ordering, hash::Hash};
 
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,7 @@ impl Strike {
     /// For example, a 25 bp rate offset is `0.0025` in decimal units.
     ///
     /// ```
-    /// use quantsupport::volatility::volatilityindexing::Strike;
+    /// use quantsupport::prelude::*;
     ///
     /// let forward = 0.04;
     /// assert_eq!(Strike::Absolute(0.03).resolve(forward), 0.03);

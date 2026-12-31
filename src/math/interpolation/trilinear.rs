@@ -1,6 +1,7 @@
+use super::{
+    bilinear::BilinearValue, extrapolation::ExtrapolationPolicy, multilinear::PreparedGrid,
+};
 use crate::ad::scalar::Scalar;
-
-use super::{bilinear::BilinearValue, extrapolation::ExtrapolationPolicy};
 
 /// Input point for trilinear interpolation.
 #[derive(Clone)]
@@ -60,7 +61,7 @@ impl TrilinearInterpolator {
         points: Vec<TrilinearPoint<T>>,
         extrapolation: ExtrapolationPolicy,
     ) -> Option<T> {
-        super::multilinear::interpolate(
+        PreparedGrid::interpolate_points(
             [x, y, z],
             points
                 .into_iter()
@@ -73,10 +74,11 @@ impl TrilinearInterpolator {
 
 #[cfg(test)]
 mod tests {
-    use super::ExtrapolationPolicy;
     use super::{TrilinearInterpolator, TrilinearPoint};
-    use crate::ad::Recorded;
-    use crate::ad::Recording;
+    use crate::{
+        ad::{recorded::Recorded, recording::Recording},
+        math::interpolation::extrapolation::ExtrapolationPolicy,
+    };
 
     fn linear_value(x: f64, y: f64, z: f64) -> f64 {
         [1.0, 2.0 * x, 3.0 * y, 4.0 * z].into_iter().sum()

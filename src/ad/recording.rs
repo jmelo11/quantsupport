@@ -42,7 +42,7 @@ impl Drop for RecordingScope {
 mod tests {
     use super::{Recording, RecordingScope};
     use crate::{
-        ad::{CompileError, Graph, Recorded},
+        ad::{compiler::compileerror::CompileError, expressions::graph::Graph, recorded::Recorded},
         utils::errors::Result,
     };
 

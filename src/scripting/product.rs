@@ -20,7 +20,7 @@ This attribution and license notice must be preserved at the top of this file.
 use std::sync::Arc;
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::trade::Side,
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
@@ -31,10 +31,12 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
     xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy,
-        contigentclaim::ContingentClaim,
-        makecontigentclaim::{IntoContingentClaims, MakeContingentClaim},
-        visitors::{marketmodel::SimulationResponse, preprocessorexecutor::SimulationRequest},
+        claims::{
+            claimevaluationstrategy::ClaimEvaluationStrategy,
+            contingentclaim::ContingentClaim,
+            makecontingentclaim::{IntoContingentClaims, MakeContingentClaim},
+        },
+        processors::{marketmodel::SimulationResponse, preprocessorexecutor::SimulationRequest},
     },
 };
 
@@ -239,23 +241,30 @@ fn collect_payments(
 mod tests {
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-    use super::*;
+    use super::ScriptedProduct;
     use crate::{
+        ad::recorded::Recorded,
         core::{
             elements::curveelement::DiscountCurveElement,
             marketdatahandling::constructedelementstore::ConstructedElementStore,
             pricingcontext::PricingContext,
         },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
         math::interpolation::interpolator::Interpolator,
         models::modelconfiguration::{GaussianRateModelParameters, ParameterSource},
         quotes::quotestore::QuoteStore,
         rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
-        scripting::nodes::event::CodedEvent,
-        time::{daycounter::DayCounter, enums::Frequency},
+        scripting::nodes::event::{CodedEvent, EventStream},
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::{QSError, Result},
         xva::{
-            csa::CSATerms,
-            engine::{LGMModelConfig, XVAEngine, XVAEngineConfig},
-            nettingset::NettingSet,
+            claims::claimevaluationstrategy::ClaimEvaluationStrategy,
+            engine::{
+                configuration::{LGMModelConfig, XVAEngineConfig},
+                xvaengine::XVAEngine,
+            },
+            netting::{csa::CSATerms, nettingset::NettingSet},
         },
     };
 

@@ -72,14 +72,15 @@ requires one finite slope per input. Handle these errors before reporting risk.
 
 ## Recording, compiling and executing a calculation
 
-The AD types are in `quantsupport::ad`:
+Import the AD types from `quantsupport::prelude` to record a calculation
+and reuse it with different inputs.
 
 - `Recorded` is the scalar type that records operations.
 - `Graph` stores a recorded calculation.
 - `CompiledKernel` holds the generated machine code.
 
-Use them when you have your own calculation that you want to run many times
-with different inputs. There are three steps:
+For a fixed formula, you can record and compile once, then repeat the last
+step for each set of market inputs.
 
 1. **Record.** `Graph::trace` or `Graph::try_trace` runs a Rust closure with
    recorded inputs and stores its operations. The sample input values are used
@@ -97,7 +98,6 @@ and the continuously compounded dividend yield:
 ```rust
 # extern crate quantsupport;
 use quantsupport::prelude::*;
-use quantsupport::models::utils::black_call_scalar;
 
 let inputs = [100.0, 0.03, 0.20, 0.01];
 let graph = Graph::try_trace(&inputs, |x| {

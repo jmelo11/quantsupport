@@ -1,14 +1,16 @@
 use crate::{
-    ad::{Recorded, Recording, RecordingScope},
+    ad::{
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{fixingrequest::FixingRequest, fxrequest::FXRequest},
         },
         pricer::Pricer,
         pricerstate::PricerState,
@@ -1205,7 +1207,8 @@ mod tests {
 mod reporting_tests {
     use crate::{
         core::{
-            evaluator::Evaluator, marketdatahandling::fxrequest::FXRequest, pricer::ErasedPricer,
+            evaluator::Evaluator, marketdatahandling::marketrequesttypes::fxrequest::FXRequest,
+            pricer::ErasedPricer,
         },
         prelude::*,
         utils::errors::{QSError, Result},

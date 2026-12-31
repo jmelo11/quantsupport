@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::Interpolator,
     rates::{compounding::Compounding, interestrate::RateDefinition},
@@ -174,7 +174,7 @@ impl ADCurveElement for TenorBasedZeroRateTermStructure<Recorded> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ad::Recording;
+    use crate::ad::recording::Recording;
     use crate::time::enums::TimeUnit;
 
     #[test]

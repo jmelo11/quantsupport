@@ -22,18 +22,21 @@ use crate::{
     indices::marketindex::MarketIndex,
     math::random::fill_std_normal,
     models::{
-        brownianmotion::BrownianMotion,
+        brownianmotion::brownianmotionmodel::BrownianMotion,
         hullwhite::hullwhitemodel::HullWhite,
         lgm::lgmcomponents::LGMRateModel,
         modelconfiguration::{ModelConfiguration, ParameterSource, SimulationConfiguration},
-        montecarloengine::{PathGenerator, TimeDependentVolatility},
+        pathgeneratormodel::PathGeneratorModel,
     },
     quotes::{fixingstore::FixingStore, quote::Level, quoteselector::QuoteSelector},
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     simulations::generatedsimulation::GeneratedMonteCarloSimulation,
     time::{date::Date, schedule::MakeSchedule},
     utils::errors::{QSError, Result},
-    volatility::volatilitysource::{bootstrap_black_term_volatility, ConstantVolatility},
+    volatility::{
+        calibration::blacktermvolatility::bootstrap_black_term_volatility,
+        volatilitysource::{ConstantVolatility, TimeDependentVolatility},
+    },
 };
 
 /// Builds [`MonteCarloSimulationElement`]s from serde-enabled
@@ -197,7 +200,7 @@ impl SimulationBuilder {
 /// Generates `n_paths` scenarios from the model using deterministic,
 /// seed-driven standard-normal draws.
 fn generate_paths(
-    model: &dyn PathGenerator<f64>,
+    model: &dyn PathGeneratorModel<f64>,
     times: &[f64],
     n_paths: usize,
     seed: u64,
@@ -218,25 +221,36 @@ fn generate_paths(
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-    use super::*;
+    use super::SimulationBuilder;
     use crate::{
-        ad::Recorded,
-        core::elements::{
-            curveelement::DiscountCurveElement, volatilitysurfaceelement::VolatilitySurfaceElement,
+        ad::recorded::Recorded,
+        core::{
+            elements::{
+                curveelement::DiscountCurveElement,
+                volatilitysurfaceelement::VolatilitySurfaceElement,
+            },
+            marketdatahandling::constructedelementstore::ConstructedElementStore,
         },
+        indices::marketindex::MarketIndex,
+        math::interpolation::interpolator::Interpolator,
+        models::modelconfiguration::{
+            GaussianRateModelParameters, LognormalModelParameters, ModelConfiguration,
+            ParameterSource, SimulationConfiguration,
+        },
+        quotes::{fixingstore::FixingStore, quote::Level, quotestore::QuoteStore},
         rates::yieldtermstructure::discounttermstructure::DiscountTermStructure,
-        time::{daycounter::DayCounter, enums::Frequency, enums::TimeUnit, period::Period},
+        time::{
+            date::Date,
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::{QSError, Result},
         volatility::{
-            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-            modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+            calibration::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
             volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
         },
-    };
-    use crate::{
-        math::interpolation::interpolator::Interpolator,
-        models::modelconfiguration::{GaussianRateModelParameters, LognormalModelParameters},
-        quotes::quotestore::QuoteStore,
-        time::date::Date,
     };
 
     fn reference_date() -> Date {

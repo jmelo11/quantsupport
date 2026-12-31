@@ -1,5 +1,5 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         instrument::Instrument,
         request::LegsProvider,
@@ -10,7 +10,7 @@ use crate::{
     instruments::cashflows::leg::Leg,
     time::date::Date,
     utils::errors::Result,
-    xva::makecontigentclaim::IntoContingentClaims,
+    xva::claims::{contingentclaim::ContingentClaim, makecontingentclaim::IntoContingentClaims},
 };
 
 /// A [`Swap`] represents a vanilla fixed-float interest rate swap with two legs:
@@ -201,9 +201,7 @@ impl SwapTrade<f64> {
     ///
     /// # Errors
     /// Returns an error if claim construction fails.
-    pub fn into_contingent_claims(
-        &self,
-    ) -> Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
+    pub fn into_contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
         let trade_id = self.instrument().identifier();
         self.legs().into_contingent_claims(&trade_id)
     }

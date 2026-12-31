@@ -3,7 +3,6 @@
 //! Run: `cargo run --release -p benchmarks --bin pricing_benchmark -- [bond|equity|all] [samples] [repeats]`
 //! Build each branch with the same pinned compiler and run binaries sequentially.
 
-use quantsupport::{prelude::*, volatility::volatilityindexing::F64Key};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
@@ -14,6 +13,9 @@ use std::{
     result::Result as StdResult,
     time::Instant,
 };
+
+use quantsupport::prelude::*;
+
 type BenchmarkScalar = Recorded;
 
 type BenchResult<T> = StdResult<T, Box<dyn Error>>;

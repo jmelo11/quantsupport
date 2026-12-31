@@ -1,7 +1,7 @@
 //! Contractual cashflows and issuer-call obstacles on an evolution time grid.
 use super::bondpricer::ResolvedCashflow;
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::pricerconfiguration::TimeGridConfiguration,
     instruments::{
         cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
@@ -13,7 +13,7 @@ use crate::{
 
 /// Issuer exercise payoff on a single date of the pricing grid.
 #[derive(Clone, Copy)]
-pub struct CallStep<T> {
+pub(super) struct CallStep<T> {
     /// Total exercise payoff including contractual payments through exercise.
     call_price: Option<T>,
 }
@@ -25,6 +25,7 @@ impl<T: Scalar> CallStep<T> {
     }
 
     /// Compares the complete continuation and exercise payments at this step.
+    #[must_use]
     pub fn apply(self, continuation: T, cashflow: T) -> T {
         let hold = continuation.add_val(cashflow);
         self.call_price
@@ -33,7 +34,7 @@ impl<T: Scalar> CallStep<T> {
 }
 
 /// Dated bond payments and exercise rights on a uniform pricing grid.
-pub struct BondEventGrid<T> {
+pub(super) struct BondEventGrid<T> {
     time_step: f64,
     cashflows: Vec<T>,
     calls: Vec<CallStep<T>>,
@@ -41,21 +42,25 @@ pub struct BondEventGrid<T> {
 
 impl<T> BondEventGrid<T> {
     /// Returns the year fraction between two successive valuation dates.
+    #[must_use]
     pub const fn time_step(&self) -> f64 {
         self.time_step
     }
 
     /// Returns the number of intervals from settlement to maturity.
+    #[must_use]
     pub const fn steps(&self) -> usize {
         self.cashflows.len() - 1
     }
 
     /// Returns contractual payments by grid point, including redemption at maturity.
+    #[must_use]
     pub const fn cashflows(&self) -> &[T] {
         self.cashflows.as_slice()
     }
 
     /// Returns the issuer's exercise opportunities by grid point.
+    #[must_use]
     pub const fn calls(&self) -> &[CallStep<T>] {
         self.calls.as_slice()
     }
@@ -74,140 +79,155 @@ fn call_principal(leg: &Leg<Recorded>, after_exercise: impl Fn(Date) -> bool) ->
         .try_fold(0.0, |total, amount| amount.map(|value| total + value))
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
-/// Maps contractual cashflows and issuer calls to the nearest points of a
-/// uniform time grid shared by the two callable engines.
-pub fn bond_event_grid<T: Scalar>(
-    leg: &Leg<Recorded>,
-    units: f64,
-    call_schedule: &[CallScheduleEntry],
-    cashflows: &[ResolvedCashflow<T>],
-    settlement_date: Date,
-    controls: TimeGridConfiguration,
-) -> Result<BondEventGrid<T>> {
-    let maturity_date = cashflows
-        .last()
-        .ok_or_else(|| QSError::InvalidValueErr("Bond has no remaining cashflows".into()))?
-        .payment_date();
-    let maturity_time = controls
-        .day_counter()
-        .year_fraction(settlement_date, maturity_date);
-    if maturity_time <= 0.0 {
-        return Err(QSError::InvalidValueErr(
-            "Callable bond maturity must follow settlement".into(),
-        ));
-    }
-    let target_steps = (maturity_time * controls.steps_per_year() as f64).ceil() as usize;
-    let steps = target_steps.clamp(1, controls.max_steps());
-    let time_step = maturity_time
-        / f64::from(
-            u32::try_from(steps)
-                .map_err(|_| QSError::InvalidValueErr("Bond time-step count exceeds u32".into()))?,
-        );
-    let step_for_date = |date: Date, can_be_maturity: bool| {
-        let time = controls.day_counter().year_fraction(settlement_date, date);
-        let raw = (time / maturity_time * steps as f64).round() as usize;
-        if can_be_maturity {
-            raw.clamp(1, steps)
-        } else {
-            raw.clamp(1, steps.saturating_sub(1).max(1))
+impl<T: Scalar> BondEventGrid<T> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    /// Maps contractual cashflows and issuer calls to the nearest points of a
+    /// uniform time grid shared by the two callable engines. Supply payments
+    /// after settlement in date order and the face amount `units` to which each
+    /// call price applies.
+    ///
+    /// # Errors
+    /// Returns an error for a missing or expired payment schedule, an excessive
+    /// step count, or when the principal at exercise cannot be determined or is
+    /// nonpositive.
+    pub fn new(
+        leg: &Leg<Recorded>,
+        units: f64,
+        call_schedule: &[CallScheduleEntry],
+        cashflows: &[ResolvedCashflow<T>],
+        settlement_date: Date,
+        controls: TimeGridConfiguration,
+    ) -> Result<Self> {
+        let maturity_date = cashflows
+            .last()
+            .ok_or_else(|| QSError::InvalidValueErr("Bond has no remaining cashflows".into()))?
+            .payment_date();
+        let maturity_time = controls
+            .day_counter()
+            .year_fraction(settlement_date, maturity_date);
+        if maturity_time <= 0.0 {
+            return Err(QSError::InvalidValueErr(
+                "Callable bond maturity must follow settlement".into(),
+            ));
         }
-    };
-
-    let mut step_cashflows = vec![T::zero(); steps + 1];
-    for cashflow in cashflows {
-        let step = step_for_date(cashflow.payment_date(), true);
-        step_cashflows[step] = step_cashflows[step].add_val(cashflow.amount());
-    }
-
-    let mut calls = vec![CallStep::new(); steps + 1];
-    for event in call_schedule
-        .iter()
-        .filter(|event| event.end_date() >= settlement_date)
-    {
-        let start_time = controls
-            .day_counter()
-            .year_fraction(settlement_date, event.date());
-        let end_time = controls
-            .day_counter()
-            .year_fraction(settlement_date, event.end_date());
-        let discrete = event.date() == event.end_date();
-        for (step, call) in calls.iter_mut().enumerate().take(steps) {
-            let time = maturity_time * step as f64 / steps as f64;
-            let eligible = if discrete {
-                if event.date() == settlement_date {
-                    step == 0
-                } else {
-                    step == step_for_date(event.date(), false)
-                }
+        let target_steps = (maturity_time * controls.steps_per_year() as f64).ceil() as usize;
+        let steps = target_steps.clamp(1, controls.max_steps());
+        let time_step = maturity_time
+            / f64::from(u32::try_from(steps).map_err(|_| {
+                QSError::InvalidValueErr("Bond time-step count exceeds u32".into())
+            })?);
+        let step_for_date = |date: Date, can_be_maturity: bool| {
+            let time = controls.day_counter().year_fraction(settlement_date, date);
+            let raw = (time / maturity_time * steps as f64).round() as usize;
+            if can_be_maturity {
+                raw.clamp(1, steps)
             } else {
-                time + 1.0e-12 >= start_time && time <= end_time + 1.0e-12
-            };
-            if !eligible {
-                continue;
+                raw.clamp(1, steps.saturating_sub(1).max(1))
             }
-            // Rounding to the grid must not move principal across exercise.
-            // A window exercises at the unrounded grid time, a discrete call
-            // at its contractual date.
-            let after_exercise = |date| {
-                if discrete {
-                    date > event.date()
-                } else {
-                    controls.day_counter().year_fraction(settlement_date, date) > time + 1.0e-12
-                }
-            };
-            let principal = call_principal(leg, after_exercise)?;
-            if principal <= 0.0 {
-                return Err(QSError::InvalidValueErr(format!(
-                    "No principal remains at bond exercise step {step}",
-                )));
-            }
-            let strike = T::scalar(event.strike() * principal / units);
-            let exercise = cashflows
-                .iter()
-                .filter(|payment| {
-                    step_for_date(payment.payment_date(), true) == step
-                        && !after_exercise(payment.payment_date())
-                })
-                .fold(strike, |value, payment| value.add_val(payment.amount()));
-            call.call_price = Some(
-                call.call_price
-                    .map_or(exercise, |existing: T| existing.min_val(exercise)),
-            );
-        }
-    }
+        };
 
-    Ok(BondEventGrid {
-        time_step,
-        cashflows: step_cashflows,
-        calls,
-    })
+        let mut step_cashflows = vec![T::zero(); steps + 1];
+        for cashflow in cashflows {
+            let step = step_for_date(cashflow.payment_date(), true);
+            step_cashflows[step] = step_cashflows[step].add_val(cashflow.amount());
+        }
+
+        let mut calls = vec![CallStep::new(); steps + 1];
+        for event in call_schedule
+            .iter()
+            .filter(|event| event.end_date() >= settlement_date)
+        {
+            let start_time = controls
+                .day_counter()
+                .year_fraction(settlement_date, event.date());
+            let end_time = controls
+                .day_counter()
+                .year_fraction(settlement_date, event.end_date());
+            let discrete = event.date() == event.end_date();
+            for (step, call) in calls.iter_mut().enumerate().take(steps) {
+                let time = maturity_time * step as f64 / steps as f64;
+                let eligible = if discrete {
+                    if event.date() == settlement_date {
+                        step == 0
+                    } else {
+                        step == step_for_date(event.date(), false)
+                    }
+                } else {
+                    time + 1.0e-12 >= start_time && time <= end_time + 1.0e-12
+                };
+                if !eligible {
+                    continue;
+                }
+                // Rounding to the grid must not move principal across exercise.
+                // A window exercises at the unrounded grid time, a discrete call
+                // at its contractual date.
+                let after_exercise = |date| {
+                    if discrete {
+                        date > event.date()
+                    } else {
+                        controls.day_counter().year_fraction(settlement_date, date) > time + 1.0e-12
+                    }
+                };
+                let principal = call_principal(leg, after_exercise)?;
+                if principal <= 0.0 {
+                    return Err(QSError::InvalidValueErr(format!(
+                        "No principal remains at bond exercise step {step}",
+                    )));
+                }
+                let strike = T::scalar(event.strike() * principal / units);
+                let exercise = cashflows
+                    .iter()
+                    .filter(|payment| {
+                        step_for_date(payment.payment_date(), true) == step
+                            && !after_exercise(payment.payment_date())
+                    })
+                    .fold(strike, |value, payment| value.add_val(payment.amount()));
+                call.call_price = Some(
+                    call.call_price
+                        .map_or(exercise, |existing: T| existing.min_val(exercise)),
+                );
+            }
+        }
+
+        Ok(Self {
+            time_step,
+            cashflows: step_cashflows,
+            calls,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{bondpricer::test_support::FACE, treebasedbondpricer::test_support::bond};
-    use super::{bond_event_grid, ResolvedCashflow};
-    use crate::instruments::fixedincome::bondterms::BondTerms;
-    use crate::prelude::*;
+    use super::BondEventGrid;
     use crate::{
-        currencies::currency::Currency,
-        instruments::fixedincome::{
-            callschedule::CallScheduleEntry, makesteppedcouponbond::MakeSteppedCouponBond,
+        ad::recorded::Recorded,
+        core::{
+            makeinstrument::MakeInstrument,
+            pricerconfiguration::{FourierGridConfiguration, TimeGridConfiguration},
         },
+        currencies::currency::Currency,
+        instruments::{
+            cashflows::cashflowtype::CashflowType,
+            fixedincome::{
+                bondterms::BondTerms, callschedule::CallScheduleEntry,
+                makesteppedcouponbond::MakeSteppedCouponBond,
+            },
+        },
+        pricers::fixedincome::{
+            bondpricer::{test_support::FACE, ResolvedCashflow},
+            treebasedbondpricer::test_support::bond,
+        },
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::Result,
     };
 
     #[test]
     fn exercise_and_amortization_on_one_step_follow_contractual_order() -> Result<()> {
-        use super::super::{
-            backwardfourierevolutionbondpricer::backward_fourier_value,
-            treebasedbondpricer::lattice_value,
-        };
-
         // Step one is 182.5 days from settlement. A redemption on day 184
         // maps to that step, as do calls immediately before and after it.
         let start = Date::new(2024, 7, 1);
@@ -235,7 +255,7 @@ mod tests {
                 95.0,
             ),
         ] {
-            let terms = bond_event_grid(
+            let terms = BondEventGrid::new(
                 instrument.leg(),
                 FACE,
                 &[call],
@@ -244,10 +264,9 @@ mod tests {
                 TimeGridConfiguration::new(2, 4, DayCounter::Actual365),
             )?;
             let schedule = [(0.0, 0.0)];
-            let tree = lattice_value(|_| Ok(1.0), &terms, 0.05, &schedule, 0.0)?;
-            let fourier = backward_fourier_value(
+            let tree = terms.lattice_value(|_| Ok(1.0), 0.05, &schedule, 0.0)?;
+            let fourier = terms.backward_fourier_value(
                 |_| Ok(1.0),
-                &terms,
                 0.05,
                 &schedule,
                 0.0,
@@ -268,7 +287,7 @@ mod tests {
         let maturity = Date::new(2027, 1, 1);
         let trade = bond(start, maturity, 0.0, vec![]);
         let cashflows = vec![ResolvedCashflow::new(maturity, FACE)];
-        let terms = bond_event_grid(
+        let terms = BondEventGrid::new(
             trade.bond_leg(),
             FACE,
             &[CallScheduleEntry::window(start + 90, start + 640, 95.0)],
@@ -285,7 +304,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![None, Some(95.0), Some(95.0), Some(95.0), None]
         );
-        let active = bond_event_grid(
+        let active = BondEventGrid::new(
             trade.bond_leg(),
             FACE,
             &[CallScheduleEntry::window(start + 90, start + 640, 95.0)],
@@ -303,7 +322,7 @@ mod tests {
             .with_coupons(vec![CashflowType::fixed(0.0, DayCounter::Actual365)])
             .with_notional_percentages(vec![1.0, 0.8])
             .build()?;
-        let amortizing_terms = bond_event_grid(
+        let amortizing_terms = BondEventGrid::new(
             amortizing.leg(),
             FACE,
             &[CallScheduleEntry::window(start + 90, start + 640, 95.0)],

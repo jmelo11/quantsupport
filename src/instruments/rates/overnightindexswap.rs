@@ -1,5 +1,5 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::Discountable,
         instrument::Instrument,
@@ -11,7 +11,7 @@ use crate::{
     instruments::cashflows::{cashflowtype::CashflowType, leg::Leg},
     time::date::Date,
     utils::errors::{QSError, Result},
-    xva::makecontigentclaim::IntoContingentClaims,
+    xva::claims::{contingentclaim::ContingentClaim, makecontingentclaim::IntoContingentClaims},
 };
 
 /// A fixed-rate versus overnight indexed swap with compounded or simple averaging.
@@ -209,9 +209,7 @@ impl OvernightIndexSwapTrade<f64> {
     ///
     /// # Errors
     /// Returns an error if claim construction fails.
-    pub fn into_contingent_claims(
-        &self,
-    ) -> Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
+    pub fn into_contingent_claims(&self) -> Result<Vec<ContingentClaim>> {
         let trade_id = self.instrument().identifier();
         self.instrument()
             .legs()

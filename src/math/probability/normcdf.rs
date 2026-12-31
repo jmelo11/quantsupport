@@ -75,8 +75,9 @@ impl NormCDF for f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ad::Recorded;
+    use super::NormCDF;
+    use crate::ad::recorded::Recorded;
+
     /// Reference values computed via `erfc(-x/sqrt(2))/2` (correctly rounded).
     const REFERENCES: [(f64, f64); 7] = [
         (0.0, 0.5),

@@ -1,12 +1,8 @@
 //! Callable bonds with positional coupon and notional schedules.
-use super::bondterms::BondTerms;
-use crate::rates::interestrate::RateDefinition;
 
-use super::bondpricinganchor::BondPricingAnchor;
-use crate::time::daycounter::DayCounter;
-
+use super::{bondpricinganchor::BondPricingAnchor, bondterms::BondTerms};
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::Discountable,
         instrument::{AssetClass, Instrument},
@@ -18,8 +14,10 @@ use crate::{
         cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
         fixedincome::callschedule::CallScheduleEntry,
     },
-    time::date::Date,
+    rates::interestrate::RateDefinition,
+    time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
+    xva::claims::{contingentclaim::ContingentClaim, makecontingentclaim::IntoContingentClaims},
 };
 
 /// A callable bond with positional coupon and outstanding-notional schedules.
@@ -394,11 +392,8 @@ fn validate_notional_percentages(percentages: &[f64]) -> Result<()> {
     Ok(())
 }
 
-impl crate::xva::makecontigentclaim::IntoContingentClaims for SteppedCouponBondTrade<f64> {
-    fn into_contingent_claims(
-        &self,
-        trade_id: &str,
-    ) -> crate::utils::errors::Result<Vec<crate::xva::contigentclaim::ContingentClaim>> {
+impl IntoContingentClaims for SteppedCouponBondTrade<f64> {
+    fn into_contingent_claims(&self, trade_id: &str) -> Result<Vec<ContingentClaim>> {
         self.instrument
             .leg()
             .clone()

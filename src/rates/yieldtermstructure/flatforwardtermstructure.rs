@@ -1,5 +1,5 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     rates::{
         interestrate::{InterestRate, RateDefinition},

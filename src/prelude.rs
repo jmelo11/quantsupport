@@ -5,13 +5,18 @@
 
 pub use crate::{
     ad::{
-        scalar::Scalar, CompiledFunction, CompiledKernel, CompiledProgram, DerivativeOrder, Graph,
-        ImplicitDerivatives, PathSums, Recorded, Recording, RecordingScope,
+        compiler::compileerror::CompileError,
+        execution::{
+            compiledfunction::CompiledFunction, compiledkernel::CompiledKernel,
+            compiledprogram::CompiledProgram, derivativeorder::DerivativeOrder, pathsums::PathSums,
+        },
+        expressions::graph::Graph,
+        implicitderivatives::ImplicitDerivatives,
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+        scalar::Scalar,
     },
     core::{
-        cashflowaggregation::{
-            CashflowAggregator, CouponDetails, GrossCashflowAggregator, NetCashflowAggregator,
-        },
         collateral::{
             DiscountPolicy, Discountable, FixedIncomeDiscountPolicy, SingleCurveCSADiscountPolicy,
         },
@@ -38,24 +43,30 @@ pub use crate::{
         },
         instrument::{AssetClass, Instrument},
         makeinstrument::MakeInstrument,
-        makeportfolioaccumulator::MakePortfolioAccumulator,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             constructedelementstore::{ConstructedElementStore, SharedElement},
-            discountrequest::DiscountRequest,
-            fixingrequest::FixingRequest,
-            forwardraterequest::ForwardRateRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{
+                discountrequest::DiscountRequest, fixingrequest::FixingRequest,
+                forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
+                pathdependentrequest::PathDependentRequest, spotrequest::SpotRequest,
+            },
+            marketsnapshot::MarketSnapshot,
+            marketsnapshotstore::MarketSnapshotStore,
             marketview::MarketView,
-            pathdependentrequest::PathDependentRequest,
-            spotrequest::SpotRequest,
+            riskcontext::{RiskContext, ZeroRateRisk},
+            snapshotselector::{SnapshotSelectionRule, SnapshotSelector},
         },
-        marketsnapshot::MarketSnapshot,
-        marketsnapshotstore::MarketSnapshotStore,
         pillars::Pillars,
         portfolio::{
-            summarize_cashflows, Portfolio, PortfolioAccumulator, PortfolioCashflowForecast,
+            cashflowaggregation::{
+                CashflowAggregator, CouponDetails, GrossCashflowAggregator, NetCashflowAggregator,
+            },
+            makeportfolioaccumulator::MakePortfolioAccumulator,
+            tradeportfolio::{
+                summarize_cashflows, Portfolio, PortfolioAccumulator, PortfolioCashflowForecast,
+            },
         },
         pricer::Pricer,
         pricerconfiguration::{
@@ -68,10 +79,7 @@ pub use crate::{
             HandleAccruedAmount, HandleCashflows, HandleFairRate, HandleModifiedDuration,
             HandleSensitivities, HandleValue, HandleYieldToMaturity, LegsProvider, Request,
         },
-        riskcontext::{RiskContext, ZeroRateRisk},
-        snapshotselector::{SnapshotSelectionRule, SnapshotSelector},
         trade::{Side, Trade},
-        visitable::{Visitable, Visitor},
     },
     currencies::{currency::Currency, currencydetails::CurrencyDetails},
     indices::{
@@ -153,18 +161,25 @@ pub use crate::{
         },
     },
     math::{
+        fft::{fft, Complex},
+        ifft::ifft,
         interpolation::{
             extrapolation::ExtrapolationPolicy,
             interpolator::{Interpolate, Interpolator, StaticInterpolate},
         },
-        probability::normcdf::NormCDF,
+        probability::{
+            normcdf::{norm_cdf, NormCDF},
+            normpdf::norm_pdf,
+        },
+        random::{fill_std_normal, std_normal},
         solvers::{bisection::Bisection, newtonraphson::NewtonRaphson},
     },
     models::{
+        brownianmotion::brownianmotionmodel::BrownianMotion,
         hullwhite::{
-            hullwhitecalibration::HullWhiteTimeDependentVolatility,
-            hullwhitecalibrationquality::{
+            hullwhitecalibration::{
                 HullWhiteCalibrationQuality, HullWhiteCalibrationRecord,
+                HullWhiteTimeDependentVolatility,
             },
             hullwhitemodel::HullWhite,
         },
@@ -176,10 +191,11 @@ pub use crate::{
             GaussianRateModelParameters, GaussianRateParameterSource, LognormalModelParameters,
             LognormalParameterSource, ModelConfiguration, ParameterSource, SimulationConfiguration,
         },
-        montecarloengine::{PathGenerator, TimeDependentVolatility},
+        pathgeneratormodel::PathGeneratorModel,
         prepaymentmodel::PrepaymentModel,
         prepaymentmodelconfiguration::PrepaymentModelConfiguration,
         prepaymentmodelstate::PrepaymentModelState,
+        utils::black_call_scalar,
     },
     pricers::{
         cashflows::discountedcashflowpricer::DiscountedCashflowPricer,
@@ -198,6 +214,8 @@ pub use crate::{
         rates::{
             closedformblackcapletpricer::ClosedFormBlackCapletPricer,
             closedformblackcappricer::ClosedFormBlackCapPricer,
+            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
+            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
             closedformhullwhiteswaptionpricer::ClosedFormHullWhiteSwaptionPricer,
             ratefuturespricer::RateFuturesPricer,
         },
@@ -219,6 +237,7 @@ pub use crate::{
             creditcurvebootstrapper::CreditCurveBootstrapper,
             creditcurveconfiguration::CreditCurveConfiguration,
             curveconfiguration::CurveConfiguration, multicurvebootstrapper::MultiCurveBootstrapper,
+            quotedcurve::QuotedCurve,
         },
         compounding::Compounding,
         interestrate::{InterestRate, RateDefinition},
@@ -231,6 +250,7 @@ pub use crate::{
         },
     },
     scripting::{
+        data::simulationdata::NumericType,
         makescriptedproduct::MakeScriptedProduct,
         nodes::event::{CodedEvent, Event, EventStream},
         product::ScriptedProduct,
@@ -242,8 +262,8 @@ pub use crate::{
         visitors::evaluator::Value as ScriptValue,
     },
     simulations::{
-        generatedsimulation::GeneratedMonteCarloSimulation, simulation::MonteCarloSimulation,
-        simulationbuilder::SimulationBuilder,
+        generatedsimulation::GeneratedMonteCarloSimulation,
+        montecarlosimulation::MonteCarloSimulation, simulationbuilder::SimulationBuilder,
     },
     time::{
         calendar::Calendar,
@@ -262,33 +282,46 @@ pub use crate::{
     utils::errors::{QSError, Result},
     utils::plot::Plot,
     volatility::{
-        interpolatedvolatilitycube::InterpolatedVolatilityCube,
-        interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
-        modelcalibration::{CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration},
-        orientedfxvolsurface::OrientedFXVolSurface,
-        volatilitycube::VolatilityCube,
-        volatilitycubebuilder::VolatilityCubeBuilder,
-        volatilitycubeconfiguration::VolatilityCubeConfiguration,
-        volatilityindexing::{SmileType, Strike, VolatilityType},
-        volatilitysource::{
-            bootstrap_black_term_volatility, ConstantVolatility, CubeTermVolatility,
-            PiecewiseConstantVolatility, SurfaceTermVolatility, VolatilitySourceConfiguration,
+        calibration::{
+            blacktermvolatility::bootstrap_black_term_volatility,
+            modelcalibration::{
+                CalibrationBasket, CalibrationSource, ModelCalibrationConfiguration,
+            },
         },
-        volatilitysurface::VolatilitySurface,
-        volatilitysurfacebuilder::VolatilitySurfaceBuilder,
-        volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
+        cubes::{
+            interpolatedvolatilitycube::InterpolatedVolatilityCube, volatilitycube::VolatilityCube,
+            volatilitycubebuilder::VolatilityCubeBuilder,
+            volatilitycubeconfiguration::VolatilityCubeConfiguration,
+        },
+        surfaces::{
+            interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            orientedfxvolsurface::OrientedFXVolSurface, volatilitysurface::VolatilitySurface,
+            volatilitysurfacebuilder::VolatilitySurfaceBuilder,
+            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
+        },
+        volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
+        volatilitysource::{
+            ConstantVolatility, CubeTermVolatility, PiecewiseConstantVolatility,
+            SurfaceTermVolatility, TimeDependentVolatility, VolatilitySourceConfiguration,
+        },
     },
     xva::{
-        aggregator::{
-            CVAAggregator, CVAFactory, CreditCurveCVAFactory, DVAAggregator, DVAFactory,
-            FVAAggregator, FVAFactory, FundingCurveFVAFactory, XVAAggregator, XVAAggregatorFactory,
+        aggregation::{
+            aggregator::{AggregatorBundle, XVAAggregator, XVAAggregatorFactory},
+            credit::{CVAAggregator, CVAFactory, CreditCurveCVAFactory, DVAAggregator, DVAFactory},
+            funding::{FVAAggregator, FVAFactory, FundingCurveFVAFactory},
         },
-        contigentclaim::{ContingentClaim, PartialFixing},
-        csa::CSATerms,
-        engine::{CDSSpreadSensitivity, FXModelConfig, LGMModelConfig, XVAEngine, XVAEngineConfig},
-        makecontigentclaim::IntoContingentClaims,
-        nettingset::NettingSet,
-        visitors::{
+        claims::{
+            claimevaluationstrategy::{ClaimEvaluationStrategy, PathAggregator},
+            contingentclaim::{ContingentClaim, PartialFixing},
+            makecontingentclaim::{IntoContingentClaims, MakeContingentClaim},
+        },
+        engine::{
+            configuration::{FXModelConfig, LGMModelConfig, XVAEngineConfig},
+            xvaengine::{CDSSpreadSensitivity, XVAEngine},
+        },
+        netting::{csa::CSATerms, nettingset::NettingSet},
+        processors::{
             claimcompressionpreprocessor::ClaimCompressionPreprocessor,
             claimpreprocessor::ClaimPreprocessor,
             exposureevaluator::{ExposureEvaluator, ExposureResult, NPVCube, XVAValue},

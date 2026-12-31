@@ -9,8 +9,6 @@ use crate::{
     utils::errors::{QSError, Result},
 };
 
-use super::numerical_local_forward;
-
 /// Discounts future cashflows to a common valuation date and infers forward
 /// rates from the discount factors at the start and end of an accrual period.
 ///
@@ -78,10 +76,45 @@ where
     /// # Errors
     /// Returns an error when the maturity or local discounts are invalid.
     fn instantaneous_forward_from_time(&self, maturity: f64) -> Result<T> {
+        self.numerical_local_forward(maturity)
+    }
+
+    /// Estimates the instantaneous forward at a maturity in curve years using
+    /// a one-sided second-order difference of log discount factors.
+    /// If interpolation beyond the maturity fails, the calculation uses
+    /// earlier maturities when both points lie on or after the reference date.
+    ///
+    /// # Errors
+    /// Rejects negative or nonfinite maturities and nonpositive discount factors.
+    /// Propagates errors when the curve cannot supply the required discounts.
+    fn numerical_local_forward(&self, maturity: f64) -> Result<T> {
         if !maturity.is_finite() || maturity < 0.0 {
             return Err(QSError::InvalidValueErr("Invalid forward maturity".into()));
         }
-        numerical_local_forward(self, maturity)
+        let log_discount = |time| {
+            let factor = self.discount_factor_from_time(time)?;
+            if factor <= 0.0 {
+                return Err(QSError::InvalidValueErr(
+                    "Nonpositive discount factor".into(),
+                ));
+            }
+            Ok(factor.ln())
+        };
+        let initial = log_discount(maturity)?;
+        // Cancel first-order truncation error with two slopes in the same direction.
+        let slope = |step: f64| -> Result<T> {
+            let near = initial.sub_val(log_discount(maturity + step)?);
+            let far = initial.sub_val(log_discount((2.0_f64).mul_add(step, maturity))?);
+            Ok(near
+                .mul_val(T::scalar(4.0))
+                .sub_val(far)
+                .div_val(T::scalar(2.0 * step)))
+        };
+        let step = f64::EPSILON.cbrt() * maturity.max(1.0);
+        match slope(step) {
+            Err(QSError::InterpolationErr(_)) if maturity >= 2.0 * step => slope(-step),
+            result => result,
+        }
     }
 
     /// Calculates the forward rate between two year fractions.

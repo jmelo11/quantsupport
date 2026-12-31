@@ -11,15 +11,15 @@
 //! 100 basis points. A recovery fraction of `0.4` means 40% of face value.
 
 use crate::{
-    ad::{scalar::Scalar, Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::fxrequest::FXRequest,
         },
         pricer::Pricer,
         pricerstate::PricerState,

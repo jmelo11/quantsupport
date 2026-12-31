@@ -1,20 +1,20 @@
 //! Resolved Hull–White parameters and differentiable calibration state.
-use crate::rates::yieldtermstructure::primalcurve::PrimalCurve;
+
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::marketdatahandling::marketdata::MarketData,
     indices::marketindex::MarketIndex,
     models::{
-        hullwhite::{
-            hullwhitecalibrationquality::HullWhiteCalibrationQuality, hullwhitemodel::HullWhite,
-        },
+        hullwhite::{hullwhitecalibration::HullWhiteCalibrationQuality, hullwhitemodel::HullWhite},
         modelconfiguration::{ModelConfiguration, ParameterSource},
     },
     quotes::quote::QuoteDetails,
+    rates::yieldtermstructure::primalcurve::PrimalCurve,
     time::daycounter::DayCounter,
     utils::errors::{QSError, Result},
-    volatility::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
+    volatility::calibration::modelcalibration::{CalibrationSource, ModelCalibrationConfiguration},
 };
+
 /// Resolved Hull-White mean reversion, volatility schedule and calibration state.
 #[derive(Clone)]
 pub struct HullWhiteParameters<T: Scalar = f64> {

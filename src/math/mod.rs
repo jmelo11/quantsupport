@@ -2,6 +2,8 @@
 //!
 //! Interpolation methods, probability distributions, and numerical solvers.
 
+/// Accumulates finite scalar values while limiting floating-point summation error.
+pub mod compensatedsum;
 /// Evaluates the forward fast Fourier transform for numerical scalar inputs.
 pub mod fft;
 /// Evaluates the inverse fast Fourier transform for numerical scalar inputs.
@@ -12,10 +14,7 @@ pub mod interpolation;
 pub mod linalg;
 /// Provides the probability distributions and related functions.
 pub mod probability;
-/// Generates the pseudo-random and low-discrepancy samples used by the simulation models.
+/// Generates standard normal samples for Monte Carlo simulation.
 pub mod random;
 /// Provides the scalar and vector numerical solvers.
 pub mod solvers;
-
-/// Accumulates finite scalar values while limiting floating-point summation error.
-pub mod compensatedsum;

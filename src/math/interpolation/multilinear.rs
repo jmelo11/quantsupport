@@ -1,9 +1,11 @@
+//! Interpolates on sorted grids with independent coordinates on each slice.
+
 use super::{bilinear::BilinearValue, extrapolation::ExtrapolationPolicy};
 
 /// Sorted, validated coordinates with a caller-defined key at each node.
 /// Volatility grids store market keys here, never a copy of an active AD value.
 #[derive(Clone)]
-pub struct PreparedGrid<Key, const N: usize> {
+pub(crate) struct PreparedGrid<Key, const N: usize> {
     nodes: Vec<([f64; N], Key)>,
 }
 
@@ -55,16 +57,18 @@ impl<Key, const N: usize> PreparedGrid<Key, N> {
     }
 }
 
-/// One-shot interpolation for callers supplying values alongside their coordinates.
-pub fn interpolate<T: BilinearValue, const N: usize>(
-    query: [f64; N],
-    points: Vec<([f64; N], T)>,
-    extrapolation: ExtrapolationPolicy,
-) -> Option<T> {
-    if points.iter().any(|(_, value)| !value.value().is_finite()) {
-        return None;
+impl<T: BilinearValue, const N: usize> PreparedGrid<T, N> {
+    /// Interpolates a single query with values supplied alongside their coordinates.
+    pub fn interpolate_points(
+        query: [f64; N],
+        points: Vec<([f64; N], T)>,
+        extrapolation: ExtrapolationPolicy,
+    ) -> Option<T> {
+        if points.iter().any(|(_, value)| !value.value().is_finite()) {
+            return None;
+        }
+        Self::new(points)?.interpolate(query, extrapolation, |&value| Some(value))
     }
-    PreparedGrid::new(points)?.interpolate(query, extrapolation, |&value| Some(value))
 }
 
 /// Recursively interpolates one grid axis using the configured extrapolation policy.

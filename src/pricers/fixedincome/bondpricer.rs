@@ -2,20 +2,19 @@
 
 use std::collections::HashSet;
 
-use super::bondanalytics::{
-    bracketed_root, quoted_dirty_price, solve_yield, yield_price_and_derivative, BondRoot,
-};
+use super::bondanalytics::BondRoot;
 use crate::{
-    ad::{scalar::Scalar, Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            forwardraterequest::ForwardRateRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{
+                fixingrequest::FixingRequest, forwardraterequest::ForwardRateRequest,
+                fxrequest::FXRequest,
+            },
         },
         pricer::Pricer,
         pricerconfiguration::InstrumentType,
@@ -56,6 +55,7 @@ pub(super) struct ResolvedCashflow<T> {
 
 impl<T: Scalar> ResolvedCashflow<T> {
     /// Associates an amount in the bond currency with its contractual payment date.
+    #[must_use]
     pub const fn new(payment_date: Date, amount: T) -> Self {
         Self {
             payment_date,
@@ -64,11 +64,13 @@ impl<T: Scalar> ResolvedCashflow<T> {
     }
 
     /// Returns the contractual payment date.
+    #[must_use]
     pub const fn payment_date(&self) -> Date {
         self.payment_date
     }
 
     /// Returns the payment before discounting or applying the trade direction.
+    #[must_use]
     pub const fn amount(&self) -> T {
         self.amount
     }
@@ -302,9 +304,7 @@ pub(super) trait BondPricingEngine: Pricer<Policy = dyn DiscountPolicy> {
         valuation: &BondValuation<'_, f64>,
         target: f64,
     ) -> Result<f64> {
-        bracketed_root(BondRoot::Spread, target, |spread| {
-            self.value(model, valuation, spread)
-        })
+        BondRoot::Spread.solve(target, |spread| self.value(model, valuation, spread))
     }
 
     /// Values the resolved bond cashflows and issuer calls with the supplied model and spread.
@@ -691,7 +691,7 @@ impl BondState {
             spread_day_counter,
         };
         let principal = outstanding_principal(&resolved_leg, settlement_date)?;
-        let dirty_quote = quoted_dirty_price(
+        let dirty_quote = Self::quoted_dirty_price(
             anchor,
             &resolved_leg,
             trade.units(),
@@ -740,7 +740,7 @@ impl BondState {
 
         let yield_to_maturity = needs_yield
             .then(|| {
-                solve_yield(
+                ResolvedCashflow::solve_yield(
                     &cashflows,
                     settlement_date,
                     rate_definition.ok_or_else(|| {
@@ -764,7 +764,7 @@ impl BondState {
                 Request::ModifiedDuration => {
                     let yield_rate = yield_to_maturity
                         .ok_or_else(|| QSError::ValueNotSetErr("Yield to maturity".into()))?;
-                    let (yield_price, derivative) = yield_price_and_derivative(
+                    let (yield_price, derivative) = ResolvedCashflow::yield_price_and_derivative(
                         &cashflows,
                         settlement_date,
                         rate_definition.ok_or_else(|| {
@@ -1200,7 +1200,6 @@ mod tests {
 
     #[test]
     fn fixed_bond_rejects_a_trade_amount_that_disagrees_with_redemptions() {
-        use crate::xva::makecontigentclaim::IntoContingentClaims;
         let issue = Date::new(2025, 1, 1);
         let bond = fixed_bond(issue, Date::new(2026, 1, 1), 0.0, FACE)
             .with_pricing_anchor(BondPricingAnchor::DirtyPrice(95.0));

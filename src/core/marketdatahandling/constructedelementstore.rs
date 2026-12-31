@@ -1,14 +1,20 @@
+//! Storage and ordered pillar registration for constructed market objects.
+
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
-    core::elements::{
-        curveelement::{CreditCurveElement, DiscountCurveElement, DividendCurveElement},
-        montecarlosimulationelement::MonteCarloSimulationElement,
-        volatilitycubelement::VolatilityCubeElement,
-        volatilitysurfaceelement::VolatilitySurfaceElement,
+    core::{
+        elements::{
+            curveelement::{CreditCurveElement, DiscountCurveElement, DividendCurveElement},
+            montecarlosimulationelement::MonteCarloSimulationElement,
+            volatilitycubelement::VolatilityCubeElement,
+            volatilitysurfaceelement::VolatilitySurfaceElement,
+        },
+        pillars::PillarSource,
     },
     indices::{fxpair::FXPair, marketindex::MarketIndex},
-    volatility::orientedfxvolsurface::OrientedFXVolSurface,
+    utils::errors::{QSError, Result},
+    volatility::surfaces::orientedfxvolsurface::OrientedFXVolSurface,
 };
 
 /// Type alias for a shared element using reference counting and interior mutability.
@@ -30,6 +36,33 @@ pub struct ConstructedElementStore {
 }
 
 impl ConstructedElementStore {
+    /// Registers discount, dividend and credit curves followed by volatility surfaces.
+    /// Each group is sorted by market index to keep input positions stable across recordings.
+    ///
+    /// # Errors
+    /// Returns an evaluation error if a curve or surface is still borrowed through any handle.
+    pub fn register_pillars(&self) -> Result<()> {
+        Self::register_in_order(&self.discount_curves)?;
+        Self::register_in_order(&self.dividend_curves)?;
+        Self::register_in_order(&self.credit_curves)?;
+        Self::register_in_order(&self.volatility_surfaces)
+    }
+
+    fn register_in_order(elements: &HashMap<MarketIndex, impl PillarSource>) -> Result<()> {
+        let mut ordered: Vec<_> = elements.iter().collect();
+        ordered.sort_by_cached_key(|(index, _)| index.to_string());
+        for (_, element) in ordered {
+            let (index, kind, market) = element.pillar_source();
+            let mut inputs = market.try_borrow_mut().map_err(|_| {
+                QSError::EvaluationErr(format!(
+                    "Cannot register {kind} pillars for {index} while the market is borrowed. Release the guard before pricing."
+                ))
+            })?;
+            inputs.register_pillars();
+        }
+        Ok(())
+    }
+
     /// Returns discount curves.
     #[must_use]
     pub const fn discount_curves(&self) -> &HashMap<MarketIndex, DiscountCurveElement> {

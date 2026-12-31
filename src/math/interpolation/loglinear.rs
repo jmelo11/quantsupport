@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     math::interpolation::interpolator::StaticInterpolate,
     utils::errors::{QSError, Result},
 };
@@ -95,7 +95,8 @@ impl StaticInterpolate<Recorded> for LogLinearInterpolator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::LogLinearInterpolator;
+    use crate::math::interpolation::interpolator::StaticInterpolate;
 
     #[test]
     fn loglinear_midpoint_is_the_geometric_mean() -> crate::TestResult {

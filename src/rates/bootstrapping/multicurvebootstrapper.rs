@@ -3,7 +3,7 @@ use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 use nalgebra::{linalg::LU, DMatrix, DVector, Dyn};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     calibration::{
         calibrationpricer::CalibrationInstrumentPricer, calibrationprocess::CalibrationProcess,
     },
@@ -29,9 +29,10 @@ use crate::{
             bootstrapdiscountpolicy::BootstrapDiscountPolicy,
             bootstrappedcurve::BootstrappedCurve,
             bootstrapstep::BootstrapStep,
-            bootstraputils::{dependency_order, CrossCurveDep},
+            bootstraputils::{
+                dependency_order, require_convergence, CrossCurveDep, CALIBRATION_TOLERANCE,
+            },
             curveconfiguration::CurveConfiguration,
-            require_convergence, CALIBRATION_TOLERANCE,
         },
         yieldtermstructure::{
             compositetermstructure::CompositeTermStructure,
@@ -767,7 +768,7 @@ impl VectorFunc<f64, f64> for BootstrapObjectiveFunc<'_> {}
 #[cfg(test)]
 mod tests {
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::makeinstrument::MakeInstrument,
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,

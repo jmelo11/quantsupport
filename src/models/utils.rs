@@ -9,19 +9,15 @@
 use std::cmp::min;
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     math::probability::{
-        norm_pdf::norm_pdf,
         normcdf::{norm_cdf, NormCDF},
+        normpdf::norm_pdf,
     },
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
 };
-
-// ---------------------------------------------------------------------------
-// f64 variants
-// ---------------------------------------------------------------------------
 
 /// Black forward-price `d1` and `d2`.
 ///

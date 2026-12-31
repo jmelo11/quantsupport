@@ -7,7 +7,7 @@
 //!
 //! # Example
 //! ```
-//! use quantsupport::math::fft::{fft, Complex};
+//! use quantsupport::prelude::*;
 //!
 //! let mut data: Vec<Complex<f64>> = vec![
 //!     Complex::new(1.0, 0.0),
@@ -19,8 +19,10 @@
 //! assert!((data[0].re() - 4.0).abs() < 1e-12);
 //! ```
 
-use crate::ad::scalar::Scalar;
-use crate::utils::errors::{QSError, Result};
+use crate::{
+    ad::scalar::Scalar,
+    utils::errors::{QSError, Result},
+};
 
 /// Real and imaginary components of a Fourier sample.
 ///
@@ -192,7 +194,8 @@ fn bit_reverse_permute<T: Copy>(data: &mut [Complex<T>], log_n: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{fft, Complex};
+    use crate::ad::{recorded::Recorded, recording::Recording, scalar::Scalar};
 
     const EPS: f64 = 1e-10;
 
@@ -261,9 +264,6 @@ mod tests {
     // FFT with Recorded scalars.
     #[test]
     fn adreal_fft_derivative() -> crate::TestResult {
-        use crate::ad::Recorded;
-        use crate::ad::Recording;
-
         Recording::start();
         let n = 4;
         let x0 = Recorded::new(1.0);

@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    bondanalytics::{bracketed_root, BondRoot},
-    bondevents::{bond_event_grid, BondEventGrid},
+    bondanalytics::BondRoot,
+    bondevents::BondEventGrid,
     bondpricer::{BondPricingEngine, BondState, BondValuation},
-    callablebond::{prepare_callable_bond, pricer_configuration, CallableBondModel},
+    callablebond::CallableBondModel,
 };
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::DiscountPolicy,
         evaluationresults::EvaluationResults,
@@ -154,23 +154,25 @@ fn lattice_transitions<T: Scalar>(
     Ok((layers, spacings))
 }
 
-/// Fits the tree to the discount curve through state prices and performs
-/// backward induction with OAS discounting and issuer-call obstacles.
-///
-/// # Errors
-/// Returns an error if model transitions, step counts or discount factors are
-/// invalid, curve evaluation fails, or required lattice nodes are missing.
-///
-/// # Panics
-/// Panics if the event grid lacks cashflow or call entries for its steps.
-pub fn lattice_value<T: Scalar>(
-    discount_factor: impl FnMut(f64) -> Result<T>,
-    terms: &BondEventGrid<T>,
-    alpha: f64,
-    sigma_schedule: &[(f64, T)],
-    spread: T,
-) -> Result<T> {
-    fit_lattice(discount_factor, terms, alpha, sigma_schedule)?.value(terms, spread)
+impl<T: Scalar> BondEventGrid<T> {
+    /// Fits the tree to the discount curve through state prices and performs
+    /// backward induction with OAS discounting and issuer-call obstacles.
+    ///
+    /// # Errors
+    /// Returns an error if model transitions, step counts or discount factors are
+    /// invalid, curve evaluation fails, or required lattice nodes are missing.
+    ///
+    /// # Panics
+    /// Panics if the event grid lacks cashflow or call entries for its steps.
+    pub fn lattice_value(
+        &self,
+        discount_factor: impl FnMut(f64) -> Result<T>,
+        alpha: f64,
+        sigma_schedule: &[(f64, T)],
+        spread: T,
+    ) -> Result<T> {
+        fit_lattice(discount_factor, self, alpha, sigma_schedule)?.value(self, spread)
+    }
 }
 
 struct FittedLattice<T: Scalar> {
@@ -319,7 +321,8 @@ impl BondPricingEngine for TreeBasedBondPricer {
             let market = context.handle_request(&request)?;
             return Ok((market, None));
         }
-        let configuration = pricer_configuration(Self::INSTRUMENT_TYPE, context)?;
+        let configuration =
+            CallableBondModel::pricer_configuration(Self::INSTRUMENT_TYPE, context)?;
         let time_grid = match configuration.pricer() {
             PricerImplementation::TreeBased { time_grid } => *time_grid,
             actual => {
@@ -329,7 +332,7 @@ impl BondPricingEngine for TreeBasedBondPricer {
             }
         };
         let (market, model) =
-            prepare_callable_bond(trade, index, context, &configuration, time_grid)?;
+            CallableBondModel::prepare(trade, index, context, &configuration, time_grid)?;
         Ok((market, Some(model)))
     }
     fn ad_model(
@@ -349,11 +352,9 @@ impl BondPricingEngine for TreeBasedBondPricer {
         target: f64,
     ) -> Result<f64> {
         let Some(callable) = model else {
-            return bracketed_root(BondRoot::Spread, target, |spread| {
-                valuation.discounted_value(spread)
-            });
+            return BondRoot::Spread.solve(target, |spread| valuation.discounted_value(spread));
         };
-        let terms = bond_event_grid(
+        let terms = BondEventGrid::new(
             valuation.leg(),
             valuation.units(),
             valuation.calls(),
@@ -367,9 +368,7 @@ impl BondPricingEngine for TreeBasedBondPricer {
             callable.parameters().alpha(),
             callable.parameters().sigma_schedule(),
         )?;
-        bracketed_root(BondRoot::Spread, target, |spread| {
-            lattice.value(&terms, spread)
-        })
+        BondRoot::Spread.solve(target, |spread| lattice.value(&terms, spread))
     }
     fn value<T: Scalar>(
         &self,
@@ -378,7 +377,7 @@ impl BondPricingEngine for TreeBasedBondPricer {
         spread: T,
     ) -> Result<T> {
         if let Some(callable) = model {
-            let terms = bond_event_grid(
+            let terms = BondEventGrid::new(
                 valuation.leg(),
                 valuation.units(),
                 valuation.calls(),
@@ -386,9 +385,8 @@ impl BondPricingEngine for TreeBasedBondPricer {
                 valuation.reference_date(),
                 callable.time_grid(),
             )?;
-            lattice_value(
+            terms.lattice_value(
                 |time| valuation.curve().discount_factor_from_time(time),
-                &terms,
                 callable.parameters().alpha(),
                 callable.parameters().sigma_schedule(),
                 spread,
@@ -524,11 +522,10 @@ pub mod test_support {
 mod tests {
     use super::super::{
         backwardfourierevolutionbondpricer::{
-            backward_fourier_value,
             test_support::{fourier_pricer, fourier_value},
             BackwardFourierEvolutionBondPricer,
         },
-        bondevents::bond_event_grid,
+        bondevents::BondEventGrid,
         bondpricer::{
             test_support::{
                 fixed_bond, fixed_pricer, fixed_value, provider_with_method, TestProvider, ALPHA,
@@ -537,7 +534,10 @@ mod tests {
             BondPricer, ResolvedCashflow,
         },
     };
-    use super::{lattice_value, test_support::*, TreeBasedBondPricer};
+    use super::{
+        test_support::{bond, callable_zero_coupon, tree_pricer, value},
+        TreeBasedBondPricer,
+    };
     use crate::prelude::*;
     use crate::{
         core::{
@@ -575,10 +575,10 @@ mod tests {
             period::Period,
         },
         volatility::{
-            modelcalibration::{CalibrationBasket, ModelCalibrationConfiguration},
-            volatilitycubeconfiguration::VolatilityCubeConfiguration,
+            calibration::modelcalibration::{CalibrationBasket, ModelCalibrationConfiguration},
+            cubes::volatilitycubeconfiguration::VolatilityCubeConfiguration,
+            surfaces::volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
             volatilityindexing::{SmileType, Strike, VolatilityType},
-            volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
         },
     };
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -701,7 +701,7 @@ mod tests {
         let trade = bond(evaluation, maturity, 0.0, vec![]);
         let redemption = [ResolvedCashflow::new(maturity, FACE)];
         let controls = TimeGridConfiguration::new(128, 384, DayCounter::Actual365);
-        let terms = bond_event_grid(
+        let terms = BondEventGrid::new(
             trade.bond_leg(),
             FACE,
             &[CallScheduleEntry::new(Date::new(2027, 1, 1), 95.0)],
@@ -721,16 +721,14 @@ mod tests {
                     equivalent_sigma,
                     &curve,
                 )?);
-        let tree = lattice_value(
+        let tree = terms.lattice_value(
             |time| curve.discount_factor_from_time(time),
-            &terms,
             ALPHA,
             &schedule,
             0.0,
         )?;
-        let fourier = backward_fourier_value(
+        let fourier = terms.backward_fourier_value(
             |time| curve.discount_factor_from_time(time),
-            &terms,
             ALPHA,
             &schedule,
             0.0,
@@ -744,7 +742,7 @@ mod tests {
             (fourier - benchmark).abs() < 0.10,
             "piecewise Fourier {fourier} vs bond-option benchmark {benchmark}"
         );
-        let terms = bond_event_grid(
+        let terms = BondEventGrid::new(
             trade.bond_leg(),
             FACE,
             &[],
@@ -754,9 +752,8 @@ mod tests {
         )?;
         let straight = FACE * curve.discount_factor_from_time(3.0)?;
         assert!(
-            (lattice_value(
+            (terms.lattice_value(
                 |time| curve.discount_factor_from_time(time),
-                &terms,
                 ALPHA,
                 &schedule,
                 0.0
@@ -765,9 +762,8 @@ mod tests {
                 < 1.0e-10
         );
         assert!(
-            (backward_fourier_value(
+            (terms.backward_fourier_value(
                 |time| curve.discount_factor_from_time(time),
-                &terms,
                 ALPHA,
                 &schedule,
                 0.0,

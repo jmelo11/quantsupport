@@ -1,20 +1,28 @@
-//! Complete swap PFE timings and cube fingerprints for separate branch binaries.
+//! Full swap exposure evaluation with cube fingerprints and optional CPU profiling.
 
-use benchmarks::pfe_fixture::{SwapPFEFixture, SwapPFERun};
-use serde_json::{json, Value};
+#[cfg(not(test))]
 use std::{
     collections::hash_map::DefaultHasher,
     env::args,
-    error::Error,
     fs,
     hash::{Hash, Hasher},
-    hint::black_box,
-    result::Result as StdResult,
     time::Instant,
 };
+use std::{error::Error, hint::black_box};
 
+use benchmarks::pfe_fixture::SwapPFEFixture;
+#[cfg(not(test))]
+use benchmarks::pfe_fixture::SwapPFERun;
+#[cfg(test)]
+use criterion::{BenchmarkId, Criterion, SamplingMode};
+#[cfg(test)]
+use pprof::criterion::{Output, PProfProfiler};
+#[cfg(not(test))]
+use serde_json::{json, Value};
+
+#[cfg(not(test))]
 /// Fingerprints every labelled cube value and retains complete first-path rows.
-fn snapshot(run: &SwapPFERun) -> StdResult<Value, Box<dyn Error>> {
+fn snapshot(run: &SwapPFERun) -> Result<Value, Box<dyn Error>> {
     let mut fingerprint = DefaultHasher::new();
     let mut entries = 0_u64;
     let mut cubes = Vec::new();
@@ -44,8 +52,9 @@ fn snapshot(run: &SwapPFERun) -> StdResult<Value, Box<dyn Error>> {
     )
 }
 
-/// Measures the unchanged full workload, keeping cube serialization outside timing.
-fn main() -> StdResult<(), Box<dyn Error>> {
+/// Records the first and repeated evaluations, excluding cube serialization.
+#[cfg(not(test))]
+fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = args().skip(1).collect();
     if arguments.len() != 5 {
         return Err(
@@ -88,5 +97,32 @@ fn main() -> StdResult<(), Box<dyn Error>> {
         }))?,
     )?;
     println!("trades={trades}; paths={paths}; claims={claims}; requests={requests}; first={first_ms:.3} ms");
+    Ok(())
+}
+
+/// Profiles both request policies on the same portfolios as the comparison driver.
+#[cfg(test)]
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut criterion = Criterion::default()
+        .with_profiler(PProfProfiler::new(100, Output::Protobuf))
+        .configure_from_args();
+    let mut group = criterion.benchmark_group("swap_pfe");
+    group.sample_size(10).sampling_mode(SamplingMode::Flat);
+    for trades in [100, 1_000] {
+        let fixture = SwapPFEFixture::new(trades, 500);
+        for (mode, expire_requests) in [("all_requests", false), ("expiring_requests", true)] {
+            let mut outcome = Ok(());
+            group.bench_function(BenchmarkId::new(mode, trades), |bencher| {
+                bencher.iter(|| {
+                    if let Err(error) = black_box(fixture.run(expire_requests)) {
+                        outcome = Err(error);
+                    }
+                });
+            });
+            outcome?;
+        }
+    }
+    group.finish();
+    criterion.final_summary();
     Ok(())
 }

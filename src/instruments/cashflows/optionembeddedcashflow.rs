@@ -1,5 +1,5 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     indices::marketindex::MarketIndex,
     instruments::cashflows::payoffops::PayoffOps,
 };

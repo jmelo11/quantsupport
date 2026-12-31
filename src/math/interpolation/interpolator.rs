@@ -31,15 +31,15 @@ where
 ///
 /// ### Example
 /// ```
-/// use quantsupport::math::interpolation::interpolator::Interpolator;
-/// use quantsupport::math::interpolation::interpolator::Interpolate;
+/// use quantsupport::prelude::*;
 ///
 /// let x = 1.0;
 /// let x_: Vec<f64> = vec![0.0, 1.0, 2.0];
 /// let y_: Vec<f64> = vec![0.0, 1.0, 4.0];
 /// let interpolator = Interpolator::Linear;
-/// let y = interpolator.interpolate(x, &x_, &y_, true).unwrap();
+/// let y = interpolator.interpolate(x, &x_, &y_, true)?;
 /// assert_eq!(y, 1.0);
+/// # Ok::<(), QSError>(())
 /// ```
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub enum Interpolator {

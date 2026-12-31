@@ -15,7 +15,12 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
-    ad::{scalar::Scalar, CompiledFunction, DerivativeOrder, ImplicitDerivatives, Recorded},
+    ad::{
+        execution::{compiledfunction::CompiledFunction, derivativeorder::DerivativeOrder},
+        implicitderivatives::ImplicitDerivatives,
+        recorded::Recorded,
+        scalar::Scalar,
+    },
     core::{
         elements::curveelement::{ADCurveElement, CreditCurveElement, DiscountCurveElement},
         pillars::Pillars,
@@ -31,8 +36,8 @@ use crate::{
     },
     rates::{
         bootstrapping::{
-            creditcurveconfiguration::CreditCurveConfiguration, require_convergence,
-            CALIBRATION_TOLERANCE,
+            bootstraputils::{require_convergence, CALIBRATION_TOLERANCE},
+            creditcurveconfiguration::CreditCurveConfiguration,
         },
         compounding::Compounding,
         yieldtermstructure::{

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     math::interpolation::interpolator::StaticInterpolate,
     utils::errors::{QSError, Result},
 };
@@ -264,8 +264,11 @@ fn compute_moments_dual(x: &[Recorded], y: &[Recorded]) -> Vec<Recorded> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ad::Recording;
+    use super::CubicSplineInterpolator;
+    use crate::{
+        ad::{recorded::Recorded, recording::Recording},
+        math::interpolation::interpolator::StaticInterpolate,
+    };
 
     #[test]
     fn test_cubic_spline_exact_at_knots() -> crate::TestResult {

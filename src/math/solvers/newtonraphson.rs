@@ -105,13 +105,14 @@ where
 }
 
 #[cfg(test)]
-mod test {
-    use crate::math::solvers::{
-        newtonraphson::NewtonRaphson,
-        solvertraits::{C1Func, ContFunc, DescentMethod},
-    };
-    use crate::utils::errors::{QSError, Result};
+mod tests {
     use std::f64::consts::PI;
+
+    use super::NewtonRaphson;
+    use crate::{
+        math::solvers::solvertraits::{C1Func, ContFunc, DescentMethod},
+        utils::errors::{QSError, Result},
+    };
 
     fn norm_pdf(x: f64) -> f64 {
         (1.0 / (2.0 * PI).sqrt()) * (-0.5 * x * x).exp()

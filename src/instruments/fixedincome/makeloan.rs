@@ -7,9 +7,10 @@ use crate::{
         makeinstrument::{resolve_date, MakeInstrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            forwardraterequest::ForwardRateRequest,
             marketdata::{MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{
+                fixingrequest::FixingRequest, forwardraterequest::ForwardRateRequest,
+            },
         },
         trade::Side,
     },
@@ -1053,7 +1054,7 @@ fn contractual_cashflows<T: Scalar>(
 mod tests {
     use super::*;
     use crate::{
-        ad::{Recorded, Recording},
+        ad::{recorded::Recorded, recording::Recording},
         core::{instrument::Instrument, makeinstrument::test_support::cashflows, trade::Trade},
         instruments::{
             cashflows::{cashflow::Cashflow, fixedratecoupon::FixedRateCoupon},

@@ -18,11 +18,10 @@ def fixture_hashes(directory):
     """Fingerprint shared XVA equations/data, excluding candidate-only preparation calls."""
     fixture = directory / "benchmarks/src/bin/xva_benchmark.rs"
     source = fixture.read_bytes()
-    normalized = re.sub(rb"type BenchmarkScalar = (?:Recorded|DualFwd);",
-                        b"type BenchmarkScalar = BenchmarkScalarType;", source)
     normalized = re.sub(rb"(?ms)^    // BEGIN CANDIDATE PREPARATION\n.*?^    // END CANDIDATE PREPARATION\n",
-                        b"", normalized)
+                        b"", source)
     files = [directory / "benchmarks/src/xva_fixture.rs",
+             directory / "benchmarks/src/xvapricing.rs",
              *sorted((directory / "benchmarks/data/xva").glob("*.json"))]
     return {"driver_raw": hashlib.sha256(source).hexdigest(),
             "numerical_driver": hashlib.sha256(normalized).hexdigest(),

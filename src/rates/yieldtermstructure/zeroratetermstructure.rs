@@ -3,7 +3,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::{Interpolate, Interpolator},
     rates::{
@@ -464,7 +464,7 @@ impl ADCurveElement for ZeroRateTermStructure<Recorded> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ad::Recording, time::period::Period};
+    use crate::{ad::recording::Recording, time::period::Period};
 
     fn curve_values<T: Scalar>(
         curve: &dyn InterestRatesTermStructure<T>,

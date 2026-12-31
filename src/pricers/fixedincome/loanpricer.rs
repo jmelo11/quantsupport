@@ -2,7 +2,7 @@
 //! prepayment into a separate pricing state.
 
 use crate::{
-    ad::{scalar::Scalar, Recorded, Recording},
+    ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::DiscountPolicy,
         elements::curveelement::{CreditCurveElement, DiscountCurveElement},
@@ -10,10 +10,11 @@ use crate::{
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            forwardraterequest::ForwardRateRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{
+                fixingrequest::FixingRequest, forwardraterequest::ForwardRateRequest,
+                fxrequest::FXRequest,
+            },
         },
         pricer::Pricer,
         pricerconfiguration::{InstrumentType, PricerConfiguration, PricerImplementation},

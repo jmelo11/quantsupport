@@ -1,11 +1,11 @@
 use std::cell::{Ref, RefMut};
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::{marketdatahandling::constructedelementstore::SharedElement, pillars::Pillars},
     indices::marketindex::MarketIndex,
     utils::errors::{QSError, Result},
-    volatility::volatilitycube::VolatilityCube,
+    volatility::cubes::volatilitycube::VolatilityCube,
 };
 
 /// [`ADVolatilityCubeElement`] is a trait to identify AD-enable volatility cubes.

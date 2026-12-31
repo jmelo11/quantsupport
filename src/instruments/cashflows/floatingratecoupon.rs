@@ -3,7 +3,7 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     indices::marketindex::MarketIndex,
     instruments::{
         cashflows::{
@@ -573,7 +573,7 @@ impl From<FloatingRateCoupon<Recorded>> for FloatingRateCoupon<f64> {
 mod tests {
     use super::FloatingRateCoupon;
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         indices::marketindex::MarketIndex,
         instruments::{
             cashflows::cashflow::Cashflow,

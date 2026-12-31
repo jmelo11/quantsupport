@@ -17,7 +17,7 @@ This attribution and license notice must be preserved at the top of this file.
 
 //! Per-event market-data requests collected from a script.
 
-use crate::core::marketdatahandling::{
+use crate::core::marketdatahandling::marketrequesttypes::{
     discountrequest::DiscountRequest, forwardraterequest::ForwardRateRequest, fxrequest::FXRequest,
     spotrequest::SpotRequest,
 };

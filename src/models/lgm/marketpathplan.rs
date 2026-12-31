@@ -1,10 +1,10 @@
 //! Prepared LGM path arithmetic with external, reproducible Brownian increments.
 
 use crate::{
-    ad::{operation::Operation, scalar::Scalar},
+    ad::{expressions::operation::Operation, scalar::Scalar},
     models::lgm::lgmmarketmodel::sobol_path_normal,
     utils::errors::{QSError, Result},
-    xva::visitors::marketmodel::{PathScenario, SimulationResponse},
+    xva::processors::marketmodel::{PathScenario, SimulationResponse},
 };
 
 /// Operation indices supplying one simulated market-response slot.

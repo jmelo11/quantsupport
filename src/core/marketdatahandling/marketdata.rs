@@ -4,8 +4,8 @@ use crate::{
     core::{
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            constructedelementstore::ConstructedElementStore, fixingrequest::FixingRequest,
-            fxrequest::FXRequest,
+            constructedelementstore::ConstructedElementStore,
+            marketrequesttypes::{fixingrequest::FixingRequest, fxrequest::FXRequest},
         },
         pricerconfiguration::{InstrumentType, PricerConfiguration},
     },
@@ -14,48 +14,47 @@ use crate::{
     quotes::{fxstore::FXStore, quote::Level, quotestore::QuoteStore},
     time::date::Date,
     utils::errors::Result,
-    volatility::modelcalibration::ModelCalibrationConfiguration,
+    volatility::calibration::modelcalibration::ModelCalibrationConfiguration,
 };
 
 /// Request for market data, including constructed elements, fixings, FX rates,
 /// and instrument-level pricer configurations.
 #[derive(Default)]
-#[allow(clippy::struct_field_names)]
 pub struct MarketDataRequest {
-    constructed_elements_request: Option<Vec<ConstructedElementRequest>>,
-    fixings_request: Option<Vec<FixingRequest>>,
-    fx_request: Option<Vec<FXRequest>>,
-    pricer_configuration_request: Option<Vec<InstrumentType>>,
-    calibration_request: Option<ModelCalibrationConfiguration>,
+    constructed_elements: Option<Vec<ConstructedElementRequest>>,
+    fixings: Option<Vec<FixingRequest>>,
+    fx_rates: Option<Vec<FXRequest>>,
+    instrument_types: Option<Vec<InstrumentType>>,
+    calibration: Option<ModelCalibrationConfiguration>,
 }
 
 impl MarketDataRequest {
     /// Creates a new `MarketDataRequest` with the specified constructed elements and fixings requests.
     #[must_use]
     pub const fn new(
-        constructed_elements_request: Option<Vec<ConstructedElementRequest>>,
-        fixings_request: Option<Vec<FixingRequest>>,
-        fx_request: Option<Vec<FXRequest>>,
+        constructed_elements: Option<Vec<ConstructedElementRequest>>,
+        fixings: Option<Vec<FixingRequest>>,
+        fx_rates: Option<Vec<FXRequest>>,
     ) -> Self {
         Self {
-            constructed_elements_request,
-            fixings_request,
-            fx_request,
-            pricer_configuration_request: None,
-            calibration_request: None,
+            constructed_elements,
+            fixings,
+            fx_rates,
+            instrument_types: None,
+            calibration: None,
         }
     }
 
     /// Returns the constructed elements request, if any.
     #[must_use]
     pub const fn constructed_elements_request(&self) -> Option<&Vec<ConstructedElementRequest>> {
-        self.constructed_elements_request.as_ref()
+        self.constructed_elements.as_ref()
     }
 
     /// Returns the fixings request, if any.
     #[must_use]
     pub const fn fixings_request(&self) -> Option<&Vec<FixingRequest>> {
-        self.fixings_request.as_ref()
+        self.fixings.as_ref()
     }
 
     /// Builder method to set the constructed elements request.
@@ -64,55 +63,55 @@ impl MarketDataRequest {
         mut self,
         request: Vec<ConstructedElementRequest>,
     ) -> Self {
-        self.constructed_elements_request = Some(request);
+        self.constructed_elements = Some(request);
         self
     }
 
     /// Builder method to set the fixings request.
     #[must_use]
     pub fn with_fixings_request(mut self, request: Vec<FixingRequest>) -> Self {
-        self.fixings_request = Some(request);
+        self.fixings = Some(request);
         self
     }
 
     /// Returns the FX rate request, if any.
     #[must_use]
     pub const fn fx_request(&self) -> Option<&Vec<FXRequest>> {
-        self.fx_request.as_ref()
+        self.fx_rates.as_ref()
     }
 
     /// Builder method to set the FX rate request.
     #[must_use]
     pub fn with_fx_request(mut self, request: Vec<FXRequest>) -> Self {
-        self.fx_request = Some(request);
+        self.fx_rates = Some(request);
         self
     }
 
     /// Returns requested instrument-level pricer configurations, if any.
     #[must_use]
     pub const fn pricer_configuration_request(&self) -> Option<&Vec<InstrumentType>> {
-        self.pricer_configuration_request.as_ref()
+        self.instrument_types.as_ref()
     }
 
     /// Requests the typed pricer configurations for the supplied instrument
     /// families.
     #[must_use]
     pub fn with_pricer_configuration_request(mut self, request: Vec<InstrumentType>) -> Self {
-        self.pricer_configuration_request = Some(request);
+        self.instrument_types = Some(request);
         self
     }
 
     /// Returns the basket whose instrument quote details are required.
     #[must_use]
     pub const fn calibration_request(&self) -> Option<&ModelCalibrationConfiguration> {
-        self.calibration_request.as_ref()
+        self.calibration.as_ref()
     }
 
     /// Requests quote details for a model calibration basket. Its surface or
     /// cube and calibration curve must also be requested as constructed elements.
     #[must_use]
     pub fn with_calibration_request(mut self, request: ModelCalibrationConfiguration) -> Self {
-        self.calibration_request = Some(request);
+        self.calibration = Some(request);
         self
     }
 }

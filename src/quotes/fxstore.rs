@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::pillars::Pillars,
     currencies::currency::Currency,
     utils::errors::{QSError, Result},

@@ -6,7 +6,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::runtime::{ExpectedCashflow, ParallelScriptEvaluation};
 use crate::{
-    ad::CompiledProgram,
+    ad::execution::compiledprogram::CompiledProgram,
     currencies::currency::Currency,
     models::lgm::marketpathplan::MarketPathPlan,
     time::date::Date,
@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Stable output layout for one script's native numerical program.
-pub struct ScriptLayout {
+pub(super) struct ScriptLayout {
     /// Published model-input labels in Jacobian column order.
     labels: Vec<String>,
     /// Numeric script variables in observation order.
@@ -44,7 +44,7 @@ impl ScriptLayout {
 }
 
 /// Reusable native code with a current script market binding.
-pub struct ScriptExecution {
+pub(super) struct ScriptExecution {
     program: CompiledProgram,
     market: MarketPathPlan<f64>,
     coefficients: Vec<f64>,

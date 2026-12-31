@@ -1,5 +1,5 @@
 #[cfg(test)]
-use crate::ad::Recorded;
+use crate::ad::recorded::Recorded;
 use crate::{
     ad::scalar::Scalar,
     core::{

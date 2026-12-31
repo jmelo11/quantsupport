@@ -3,7 +3,7 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     calibration::impliedquote::ImpliedQuotePricer,
     core::{
         elements::curveelement::{ADCurveElement, DiscountCurveElement},
@@ -37,8 +37,8 @@ use crate::{
     time::{date::Date, enums::Frequency, period::Period},
     utils::errors::{QSError, Result},
     volatility::{
-        volatilitycubeconfiguration::VolatilityCubeConfiguration,
-        volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
+        cubes::volatilitycubeconfiguration::VolatilityCubeConfiguration,
+        surfaces::volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
     },
 };
 
@@ -49,7 +49,7 @@ use super::{
 };
 
 /// Bound source and horizon dependencies for forward quotation and input export.
-pub struct ForwardQuotation<'a> {
+pub(super) struct ForwardQuotation<'a> {
     original: &'a PricingContext,
     configuration: &'a ForwardMarketConfiguration,
     source: &'a ForwardMarketSource<'a>,

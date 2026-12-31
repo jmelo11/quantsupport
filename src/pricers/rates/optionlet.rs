@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 
 use crate::{
-    ad::{Recorded, Recording, RecordingScope},
+    ad::{
+        recorded::Recorded,
+        recording::{Recording, RecordingScope},
+    },
     core::{
         collateral::{DiscountPolicy, Discountable},
         evaluationresults::{EvaluationResults, SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
-            fixingrequest::FixingRequest,
-            fxrequest::FXRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            marketrequesttypes::{fixingrequest::FixingRequest, fxrequest::FXRequest},
         },
         pricerstate::PricerState,
         request::Request,
@@ -23,12 +25,13 @@ use crate::{
         capfloor::CapFloorTrade,
         capletfloorlet::{CapletFloorlet, CapletFloorletTrade, CapletFloorletType},
     },
-    rates::interestrate::RateDefinition,
+    rates::{compounding::Compounding, interestrate::RateDefinition},
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::Strike,
 };
 
+/// Pricing assumptions shared by all coupons in a cap or floor.
 #[derive(Clone, Copy)]
 pub(super) enum Model {
     Black,
@@ -218,6 +221,24 @@ impl PricerState for OptionletMarket {
 }
 
 impl OptionletMarket {
+    /// Returns the index convention used to express a Hull–White payoff in bond prices.
+    ///
+    /// The ratio of the two discount factors equals one plus the simple rate
+    /// times the index accrual fraction for both caplets and swaption coupons.
+    ///
+    /// # Errors
+    /// Returns an error if the index has no rate definition or quotes compound
+    /// or continuous interest.
+    pub fn simple_index_definition(index: &MarketIndex) -> Result<RateDefinition> {
+        let definition = index.rate_index_details()?.rate_definition();
+        if definition.compounding() != Compounding::Simple {
+            return Err(QSError::InvalidValueErr(format!(
+                "Hull-White bond options require a simple interest index, received {index}"
+            )));
+        }
+        Ok(definition)
+    }
+
     /// Returns the valuation date from which time to fixing is measured.
     pub const fn today(&self) -> Date {
         self.today
@@ -267,7 +288,7 @@ impl OptionletMarket {
     fn unit_value(&self, coupon: &CapletFloorlet, model: Model) -> Result<Recorded> {
         let index_rate =
             if matches!(model, Model::HullWhite { .. }) && coupon.fixing_date() > self.today {
-                super::simple_index_definition(&self.projection_index)?
+                Self::simple_index_definition(&self.projection_index)?
             } else {
                 self.projection_index
                     .rate_index_details()?

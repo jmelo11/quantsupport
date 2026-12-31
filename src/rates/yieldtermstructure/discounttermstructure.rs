@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{elements::curveelement::ADCurveElement, pillars::Pillars},
     math::interpolation::interpolator::{Interpolate, Interpolator},
-    rates::yieldtermstructure::{
-        interestratestermstructure::InterestRatesTermStructure, numerical_local_forward,
-    },
+    rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},
 };
@@ -204,7 +202,7 @@ impl<T: Scalar> DiscountTermStructure<T> {
                 }
                 Ok(negative_slope.div_val(discount))
             }
-            Interpolator::CubicSpline => numerical_local_forward(self, maturity),
+            Interpolator::CubicSpline => self.numerical_local_forward(maturity),
         }
     }
 
@@ -531,7 +529,7 @@ impl ADCurveElement for DiscountTermStructure<Recorded> {
 mod tests {
     use super::DiscountTermStructure;
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         math::interpolation::interpolator::Interpolator,
         rates::{
             compounding::Compounding,

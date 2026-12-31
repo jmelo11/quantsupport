@@ -1,10 +1,10 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
-        cashflowaggregation::CouponDetails,
         collateral::Discountable,
         evaluationresults::{CashflowKind, CashflowsTable, SensitivityMap},
         marketdatahandling::marketdata::MarketData,
+        portfolio::cashflowaggregation::CouponDetails,
     },
     instruments::cashflows::{
         cashflow::Cashflow,
@@ -467,7 +467,7 @@ fn report_option_coupon(
 mod tests {
     use super::*;
     use crate::{
-        ad::Recorded,
+        ad::recorded::Recorded,
         core::{instrument::AssetClass, trade::Side},
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,

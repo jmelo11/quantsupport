@@ -26,7 +26,7 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use crate::{
     currencies::currency::Currency,
     scripting::{
-        data::simulationdata::{SimulationData, SimulationPath},
+        data::simulationdata::{NumericType, SimulationData, SimulationPath},
         nodes::{
             event::EventStream,
             node::{
@@ -34,7 +34,6 @@ use crate::{
             },
             traits::NodeConstVisitor,
         },
-        NumericType,
     },
     time::{date::Date, daycounter::DayCounter},
     utils::errors::{QSError, Result},

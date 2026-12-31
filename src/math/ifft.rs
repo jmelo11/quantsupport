@@ -7,8 +7,7 @@
 //!
 //! # Example
 //! ```
-//! use quantsupport::math::fft::Complex;
-//! use quantsupport::math::ifft::ifft;
+//! use quantsupport::prelude::*;
 //!
 //! // Only the zero-frequency coefficient is nonzero, so the signal is constant.
 //! let mut samples = [Complex::new(0.0, 0.0); 4];
@@ -21,9 +20,11 @@
 //! # Ok::<(), quantsupport::prelude::QSError>(())
 //! ```
 
-use crate::ad::scalar::Scalar;
-use crate::math::fft::{fft_core, Complex};
-use crate::utils::errors::{QSError, Result};
+use crate::{
+    ad::scalar::Scalar,
+    math::fft::{fft_core, Complex},
+    utils::errors::{QSError, Result},
+};
 
 /// Computes the inverse DFT in-place (with 1/N normalisation).
 ///
@@ -61,8 +62,11 @@ pub fn ifft<T: Scalar>(data: &mut [Complex<T>]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::math::fft::fft;
+    use super::ifft;
+    use crate::{
+        math::fft::{fft, Complex},
+        utils::errors::{QSError, Result},
+    };
 
     #[test]
     fn inverse_transform_recovers_real_and_complex_samples() -> Result<()> {

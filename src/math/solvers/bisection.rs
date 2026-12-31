@@ -1,5 +1,7 @@
-use crate::math::solvers::solvertraits::{ContFunc, OptimizerSolution, SolutionStatus};
-use crate::utils::errors::{QSError, Result};
+use crate::{
+    math::solvers::solvertraits::{ContFunc, OptimizerSolution, SolutionStatus},
+    utils::errors::{QSError, Result},
+};
 
 /// # `Bisection`
 ///

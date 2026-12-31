@@ -8,9 +8,9 @@ use crate::{
     indices::fxpair::FXPair,
     time::{date::Date, daycounter::DayCounter},
     utils::errors::Result,
-    xva::{
-        claimevaluationstrategy::ClaimEvaluationStrategy, contigentclaim::ContingentClaim,
-        makecontigentclaim::MakeContingentClaim,
+    xva::claims::{
+        claimevaluationstrategy::ClaimEvaluationStrategy, contingentclaim::ContingentClaim,
+        makecontingentclaim::MakeContingentClaim,
     },
 };
 

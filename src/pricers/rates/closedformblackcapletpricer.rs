@@ -1,6 +1,6 @@
 use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
-    ad::Recorded,
+    ad::recorded::Recorded,
     core::{
         collateral::DiscountPolicy,
         evaluationresults::EvaluationResults,

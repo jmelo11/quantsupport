@@ -1,5 +1,5 @@
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     core::{
         instrument::Instrument,
         request::LegsProvider,
@@ -10,7 +10,7 @@ use crate::{
     instruments::cashflows::leg::Leg,
     time::date::Date,
     utils::errors::Result,
-    xva::{contigentclaim::ContingentClaim, makecontigentclaim::IntoContingentClaims},
+    xva::claims::{contingentclaim::ContingentClaim, makecontingentclaim::IntoContingentClaims},
 };
 
 /// A [`FixFloatCrossCurrencySwap`] represents a swap with legs in different currencies.

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ad::{scalar::Scalar, Recorded},
+    ad::{recorded::Recorded, scalar::Scalar},
     instruments::cashflows::{
         cashflow::Cashflow,
         coupons::{accrual_fraction, LinearCoupon},

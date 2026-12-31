@@ -21,21 +21,23 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::{
+    compiler::{compileerror::CompileError, gradientkernel::GradientKernel},
+    expressions::{
+        comparisonguard::{Comparison, ComparisonGuard},
+        graph::Graph,
+        operation::Operation as Op,
+    },
+    recording::Recording,
+    scalar::{InnerScalar, Scalar},
+};
 use crate::{
-    ad::scalar::{InnerScalar, Scalar},
     math::probability::normcdf::NormCDF,
     utils::errors::{QSError, Result as QSResult},
 };
 
-use super::{
-    comparisonguard::{Comparison, ComparisonGuard},
-    compileerror::CompileError,
-    gradientkernel::GradientKernel,
-    graph::Graph,
-    operation::Operation as Op,
-    recording::Recording,
-};
-
+/// Operations, input values and derivative state for one recording on this thread.
+/// The token distinguishes its operation indices from those of other recordings.
 struct Trace {
     token: u64,
     ops: Vec<Op>,
@@ -55,6 +57,7 @@ struct Trace {
 /// runs independently. Restoring it keeps the two sets of market sensitivities separate.
 pub struct SavedRecording(Option<Trace>);
 
+/// A compiled gradient reusable on this thread for the same graph and active inputs.
 struct CachedProgram {
     graph: Graph,
     active: usize,
@@ -1138,7 +1141,11 @@ mod tests {
 
     use super::Recorded;
     use crate::{
-        ad::{CompileError, Graph, Recording, RecordingScope},
+        ad::{
+            compiler::compileerror::CompileError,
+            expressions::graph::Graph,
+            recording::{Recording, RecordingScope},
+        },
         utils::errors::Result as QSResult,
     };
 

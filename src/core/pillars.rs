@@ -1,3 +1,9 @@
+//! Differentiable market inputs and their labels for sensitivity reporting.
+
+use std::cell::RefCell;
+
+use crate::{ad::recorded::Recorded, indices::marketindex::MarketIndex};
+
 /// Differentiable state variables exposed by a constructed market object.
 ///
 /// Pillar values are registered on the automatic-differentiation capture, and
@@ -12,4 +18,10 @@ pub trait Pillars<T> {
     fn pillar_labels(&self) -> Option<Vec<String>>;
     /// Registers each pillar as a leaf on the automatic-differentiation capture.
     fn register_pillars(&mut self);
+}
+
+/// Gives the constructed market store access to the pillars of a shared curve or surface.
+pub(super) trait PillarSource {
+    /// Returns the index and market type for error reporting alongside the shared pillar values.
+    fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>);
 }

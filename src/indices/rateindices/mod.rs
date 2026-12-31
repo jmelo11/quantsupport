@@ -6,7 +6,7 @@
 //! on the swap tenor.
 
 /// Generates consistent metadata and accessors for supported floating-rate indices.
-mod macros;
+pub mod macros;
 
 /// Provides the AONIA (AUD) index implementation.
 pub mod aonia;
