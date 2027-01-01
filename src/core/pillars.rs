@@ -21,7 +21,7 @@ pub trait Pillars<T> {
 }
 
 /// Gives the constructed market store access to the pillars of a shared curve or surface.
-pub(super) trait PillarSource {
+pub trait PillarSource {
     /// Returns the index and market type for error reporting alongside the shared pillar values.
     fn pillar_source(&self) -> (&MarketIndex, &'static str, &RefCell<dyn Pillars<Recorded>>);
 }
