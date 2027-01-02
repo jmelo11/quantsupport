@@ -252,27 +252,24 @@ fn validate_loan_cashflows<T: Scalar>(
     let mut redemption_date = None;
     let mut disbursements = 0;
     for cashflow in leg.cashflows() {
-        let (opening, start, end, payment, index) = match cashflow {
+        let (opening, start, end, payment) = match cashflow {
             CashflowType::FixedRateCoupon(coupon) => (
                 coupon.notional(),
                 coupon.accrual_start_date(),
                 coupon.accrual_end_date(),
                 coupon.payment_date(),
-                None,
             ),
             CashflowType::FloatingRateCoupon(coupon) => (
                 coupon.notional(),
                 coupon.accrual_start_date(),
                 coupon.accrual_end_date(),
                 coupon.payment_date(),
-                Some(coupon.market_index()),
             ),
             CashflowType::OptionEmbeddedCoupon(coupon) => (
                 coupon.notional(),
                 coupon.accrual_start_date(),
                 coupon.accrual_end_date(),
                 coupon.payment_date(),
-                Some(coupon.market_index()),
             ),
             CashflowType::Redemption(redemption) => {
                 let amount = redemption.amount()?;
@@ -307,7 +304,7 @@ fn validate_loan_cashflows<T: Scalar>(
                 ))
             }
         };
-        cashflow.validate_coupon()?;
+        let index = cashflow.coupon_projection_index()?;
         validate_loan_observation(index, observations.get(coupons))?;
         validate_coupon_balance_and_accrual_dates(balance, opening, start, end, previous_end)?;
         previous_end = Some(end);

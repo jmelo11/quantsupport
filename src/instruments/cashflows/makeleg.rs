@@ -1,5 +1,7 @@
-#[cfg(test)]
-use crate::ad::recorded::Recorded;
+//! Builds legs from fixed or floating coupon terms and principal schedules.
+
+use std::collections::HashMap;
+
 use crate::{
     ad::scalar::Scalar,
     core::{
@@ -9,12 +11,10 @@ use crate::{
     },
     currencies::currency::Currency,
     indices::marketindex::MarketIndex,
-    instruments::cashflows::{
-        cashflow::SimpleCashflow,
-        cashflowtype::{fixed_cashflow, floating_cashflow, CashflowType},
-        leg::Leg,
+    instruments::{
+        cashflows::{cashflow::SimpleCashflow, cashflowtype::CashflowType, leg::Leg},
+        fixedincome::loanrepaymentstructure::level_installment,
     },
-    instruments::fixedincome::loanrepaymentstructure::level_installment,
     rates::interestrate::InterestRate,
     time::{
         calendar::Calendar,
@@ -26,7 +26,6 @@ use crate::{
     },
     utils::errors::{QSError, Result},
 };
-use std::collections::HashMap;
 
 /// Enumeration for the type of rate used in the leg, either fixed or floating.
 #[derive(Clone, Copy)]
@@ -127,7 +126,6 @@ pub struct MakeLeg<T: Scalar> {
     // option-embedded structures
     floorlet_strike: Option<f64>,
     caplet_strike: Option<f64>,
-    // payoff_ops: Option<PayoffOps>, for later
 }
 
 impl<T> Default for MakeLeg<T>
@@ -223,14 +221,14 @@ where
         self
     }
 
-    /// Sets the floor of each coupon. This is only relevant for option-embedded structures (floating rate coupons).
+    /// Sets the annual decimal floor on the index fixing before adding the spread.
     #[must_use]
     pub const fn with_floorlet_strike(mut self, floor: Option<f64>) -> Self {
         self.floorlet_strike = floor;
         self
     }
 
-    /// Sets the cap of each coupon. This is only relevant for option-embedded structures (floating rate coupons).
+    /// Sets the annual decimal cap on the index fixing before adding the spread.
     #[must_use]
     pub const fn with_caplet_strike(mut self, cap: Option<f64>) -> Self {
         self.caplet_strike = cap;
@@ -440,203 +438,6 @@ where
     }
 }
 
-enum LegType {
-    FixedRate,
-    FloatingRate,
-    OptionEmbedded,
-}
-
-impl<T> MakeLeg<T>
-where
-    T: Scalar,
-{
-    /// Checks the consistency of the configured fields and infers the leg type.
-    fn check_leg_type(&self) -> Result<LegType> {
-        match self.rate_type {
-            Some(RateType::Fixed) => {
-                if self.caplet_strike.is_some() || self.floorlet_strike.is_some() {
-                    Err(QSError::InvalidValueErr(
-                        "Caplet and floorlet strikes should not be set for fixed rate leg".into(),
-                    ))
-                } else {
-                    Ok(LegType::FixedRate)
-                }
-            }
-            Some(RateType::Floating) => {
-                if self.structure == Some(PaymentStructure::EqualPayments) {
-                    return Err(QSError::InvalidValueErr(
-                        "Equal payments structure is not compatible with floating rate leg".into(),
-                    ));
-                }
-                if self.caplet_strike.is_some() || self.floorlet_strike.is_some() {
-                    Ok(LegType::OptionEmbedded)
-                } else {
-                    Ok(LegType::FloatingRate)
-                }
-            }
-            None => Err(QSError::ValueNotSetErr("Rate type".into())),
-        }
-    }
-}
-
-/// Helper function to build fixed rate coupons from a vector of notionals and schedule dates.
-fn build_fixed_rate_coupons_from_notionals<T>(
-    cashflows: &mut Vec<CashflowType<T>>,
-    dates: &[Date],
-    notionals: &[f64],
-    rate: InterestRate<T>,
-) -> Result<()>
-where
-    T: Scalar,
-{
-    if dates.len() - 1 != notionals.len() {
-        Err(QSError::InvalidValueErr(
-            "Dates and notionals must have the same length".to_string(),
-        ))?;
-    }
-    if dates.len() < 2 {
-        Err(QSError::InvalidValueErr(
-            "Dates must have at least two elements".to_string(),
-        ))?;
-    }
-    for (date_pair, notional) in dates.windows(2).zip(notionals) {
-        let d1 = date_pair[0];
-        let d2 = date_pair[1];
-        cashflows.push(fixed_cashflow(*notional, rate, d1, d2, d2)?);
-    }
-    Ok(())
-}
-
-/// Helper function to build floating rate coupons from a vector of notionals and schedule dates.
-fn build_floating_rate_coupons_from_notionals<T>(
-    cashflows: &mut Vec<CashflowType<T>>,
-    dates: &[Date],
-    notionals: &[f64],
-    spread: T,
-    market_index: &MarketIndex,
-) -> Result<()>
-where
-    T: Scalar,
-{
-    if dates.len() - 1 != notionals.len() {
-        Err(QSError::InvalidValueErr(
-            "Dates and notionals must have the same length".to_string(),
-        ))?;
-    }
-    if dates.len() < 2 {
-        Err(QSError::InvalidValueErr(
-            "Dates must have at least two elements".to_string(),
-        ))?;
-    }
-    for (date_pair, notional) in dates.windows(2).zip(notionals) {
-        let d1 = date_pair[0];
-        let d2 = date_pair[1];
-        cashflows.push(floating_cashflow(
-            *notional,
-            market_index.clone(),
-            spread,
-            None,
-            None,
-            d1,
-            d2,
-            d2,
-        )?);
-    }
-    Ok(())
-}
-
-/// Builds option-embedded coupons from aligned schedule dates and period notionals.
-fn build_embedded_option_coupons_from_notionals<T>(
-    cashflows: &mut Vec<CashflowType<T>>,
-    dates: &[Date],
-    notionals: &[f64],
-    spread: T,
-    market_index: &MarketIndex,
-    floorlet_strike: Option<f64>,
-    caplet_strike: Option<f64>,
-) -> Result<()>
-where
-    T: Scalar,
-{
-    if dates.len() - 1 != notionals.len() {
-        Err(QSError::InvalidValueErr(
-            "Dates and notionals must have the same length".to_string(),
-        ))?;
-    }
-    if dates.len() < 2 {
-        Err(QSError::InvalidValueErr(
-            "Dates must have at least two elements".to_string(),
-        ))?;
-    }
-
-    if floorlet_strike.is_none() && caplet_strike.is_none() {
-        Err(QSError::InvalidValueErr(
-            "At least one of floorlet or caplet strike must be set for option-embedded coupons"
-                .to_string(),
-        ))?;
-    }
-
-    for (date_pair, notional) in dates.windows(2).zip(notionals) {
-        let d1 = date_pair[0];
-        let d2 = date_pair[1];
-        cashflows.push(floating_cashflow(
-            *notional,
-            market_index.clone(),
-            spread,
-            floorlet_strike.map(|strike| strike + spread.value()),
-            caplet_strike.map(|strike| strike + spread.value()),
-            d1,
-            d2,
-            d2,
-        )?);
-    }
-    Ok(())
-}
-
-/// Helper function to add cashflows to a vector based on dates, amounts and cashflow type (0 for redemption, 1 for disbursement).
-fn add_cashflows_to_vec<T>(
-    cashflows: &mut Vec<CashflowType<T>>,
-    dates: &[Date],
-    amounts: &[f64],
-    cashflow_type: usize,
-) where
-    T: Scalar,
-{
-    for (date, amount) in dates.iter().zip(amounts) {
-        let cashflow = SimpleCashflow::new(*amount, *date);
-        match cashflow_type {
-            0 => cashflows.push(CashflowType::Redemption(cashflow)),
-            1 => cashflows.push(CashflowType::Disbursement(cashflow)),
-            _ => (),
-        }
-    }
-}
-
-/// Generates a vector of notionals based on the payment structure.
-fn notionals_vector(n: usize, notional: f64, structure: PaymentStructure) -> Vec<f64> {
-    match structure {
-        PaymentStructure::Bullet => vec![notional; n],
-        PaymentStructure::EqualRedemptions => {
-            let redemptions = vec![
-                notional
-                    / f64::from(u32::try_from(n).unwrap_or_else(|_| {
-                        panic!("notional schedule length should fit in u32")
-                    }));
-                n
-            ];
-            let mut results = Vec::new();
-            let mut sum = 0.0;
-            for r in redemptions {
-                results.push(notional - sum);
-                sum += r;
-            }
-            results
-        }
-        PaymentStructure::Zero => vec![notional; 1],
-        _ => vec![],
-    }
-}
-
 /// Discounts each instalment back to the start of the leg, then splits
 /// the level payment into interest and principal on each payment date.
 fn calculate_equal_payment_redemptions<T: Scalar>(
@@ -696,7 +497,9 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
     /// Builds the leg from the configured [`MakeLeg`] builder.
     ///
     /// # Errors
-    /// Returns an error if required builder fields are missing or inconsistent.
+    /// Returns an error if required builder fields are missing or inconsistent,
+    /// or if a coupon has invalid terms, a nonpositive or nonfinite outstanding
+    /// principal, or an empty or reversed accrual period.
     #[allow(clippy::too_many_lines)]
     fn build(&self) -> Result<Self::Instrument> {
         if !self.is_resolved() {
@@ -734,8 +537,12 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
 
         let leg_id = self.leg_id.unwrap_or(0);
         match structure {
-            PaymentStructure::Bullet => {
-                let leg_type = self.check_leg_type()?;
+            PaymentStructure::Bullet
+            | PaymentStructure::EqualRedemptions
+            | PaymentStructure::EqualPayments => {
+                let rate_type = self
+                    .rate_type
+                    .ok_or_else(|| QSError::ValueNotSetErr("Rate type".into()))?;
                 let start_date = self
                     .start_date
                     .ok_or_else(|| QSError::ValueNotSetErr("Start date".into()))?;
@@ -743,7 +550,12 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
                     .end_date
                     .ok_or_else(|| QSError::ValueNotSetErr("End date".into()))?;
 
-                let schedule_builder = MakeSchedule::new(start_date, end_date)
+                let default_rule = if structure == PaymentStructure::Bullet {
+                    DateGenerationRule::Forward
+                } else {
+                    DateGenerationRule::Backward
+                };
+                let mut schedule_builder = MakeSchedule::new(start_date, end_date)
                     .with_frequency(payment_frequency)
                     .end_of_month(self.end_of_month.unwrap_or(false))
                     .with_calendar(
@@ -759,153 +571,119 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
                         self.termination_date_convention
                             .unwrap_or(BusinessDayConvention::Unadjusted),
                     )
-                    .with_rule(
-                        self.date_generation_rule
-                            .unwrap_or(DateGenerationRule::Forward),
-                    );
+                    .with_rule(self.date_generation_rule.unwrap_or(default_rule));
 
-                let schedule_builder = if let Some(date) = self.next_to_last_coupon_date {
-                    schedule_builder.with_next_to_last_date(date)
-                } else {
-                    schedule_builder
-                };
-                let schedule = if let Some(date) = self.first_coupon_date {
-                    if date > start_date {
-                        schedule_builder.with_first_date(date).build()?
-                    } else {
-                        Err(QSError::InvalidValueErr(
+                if let Some(date) = self.next_to_last_coupon_date {
+                    schedule_builder = schedule_builder.with_next_to_last_date(date);
+                }
+                if let Some(date) = self.first_coupon_date {
+                    if date <= start_date {
+                        return Err(QSError::InvalidValueErr(
                             "First coupon date must be after start date".into(),
-                        ))?
+                        ));
                     }
-                } else {
-                    schedule_builder.build()?
-                };
+                    schedule_builder = schedule_builder.with_first_date(date);
+                }
+                let schedule = schedule_builder.build()?;
 
                 let notional = self
                     .notional
                     .ok_or_else(|| QSError::ValueNotSetErr("Notional".into()))?;
-                let side = self
-                    .side
-                    .ok_or_else(|| QSError::ValueNotSetErr("Side".into()))?;
-
-                let first_date = vec![*schedule
-                    .dates()
-                    .first()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
-                let last_date = vec![*schedule
-                    .dates()
-                    .last()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
-                let notionals = notionals_vector(
-                    schedule.dates().len() - 1,
-                    notional,
-                    PaymentStructure::Bullet,
-                );
-
-                add_cashflows_to_vec(&mut cashflows, &first_date, &[notional], 1);
-                add_cashflows_to_vec(&mut cashflows, &last_date, &[notional], 0);
-
-                match leg_type {
-                    LegType::FixedRate => {
-                        // create coupon cashflows
+                let dates = schedule.dates();
+                if dates.len() < 2 {
+                    return Err(QSError::InvalidValueErr(
+                        "A coupon leg requires at least two schedule dates".into(),
+                    ));
+                }
+                let maturity = dates[dates.len() - 1];
+                let (template, fixed_rate, forward_index, spread) = match rate_type {
+                    RateType::Fixed => {
+                        if self.caplet_strike.is_some() || self.floorlet_strike.is_some() {
+                            return Err(QSError::InvalidValueErr(
+                                "Caplet and floorlet strikes should not be set for fixed rate leg"
+                                    .into(),
+                            ));
+                        }
                         let rate = self
                             .rate
                             .ok_or_else(|| QSError::ValueNotSetErr("Rate".into()))?;
-
-                        build_fixed_rate_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            rate,
-                        )?;
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            None,
-                            None,
-                            self.rate,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            last_date[0],
-                        );
-
-                        Ok(leg)
+                        let template = CashflowType::fixed(rate.rate(), rate.day_counter());
+                        (template, Some(rate), None, None)
                     }
-                    LegType::FloatingRate => {
-                        // create coupon cashflows
+                    RateType::Floating => {
                         let spread = self
                             .spread
                             .ok_or_else(|| QSError::ValueNotSetErr("Spread".into()))?;
-
-                        let forward_index = self.forward_index.clone().ok_or_else(|| {
+                        let index = self.forward_index.as_ref().ok_or_else(|| {
                             QSError::ValueNotSetErr("Forward Market Index".into())
                         })?;
-
-                        build_floating_rate_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            T::scalar(spread),
-                            &forward_index,
+                        // Leg strikes apply to the fixing. The template takes bounds on fixing plus spread.
+                        let template = CashflowType::floating(
+                            index.clone(),
+                            spread,
+                            self.floorlet_strike.map(|strike| strike + spread),
+                            self.caplet_strike.map(|strike| strike + spread),
                         )?;
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            Some(forward_index),
-                            Some(T::scalar(spread)),
-                            None,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            last_date[0],
-                        );
-                        Ok(leg)
+                        (template, None, Some(index.clone()), Some(T::scalar(spread)))
                     }
-                    LegType::OptionEmbedded => {
-                        let spread = self
-                            .spread
-                            .ok_or_else(|| QSError::ValueNotSetErr("Spread".into()))?;
+                };
 
-                        let forward_index = self.forward_index.clone().ok_or_else(|| {
-                            QSError::ValueNotSetErr("Forward Market Index".into())
-                        })?;
+                cashflows.push(CashflowType::Disbursement(SimpleCashflow::new(
+                    notional, dates[0],
+                )));
+                let redemptions = if structure == PaymentStructure::Bullet {
+                    // Bullet legs list both principal exchanges before the coupons.
+                    cashflows.push(CashflowType::Redemption(SimpleCashflow::new(
+                        notional, maturity,
+                    )));
+                    Vec::new()
+                } else if structure == PaymentStructure::EqualRedemptions {
+                    let periods = dates.len() - 1;
+                    let count = u32::try_from(periods).map_err(|_| {
+                        QSError::InvalidValueErr("Redemption count exceeds u32".into())
+                    })?;
+                    vec![notional / f64::from(count); periods]
+                } else {
+                    let rate = fixed_rate.ok_or_else(|| {
+                        QSError::InvalidValueErr("Equal payments require a fixed rate".into())
+                    })?;
+                    calculate_equal_payment_redemptions(dates, rate, notional)?
+                };
 
-                        build_embedded_option_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            T::scalar(spread),
-                            &forward_index,
-                            self.floorlet_strike,
-                            self.caplet_strike,
-                        )?;
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            Some(forward_index),
-                            Some(T::scalar(spread)),
-                            None,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            last_date[0],
-                        );
-                        Ok(leg)
+                let definition = fixed_rate.map(|rate| rate.rate_definition());
+                let mut outstanding = notional;
+                for (position, period) in dates.windows(2).enumerate() {
+                    cashflows.push(template.for_period(
+                        outstanding,
+                        period[0],
+                        period[1],
+                        period[1],
+                        definition,
+                    )?);
+                    if let Some(principal) = redemptions.get(position) {
+                        outstanding -= principal;
                     }
                 }
+                for (&date, principal) in dates[1..].iter().zip(redemptions) {
+                    cashflows.push(CashflowType::Redemption(SimpleCashflow::new(
+                        principal, date,
+                    )));
+                }
+
+                Ok(Leg::new(
+                    leg_id,
+                    cashflows,
+                    currency,
+                    self.discount_index.clone(),
+                    forward_index,
+                    spread,
+                    fixed_rate,
+                    side,
+                    true,
+                    self.asset_class,
+                    dates[1],
+                    maturity,
+                ))
             }
             PaymentStructure::Other => {
                 let disbursements = self
@@ -971,125 +749,6 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
 
                 Ok(leg)
             }
-            PaymentStructure::EqualPayments => {
-                let leg_type = self.check_leg_type()?;
-                let start_date = self
-                    .start_date
-                    .ok_or_else(|| QSError::ValueNotSetErr("Start date".into()))?;
-                let end_date = self
-                    .end_date
-                    .ok_or_else(|| QSError::ValueNotSetErr("End date".into()))?;
-                let schedule_builder = MakeSchedule::new(start_date, end_date)
-                    .with_frequency(payment_frequency)
-                    .end_of_month(self.end_of_month.unwrap_or(false))
-                    .with_calendar(
-                        self.calendar
-                            .clone()
-                            .unwrap_or(Calendar::NullCalendar(NullCalendar::new())),
-                    )
-                    .with_convention(
-                        self.business_day_convention
-                            .unwrap_or(BusinessDayConvention::Unadjusted),
-                    )
-                    .with_termination_date_convention(
-                        self.termination_date_convention
-                            .unwrap_or(BusinessDayConvention::Unadjusted),
-                    )
-                    .with_rule(
-                        self.date_generation_rule
-                            .unwrap_or(DateGenerationRule::Backward),
-                    );
-
-                let schedule_builder = if let Some(date) = self.next_to_last_coupon_date {
-                    schedule_builder.with_next_to_last_date(date)
-                } else {
-                    schedule_builder
-                };
-                let schedule = if let Some(date) = self.first_coupon_date {
-                    if date > start_date {
-                        schedule_builder.with_first_date(date).build()?
-                    } else {
-                        Err(QSError::InvalidValueErr(
-                            "First coupon date must be after start date".into(),
-                        ))?
-                    }
-                } else {
-                    schedule_builder.build()?
-                };
-
-                let notional = self
-                    .notional
-                    .ok_or_else(|| QSError::ValueNotSetErr("Notional".into()))?;
-
-                let first_date = vec![*schedule
-                    .dates()
-                    .first()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
-
-                // Add initial disbursement
-                add_cashflows_to_vec(&mut cashflows, &first_date, &[notional], 1);
-
-                // Only FixedRate supports EqualPayments structure
-                match leg_type {
-                    LegType::FixedRate => {
-                        let rate = self
-                            .rate
-                            .ok_or_else(|| QSError::ValueNotSetErr("Rate".into()))?;
-
-                        let redemptions =
-                            calculate_equal_payment_redemptions(schedule.dates(), rate, notional)?;
-
-                        let mut notionals =
-                            redemptions.iter().try_fold(vec![notional], |mut acc, x| {
-                                let last = *acc.last().ok_or_else(|| {
-                                    QSError::InvalidValueErr(
-                                        "Notional schedule cannot be empty".into(),
-                                    )
-                                })?;
-                                acc.push(last - x);
-                                Ok::<_, QSError>(acc)
-                            })?;
-
-                        notionals.pop();
-
-                        build_fixed_rate_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            rate,
-                        )?;
-
-                        let redemption_dates: Vec<Date> =
-                            schedule.dates().iter().skip(1).copied().collect();
-                        add_cashflows_to_vec(&mut cashflows, &redemption_dates, &redemptions, 0);
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            None,
-                            None,
-                            self.rate,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            *schedule
-                                .dates()
-                                .last()
-                                .ok_or_else(|| QSError::InvalidValueErr("Empty schedule".into()))?,
-                        );
-
-                        Ok(leg)
-                    }
-                    LegType::FloatingRate | LegType::OptionEmbedded => {
-                        Err(QSError::InvalidValueErr(
-                            "EqualPayments structure is only supported for fixed rate legs".into(),
-                        ))
-                    }
-                }
-            }
             PaymentStructure::Zero => {
                 let start_date = self
                     .start_date
@@ -1122,19 +781,21 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
                     .notional
                     .ok_or_else(|| QSError::ValueNotSetErr("Notional".into()))?;
 
-                let first_date = vec![*schedule
+                let first_date = *schedule
                     .dates()
                     .first()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
-                let last_date = vec![*schedule
+                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?;
+                let last_date = *schedule
                     .dates()
                     .last()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
+                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?;
 
-                // Add initial disbursement
-                add_cashflows_to_vec(&mut cashflows, &first_date, &[notional], 1);
-                // Add final redemption
-                add_cashflows_to_vec(&mut cashflows, &last_date, &[notional], 0);
+                cashflows.push(CashflowType::Disbursement(SimpleCashflow::new(
+                    notional, first_date,
+                )));
+                cashflows.push(CashflowType::Redemption(SimpleCashflow::new(
+                    notional, last_date,
+                )));
 
                 let leg = Leg::new(
                     leg_id,
@@ -1147,197 +808,11 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
                     side,
                     true,
                     self.asset_class,
-                    first_date[0],
-                    last_date[0],
+                    first_date,
+                    last_date,
                 );
 
                 Ok(leg)
-            }
-            PaymentStructure::EqualRedemptions => {
-                let leg_type = self.check_leg_type()?;
-                let start_date = self
-                    .start_date
-                    .ok_or_else(|| QSError::ValueNotSetErr("Start date".into()))?;
-                let end_date = self
-                    .end_date
-                    .ok_or_else(|| QSError::ValueNotSetErr("End date".into()))?;
-                let schedule_builder = MakeSchedule::new(start_date, end_date)
-                    .with_frequency(payment_frequency)
-                    .end_of_month(self.end_of_month.unwrap_or(false))
-                    .with_convention(
-                        self.business_day_convention
-                            .unwrap_or(BusinessDayConvention::Unadjusted),
-                    )
-                    .with_termination_date_convention(
-                        self.termination_date_convention
-                            .unwrap_or(BusinessDayConvention::Unadjusted),
-                    )
-                    .with_calendar(
-                        self.calendar
-                            .clone()
-                            .unwrap_or(Calendar::NullCalendar(NullCalendar::new())),
-                    )
-                    .with_rule(
-                        self.date_generation_rule
-                            .unwrap_or(DateGenerationRule::Backward),
-                    );
-
-                let schedule_builder = if let Some(date) = self.next_to_last_coupon_date {
-                    schedule_builder.with_next_to_last_date(date)
-                } else {
-                    schedule_builder
-                };
-                let schedule = if let Some(date) = self.first_coupon_date {
-                    if date > start_date {
-                        schedule_builder.with_first_date(date).build()?
-                    } else {
-                        Err(QSError::InvalidValueErr(
-                            "First coupon date must be after start date".into(),
-                        ))?
-                    }
-                } else {
-                    schedule_builder.build()?
-                };
-
-                let notional = self
-                    .notional
-                    .ok_or_else(|| QSError::ValueNotSetErr("Notional".into()))?;
-
-                let first_date = vec![*schedule
-                    .dates()
-                    .first()
-                    .ok_or_else(|| QSError::ValueNotSetErr("Schedule dates".into()))?];
-
-                let n = schedule.dates().len() - 1;
-                let notionals = notionals_vector(n, notional, PaymentStructure::EqualRedemptions);
-                let n_f64 = f64::from(u32::try_from(n).map_err(|_| {
-                    QSError::InvalidValueErr("Redemption count exceeds u32".into())
-                })?);
-                let redemptions = vec![notional / n_f64; n];
-
-                // Add initial disbursement
-                add_cashflows_to_vec(&mut cashflows, &first_date, &[notional], 1);
-
-                match leg_type {
-                    LegType::FixedRate => {
-                        let rate = self
-                            .rate
-                            .ok_or_else(|| QSError::ValueNotSetErr("Rate".into()))?;
-
-                        build_fixed_rate_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            rate,
-                        )?;
-
-                        let redemption_dates: Vec<Date> =
-                            schedule.dates().iter().skip(1).copied().collect();
-                        add_cashflows_to_vec(&mut cashflows, &redemption_dates, &redemptions, 0);
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            None,
-                            None,
-                            self.rate,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            *schedule
-                                .dates()
-                                .last()
-                                .ok_or_else(|| QSError::InvalidValueErr("Empty schedule".into()))?,
-                        );
-
-                        Ok(leg)
-                    }
-                    LegType::FloatingRate => {
-                        let spread = self
-                            .spread
-                            .ok_or_else(|| QSError::ValueNotSetErr("Spread".into()))?;
-
-                        let forward_index = self.forward_index.clone().ok_or_else(|| {
-                            QSError::ValueNotSetErr("Forward Market Index".into())
-                        })?;
-
-                        build_floating_rate_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            T::scalar(spread),
-                            &forward_index,
-                        )?;
-
-                        let redemption_dates: Vec<Date> =
-                            schedule.dates().iter().skip(1).copied().collect();
-                        add_cashflows_to_vec(&mut cashflows, &redemption_dates, &redemptions, 0);
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            Some(forward_index),
-                            Some(T::scalar(spread)),
-                            None,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            *schedule
-                                .dates()
-                                .last()
-                                .ok_or_else(|| QSError::InvalidValueErr("Empty schedule".into()))?,
-                        );
-                        Ok(leg)
-                    }
-                    LegType::OptionEmbedded => {
-                        let spread = self
-                            .spread
-                            .ok_or_else(|| QSError::ValueNotSetErr("Spread".into()))?;
-
-                        let forward_index = self.forward_index.clone().ok_or_else(|| {
-                            QSError::ValueNotSetErr("Forward Market Index".into())
-                        })?;
-
-                        build_embedded_option_coupons_from_notionals(
-                            &mut cashflows,
-                            schedule.dates(),
-                            &notionals,
-                            T::scalar(spread),
-                            &forward_index,
-                            self.floorlet_strike,
-                            self.caplet_strike,
-                        )?;
-
-                        let redemption_dates: Vec<Date> =
-                            schedule.dates().iter().skip(1).copied().collect();
-                        add_cashflows_to_vec(&mut cashflows, &redemption_dates, &redemptions, 0);
-
-                        let leg = Leg::new(
-                            leg_id,
-                            cashflows,
-                            currency,
-                            self.discount_index.clone(),
-                            Some(forward_index),
-                            Some(T::scalar(spread)),
-                            None,
-                            side,
-                            true,
-                            self.asset_class,
-                            schedule.dates()[1],
-                            *schedule
-                                .dates()
-                                .last()
-                                .ok_or_else(|| QSError::InvalidValueErr("Empty schedule".into()))?,
-                        );
-                        Ok(leg)
-                    }
-                }
             }
         }
     }
@@ -1448,61 +923,111 @@ impl<T: Scalar> MakeInstrument for MakeLeg<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::HashMap;
+
+    use super::{MakeLeg, RateType};
     use crate::{
-        rates::{compounding::Compounding, interestrate::RateDefinition},
-        time::daycounter::DayCounter,
+        ad::{
+            recorded::Recorded,
+            recording::{Recording, RecordingScope},
+        },
+        core::{makeinstrument::MakeInstrument, trade::Side},
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::cashflows::{cashflow::Cashflow, cashflowtype::CashflowType, leg::Leg},
+        rates::{
+            compounding::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+        },
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::{QSError, Result},
     };
 
     #[test]
-    fn leg_and_shared_definition_build_identical_bounded_coupons() -> Result<()> {
-        let start = Date::new(2025, 1, 1);
-        let end = Date::new(2026, 1, 1);
-        let mut legacy = Vec::<CashflowType<f64>>::new();
-        build_embedded_option_coupons_from_notionals(
-            &mut legacy,
-            &[start, end],
-            &[100.0],
-            0.01,
-            &MarketIndex::SOFR,
-            Some(0.01),
-            Some(0.04),
-        )?;
-        let shared =
-            CashflowType::<f64>::floating(MarketIndex::SOFR, 0.01, Some(0.02), Some(0.05))?
-                .for_period(
-                    100.0,
-                    start,
-                    end,
-                    end,
-                    Some(RateDefinition::new(
-                        DayCounter::Actual365,
-                        Compounding::Simple,
-                        Frequency::Annual,
-                    )),
-                )?;
-        let (
-            CashflowType::OptionEmbeddedCoupon(legacy),
-            CashflowType::OptionEmbeddedCoupon(shared),
-        ) = (&legacy[0], shared)
+    fn floating_leg_strikes_apply_before_the_spread() -> Result<()> {
+        let builder = MakeLeg::<f64>::default()
+            .with_start_date(Date::new(2026, 1, 1))
+            .with_end_date(Date::new(2026, 4, 1))
+            .with_notional(100.0)
+            .with_rate_type(RateType::Floating)
+            .with_forward_index(MarketIndex::SOFR)
+            .with_spread(0.01)
+            .with_side(Side::LongReceive)
+            .with_currency(Currency::USD)
+            .with_payment_frequency(Frequency::Quarterly)
+            .bullet();
+        let leg = builder
+            .clone()
+            .with_floorlet_strike(Some(0.01))
+            .with_caplet_strike(Some(0.04))
+            .build()?;
+        let [CashflowType::Disbursement(_), CashflowType::Redemption(_), CashflowType::OptionEmbeddedCoupon(coupon)] =
+            leg.cashflows()
         else {
-            panic!("both constructors must produce bounded coupons");
+            return Err(QSError::InvalidValueErr(
+                "Expected a collared bullet leg".into(),
+            ));
         };
-        for fixing in [-0.10, 0.03, 0.10] {
-            let legacy_amount = legacy.clone().with_fixing(fixing).amount()?;
-            let shared_amount = shared.clone().with_fixing(fixing).amount()?;
-            assert!((legacy_amount - shared_amount).abs() < 1.0e-12);
+        // At 90/360 the 2%, 4% and 5% all-in rates pay 0.50, 1.00 and 1.25.
+        for (fixing, expected) in [(-0.10, 0.50), (0.03, 1.00), (0.10, 1.25)] {
+            let amount = coupon.clone().with_fixing(fixing).amount()?;
+            assert!((amount - expected).abs() < 1e-12);
         }
-        assert!(build_embedded_option_coupons_from_notionals(
-            &mut Vec::<CashflowType<f64>>::new(),
-            &[start, end],
-            &[100.0],
-            0.01,
-            &MarketIndex::SOFR,
-            Some(0.04),
-            Some(0.01),
-        )
-        .is_err());
+        let inverted = builder
+            .with_floorlet_strike(Some(0.04))
+            .with_caplet_strike(Some(0.01))
+            .build();
+        assert!(matches!(inverted, Err(QSError::InvalidValueErr(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn floating_leg_uses_each_periods_opening_principal() -> Result<()> {
+        let leg = MakeLeg::<f64>::default()
+            .with_start_date(Date::new(2026, 1, 1))
+            .with_end_date(Date::new(2026, 7, 1))
+            .with_notional(100.0)
+            .with_rate_type(RateType::Floating)
+            .with_forward_index(MarketIndex::EURIBOR3m)
+            .with_spread(0.01)
+            .with_side(Side::LongReceive)
+            .with_currency(Currency::EUR)
+            .with_payment_frequency(Frequency::Quarterly)
+            .equal_redemptions()
+            .build()?;
+        let [_, CashflowType::FloatingRateCoupon(first), CashflowType::FloatingRateCoupon(second), CashflowType::Redemption(_), CashflowType::Redemption(_)] =
+            leg.cashflows()
+        else {
+            return Err(QSError::InvalidValueErr(
+                "Expected two quarterly coupons and redemptions".into(),
+            ));
+        };
+        first.set_fixing(0.03);
+        assert!(second.fixing().is_none());
+        second.set_fixing(0.05);
+        assert!((first.amount()? - 100.0 * 0.04 * 90.0 / 360.0).abs() < 1e-12);
+        assert!((second.amount()? - 50.0 * 0.06 * 91.0 / 360.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_leg_preserves_rate_conventions_and_sensitivity() -> Result<()> {
+        let _scope = RecordingScope::new();
+        Recording::start();
+        let input = Recorded::new(0.05);
+        let rate = InterestRate::new(
+            input,
+            Compounding::Compounded,
+            Frequency::Semiannual,
+            DayCounter::Actual360,
+        );
+        let leg = fixed_leg().with_rate(rate).bullet().build()?;
+        let [_, _, CashflowType::FixedRateCoupon(coupon)] = leg.cashflows() else {
+            return Err(QSError::InvalidValueErr("Expected one fixed coupon".into()));
+        };
+        assert_eq!(coupon.rate().rate_definition(), rate.rate_definition());
+        coupon.amount()?.differentiate()?;
+        assert!((input.derivative()?.value() - PRINCIPAL_USD * 366.0 / 360.0).abs() < 1e-8);
         Ok(())
     }
 
@@ -1529,6 +1054,7 @@ mod tests {
             .with_payment_frequency(Frequency::Annual)
     }
 
+    /// Coupon and principal payments on the fixed-rate leg under test.
     struct Payments {
         interest: Vec<(Date, f64)>,
         principal: Vec<(Date, f64)>,
@@ -1536,8 +1062,6 @@ mod tests {
 
     /// Check the initial advance separately from the borrower's repayments.
     fn payments(leg: &Leg<Recorded>) -> Result<Payments> {
-        use crate::instruments::cashflows::cashflow::Cashflow;
-
         let mut advances = Vec::new();
         let mut interest = Vec::new();
         let mut principal = Vec::new();
@@ -1560,6 +1084,19 @@ mod tests {
             interest,
             principal,
         })
+    }
+
+    #[test]
+    fn coupon_legs_require_positive_principal_and_an_accrual_period() {
+        for notional in [0.0, -100.0, f64::NAN, f64::INFINITY] {
+            let result = fixed_leg().bullet().with_notional(notional).build();
+            assert!(matches!(result, Err(QSError::InvalidValueErr(_))));
+        }
+        let empty = fixed_leg()
+            .bullet()
+            .with_end_date(Date::new(2024, 1, 1))
+            .build();
+        assert!(matches!(empty, Err(QSError::InvalidValueErr(_))));
     }
 
     #[test]
@@ -1759,11 +1296,24 @@ mod tests {
 
 #[cfg(test)]
 mod resolution_tests {
+    use super::{MakeLeg, RateType};
     use crate::{
-        core::makeinstrument::test_support::{empty_market, p, reference},
-        instruments::cashflows::makeleg::RateType,
-        prelude::*,
-        time::calendars::nullcalendar::NullCalendar,
+        core::{
+            makeinstrument::{
+                test_support::{empty_market, p, reference},
+                MakeInstrument,
+            },
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        rates::{compounding::Compounding, interestrate::InterestRate},
+        time::{
+            calendar::Calendar,
+            calendars::{nullcalendar::NullCalendar, traits::IsCalendar},
+            daycounter::DayCounter,
+            enums::{BusinessDayConvention, Frequency},
+        },
+        utils::errors::Result,
     };
 
     #[test]

@@ -410,15 +410,6 @@ fn initial_index_rate(
         .value())
 }
 
-/// Returns the projection index for floating or bounded-floating coupon templates.
-const fn coupon_projection_index<T: Scalar>(coupon: &CashflowType<T>) -> Option<&MarketIndex> {
-    match coupon {
-        CashflowType::FloatingRateCoupon(coupon) => Some(coupon.market_index()),
-        CashflowType::OptionEmbeddedCoupon(coupon) => Some(coupon.market_index()),
-        _ => None,
-    }
-}
-
 /// Extracts a mandatory construction term, naming it in a missing-value error.
 ///
 /// # Errors
@@ -547,7 +538,8 @@ impl<T: Scalar> MakeInstrument for MakeLoan<T> {
                 .coupons
                 .first()
                 .ok_or_else(|| QSError::ValueNotSetErr("Initial loan coupon".into()))?;
-            let index = coupon_projection_index(coupon)
+            let index = coupon
+                .coupon_projection_index()?
                 .ok_or_else(|| QSError::InvalidValueErr("Invalid initial loan coupon".into()))?;
             let calendar = maker
                 .calendar
@@ -787,9 +779,6 @@ impl<T: Scalar> MakeLoan<T> {
                 "Loan coupon list exceeds its payment schedule".into(),
             ));
         }
-        for coupon in &self.coupons {
-            coupon.validate_coupon()?;
-        }
         Ok((0..periods)
             .map(|position| self.coupons.get(position).unwrap_or(last))
             .collect())
@@ -805,14 +794,15 @@ impl<T: Scalar> MakeLoan<T> {
         let mut observations = Vec::with_capacity(coupons.len());
         let mut position = 0;
         while position < coupons.len() {
-            let Some(index) = coupon_projection_index(coupons[position]) else {
+            let Some(index) = coupons[position].coupon_projection_index()? else {
                 observations.push(None);
                 position += 1;
                 continue;
             };
-            let end = (position + 1..coupons.len())
-                .find(|next| coupon_projection_index(coupons[*next]) != Some(index))
-                .unwrap_or(coupons.len());
+            let mut end = position + 1;
+            while end < coupons.len() && coupons[end].coupon_projection_index()? == Some(index) {
+                end += 1;
+            }
             let index_frequency = index.rate_index_details()?.frequency();
             let frequency = self.fixing_frequency.unwrap_or_else(|| {
                 if index_frequency == Frequency::Daily {

@@ -64,7 +64,7 @@ impl<T: Scalar> SteppedCouponBond<T> {
             ));
         }
         for coupon in &coupons {
-            coupon.validate_coupon()?;
+            coupon.coupon_projection_index()?;
         }
         validate_notional_percentages(&notional_percentages)?;
         let start_date = leg

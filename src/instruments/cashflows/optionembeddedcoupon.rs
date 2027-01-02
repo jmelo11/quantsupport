@@ -17,8 +17,8 @@ use crate::{
 ///
 /// Amount is `notional * accrual_year_fraction * (payoff(fixing) + spread)`.
 /// A directly supplied payoff therefore bounds the fixing before spread is
-/// added. The `floating_cashflow` factory instead adjusts its payoff so its
-/// requested bounds apply to the all-in coupon rate.
+/// added. [`CashflowType::floating`](crate::instruments::cashflows::cashflowtype::CashflowType::floating)
+/// converts bounds on the all-in rate to equivalent strikes on the fixing.
 #[derive(Clone)]
 pub struct OptionEmbeddedCoupon<T: Scalar> {
     notional: f64,
