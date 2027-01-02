@@ -565,10 +565,14 @@ impl ContFunc<f64> for HazardObjective<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    use super::{CreditCurveBootstrapper, StripContext};
     use crate::{
+        ad::{execution::derivativeorder::DerivativeOrder, recorded::Recorded, scalar::Scalar},
         core::{
-            evaluationresults::EvaluationResults,
+            elements::curveelement::{CreditCurveElement, DiscountCurveElement},
+            evaluation::evaluationresults::EvaluationResults,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
@@ -578,13 +582,27 @@ mod tests {
             trade::Side,
         },
         currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
         instruments::credit::creditdefaultswap::{CDSTrade, CreditDefaultSwap},
+        math::interpolation::interpolator::Interpolator,
         pricers::credit::cdspricer::CDSPricer,
-        quotes::quote::{Quote, QuoteDetails, QuoteLevels},
-        time::enums::TimeUnit,
-        utils::errors::QSError,
+        quotes::{
+            quote::{Level, Quote, QuoteDetails, QuoteLevels},
+            quoteselector::QuoteSelector,
+        },
+        rates::{
+            bootstrapping::creditcurveconfiguration::CreditCurveConfiguration,
+            yieldtermstructure::{
+                discounttermstructure::DiscountTermStructure, primalcurve::PrimalCurve,
+            },
+        },
+        time::{
+            date::Date,
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+        },
+        utils::errors::{QSError, Result},
     };
-    use std::collections::HashMap;
 
     struct TestSelector {
         ref_date: Date,

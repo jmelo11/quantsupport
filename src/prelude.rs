@@ -30,9 +30,14 @@ pub use crate::{
             volatilitycubelement::{ADVolatilityCubeElement, VolatilityCubeElement},
             volatilitysurfaceelement::{ADVolatilitySurfaceElement, VolatilitySurfaceElement},
         },
-        evaluationresults::{
-            CashflowKind, CashflowRow, CashflowsTable, EvaluationResults, SensitivityMap,
+        evaluation::{
+            cashflowstable::{CashflowKind, CashflowRow, CashflowsTable},
+            cashflowsummary::{summarize_cashflows, PortfolioCashflowForecast},
+            coupondetails::CouponDetails,
+            evaluationresults::EvaluationResults,
+            sensitivitymap::SensitivityMap,
         },
+        evaluator::Evaluator,
         forwardmarket::{
             advanceintime::AdvanceInTime,
             configuration::{
@@ -60,15 +65,10 @@ pub use crate::{
         },
         pillars::Pillars,
         portfolio::{
-            cashflowaggregation::{
-                CashflowAggregator, CouponDetails, GrossCashflowAggregator, NetCashflowAggregator,
-            },
-            makeportfolioaccumulator::MakePortfolioAccumulator,
-            tradeportfolio::{
-                summarize_cashflows, Portfolio, PortfolioAccumulator, PortfolioCashflowForecast,
-            },
+            cashflowportfolio::{Portfolio, PortfolioMember},
+            portfolioaccumulator::PortfolioAccumulator,
         },
-        pricer::Pricer,
+        pricer::{ErasedPricer, Pricer},
         pricerconfiguration::{
             FourierGridConfiguration, InstrumentType, PricerConfiguration, PricerImplementation,
             PricingModelConfiguration, TimeGridConfiguration,
@@ -92,14 +92,18 @@ pub use crate::{
         cashflows::{
             cashflow::{Cashflow, SimpleCashflow},
             cashflowtype::CashflowType,
-            coupons::{LinearCoupon, NonLinearCoupon},
+            coupons::{CouponKey, LinearCoupon, NonLinearCoupon},
             fixedratecoupon::FixedRateCoupon,
             floatingratecoupon::FloatingRateCoupon,
             leg::Leg,
             makeleg::{MakeLeg, PaymentStructure, RateType},
+            optionembeddedcoupon::OptionEmbeddedCoupon,
+            payoffops::PayoffOps,
         },
-        credit::creditdefaultswap::{CDSTrade, CreditDefaultSwap},
-        credit::makecreditdefaultswap::MakeCreditDefaultSwap,
+        credit::{
+            creditdefaultswap::{CDSTrade, CreditDefaultSwap},
+            makecreditdefaultswap::MakeCreditDefaultSwap,
+        },
         equity::{
             equityeuropeanoption::{
                 EquityEuropeanOption, EquityEuropeanOptionTrade, EuroOptionType,
@@ -203,6 +207,7 @@ pub use crate::{
         equity::{
             blackeuropeanoptionpricer::BlackEuropeanOptionPricer,
             blackmceuropeanoptionpricer::BlackMCEuropeanOptionPricer,
+            equityforwardpricer::EquityForwardPricer,
         },
         fixedincome::{
             backwardfourierevolutionbondpricer::BackwardFourierEvolutionBondPricer,
@@ -210,7 +215,6 @@ pub use crate::{
             treebasedbondpricer::TreeBasedBondPricer,
         },
         fx::{fxeuropeanoptionpricer::FXEuropeanOptionPricer, fxforwardpricer::FXForwardPricer},
-        portfoliopricer::PortfolioPricer,
         rates::{
             closedformblackcapletpricer::ClosedFormBlackCapletPricer,
             closedformblackcappricer::ClosedFormBlackCapPricer,
@@ -267,7 +271,23 @@ pub use crate::{
     },
     time::{
         calendar::Calendar,
-        calendars::traits::{ImplCalendar, IsCalendar},
+        calendars::{
+            australia::Australia,
+            canada::Canada,
+            chile::{Chile, Market as ChileMarket},
+            china::China,
+            denmark::Denmark,
+            japan::Japan,
+            jointcalendar::{JointCalendar, JointCalendarRule},
+            newzealand::NewZealand,
+            norway::Norway,
+            southafrica::SouthAfrica,
+            southkorea::SouthKorea,
+            sweden::Sweden,
+            switzerland::Switzerland,
+            traits::{ImplCalendar, IsCalendar},
+            unitedkingdom::UnitedKingdom,
+        },
         date::{Date, NaiveDateExt},
         datetime::DateTime,
         daycounter::DayCounter,
@@ -279,8 +299,10 @@ pub use crate::{
         period::Period,
         schedule::{MakeSchedule, Schedule},
     },
-    utils::errors::{QSError, Result},
-    utils::plot::Plot,
+    utils::{
+        errors::{QSError, Result},
+        plot::Plot,
+    },
     volatility::{
         calibration::{
             blacktermvolatility::bootstrap_black_term_volatility,
@@ -330,28 +352,4 @@ pub use crate::{
             preprocessorexecutor::{PreprocessorExecutor, SimulationRequest},
         },
     },
-};
-
-// Settlement calendars and their combination rule.
-pub use crate::time::calendars::{
-    japan::Japan,
-    jointcalendar::{JointCalendar, JointCalendarRule},
-    unitedkingdom::UnitedKingdom,
-};
-
-pub use crate::pricers::equity::equityforwardpricer::EquityForwardPricer;
-
-// Additional market calendars.
-pub use crate::time::calendars::{
-    australia::Australia,
-    canada::Canada,
-    chile::{Chile, Market as ChileMarket},
-    china::China,
-    denmark::Denmark,
-    newzealand::NewZealand,
-    norway::Norway,
-    southafrica::SouthAfrica,
-    southkorea::SouthKorea,
-    sweden::Sweden,
-    switzerland::Switzerland,
 };

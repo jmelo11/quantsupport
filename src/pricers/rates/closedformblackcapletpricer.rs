@@ -1,9 +1,8 @@
-use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
     ad::recorded::Recorded,
     core::{
         collateral::DiscountPolicy,
-        evaluationresults::EvaluationResults,
+        evaluation::evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
         pricerstate::PricerState,
@@ -11,6 +10,7 @@ use crate::{
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
     models::utils::{black_call_ad, black_put_ad},
+    pricers::rates::optionlet::{Model, OptionletInputs, OptionletMarket, Position},
     utils::errors::{QSError, Result},
     volatility::volatilityindexing::VolatilityType,
 };
@@ -149,7 +149,26 @@ impl Pricer for ClosedFormBlackCapletPricer {
 
 #[cfg(test)]
 mod tests {
-    use crate::{prelude::*, pricers::rates::optionlet::test_support::*};
+    use super::ClosedFormBlackCapletPricer;
+    use crate::{
+        core::{
+            pricer::Pricer,
+            request::Request,
+            trade::{Side, Trade},
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::rates::capletfloorlet::{
+            CapletFloorlet, CapletFloorletTrade, CapletFloorletType,
+        },
+        pricers::rates::optionlet::test_support::{
+            black_market, black_price_and_vega, check_curve_risk, discount, flat_market, forward,
+            parallel_vega, quarterly_coupon, today, BLACK_VOL, NOTIONAL_USD, SIMPLE_RATE,
+        },
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+        volatility::volatilityindexing::Strike,
+    };
 
     fn trade(kind: CapletFloorletType, strike: Strike) -> CapletFloorletTrade {
         let coupon = quarterly_coupon(Date::new(2025, 7, 2), kind, strike);
@@ -359,18 +378,43 @@ mod tests {
 // Exercise the shared fixing, settlement and trade-side rules through both engines.
 #[cfg(test)]
 mod lifecycle_tests {
-    use crate::pricers::rates::optionlet::test_support::*;
-    use crate::{
-        prelude::*,
-        pricers::rates::{
-            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
-            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
-        },
-    };
     use std::{
         cell::RefCell,
         collections::{BTreeMap, HashMap},
         rc::Rc,
+    };
+
+    use super::ClosedFormBlackCapletPricer;
+    use crate::{
+        core::{
+            elements::volatilitysurfaceelement::VolatilitySurfaceElement,
+            evaluation::evaluationresults::EvaluationResults,
+            marketdatahandling::marketdata::{MarketData, MarketDataProvider},
+            pricer::Pricer,
+            request::Request,
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::rates::{
+            capfloor::{CapFloor, CapFloorTrade, CapFloorType},
+            capletfloorlet::{CapletFloorlet, CapletFloorletTrade, CapletFloorletType},
+        },
+        pricers::rates::{
+            closedformblackcappricer::ClosedFormBlackCapPricer,
+            closedformhullwhitecapletpricer::ClosedFormHullWhiteCapletPricer,
+            closedformhullwhitecappricer::ClosedFormHullWhiteCapPricer,
+            optionlet::test_support::{
+                black_market, discount, today, FlatMarket, BLACK_VOL, NOTIONAL_USD, SIMPLE_RATE,
+            },
+        },
+        quotes::fxstore::{FXRateRecord, FXStore},
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::QSError,
+        volatility::{
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            volatilityindexing::{SmileType, Strike, VolatilityType},
+        },
     };
 
     fn optionlet_provider() -> FlatMarket {

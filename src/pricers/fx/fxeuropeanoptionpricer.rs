@@ -4,7 +4,7 @@ use crate::{
     ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -332,14 +332,16 @@ mod tests {
         rc::Rc,
     };
 
+    use super::FXEuropeanOptionPricer;
     use crate::{
         ad::recorded::Recorded,
         core::{
-            collateral::DiscountPolicy,
+            collateral::{DiscountPolicy, Discountable},
             elements::{
                 curveelement::DiscountCurveElement,
                 volatilitysurfaceelement::VolatilitySurfaceElement,
             },
+            evaluation::evaluationresults::EvaluationResults,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
@@ -354,7 +356,6 @@ mod tests {
             equity::equityeuropeanoption::EuroOptionType,
             fx::fxeuropeanoption::{FXEuropeanOption, FXEuropeanOptionTrade},
         },
-        pricers::fx::fxeuropeanoptionpricer::FXEuropeanOptionPricer,
         quotes::fxstore::FXStore,
         rates::{
             interestrate::RateDefinition,
@@ -377,10 +378,7 @@ mod tests {
     }
 
     impl DiscountPolicy for FXDiscountPolicy {
-        fn accept(
-            &self,
-            target: &dyn crate::core::collateral::Discountable,
-        ) -> Result<MarketIndex> {
+        fn accept(&self, target: &dyn Discountable) -> Result<MarketIndex> {
             if target.currency() == self.base_currency {
                 Ok(self.base_index.clone())
             } else if target.currency() == self.quote_currency {
@@ -509,7 +507,7 @@ mod tests {
         notional: f64,
         spot: f64,
         requests: &[Request],
-    ) -> Result<super::EvaluationResults> {
+    ) -> Result<EvaluationResults> {
         let today = Date::new(2025, 1, 2);
         let expiry = today + Period::new(6, TimeUnit::Months);
         let pair = MarketIndex::FXPair(FXPair::new(Currency::EUR, Currency::USD)?);

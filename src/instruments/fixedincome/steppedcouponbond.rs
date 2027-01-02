@@ -267,6 +267,10 @@ impl<T: Scalar> LegsProvider<T> for SteppedCouponBondTrade<T> {
     fn legs(&self) -> &[Leg<T>] {
         self.instrument.legs()
     }
+
+    fn leg_side(&self, _leg: &Leg<T>) -> Side {
+        self.side
+    }
 }
 
 impl<T: Scalar> BondTerms<T> for SteppedCouponBondTrade<T> {

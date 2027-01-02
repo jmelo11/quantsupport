@@ -5,7 +5,7 @@ use crate::{
     },
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -368,19 +368,25 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::{BTreeMap, HashMap},
+        f64::consts::PI,
         rc::Rc,
     };
 
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
+    use super::BlackEuropeanOptionPricer;
     use crate::{
         ad::{
             recorded::Recorded,
             recording::{Recording, RecordingScope},
         },
         core::{
+            collateral::SingleCurveCSADiscountPolicy,
             elements::{
                 curveelement::{DiscountCurveElement, DividendCurveElement},
                 volatilitysurfaceelement::VolatilitySurfaceElement,
             },
+            evaluation::evaluationresults::EvaluationResults,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
@@ -389,12 +395,16 @@ mod tests {
             request::Request,
             trade::Side,
         },
+        currencies::currency::Currency,
         indices::marketindex::MarketIndex,
-        instruments::equity::equityeuropeanoption::{
-            EquityEuropeanOption, EquityEuropeanOptionTrade, EuroOptionType,
+        instruments::equity::{
+            equityeuropeanoption::{
+                EquityEuropeanOption, EquityEuropeanOptionTrade, EuroOptionType,
+            },
+            equityforward::{EquityForward, EquityForwardTrade},
         },
         math::probability::normcdf::norm_cdf,
-        pricers::equity::blackeuropeanoptionpricer::BlackEuropeanOptionPricer,
+        pricers::equity::equityforwardpricer::EquityForwardPricer,
         rates::{
             interestrate::RateDefinition,
             yieldtermstructure::{
@@ -402,7 +412,7 @@ mod tests {
                 interestratestermstructure::InterestRatesTermStructure,
             },
         },
-        time::{date::Date, enums::TimeUnit, period::Period},
+        time::{date::Date, daycounter::DayCounter, enums::TimeUnit, period::Period},
         utils::errors::{QSError, Result},
         volatility::{
             surfaces::{
@@ -560,12 +570,6 @@ mod tests {
 
     #[test]
     fn put_call_parity_includes_financing_and_distinct_collateral_risk() -> crate::TestResult {
-        use crate::{
-            core::collateral::SingleCurveCSADiscountPolicy,
-            currencies::currency::Currency,
-            instruments::equity::equityforward::{EquityForward, EquityForwardTrade},
-            pricers::equity::equityforwardpricer::EquityForwardPricer,
-        };
         let today = Date::new(2026, 1, 15);
         let expiry = Date::new(2027, 1, 15);
         let index = MarketIndex::Equity("SPX".into());
@@ -617,7 +621,7 @@ mod tests {
             expiry,
             100.0,
             Currency::USD,
-            crate::time::daycounter::DayCounter::Actual365,
+            DayCounter::Actual365,
         );
         let mut forwards = EquityForwardPricer::new();
         forwards.set_discount_policy(policy());
@@ -634,7 +638,7 @@ mod tests {
                 < 1e-10
         );
         for key in ["payment", "discount_rate", "dividend_rate"] {
-            let risk = |result: &crate::core::evaluationresults::EvaluationResults| {
+            let risk = |result: &EvaluationResults| {
                 result
                     .sensitivities()
                     .and_then(|map| exposure_for_key(map.instrument_keys(), map.exposure(), key))
@@ -788,7 +792,7 @@ mod tests {
         let closed_form_vega = notional
             * spot
             * dividend_discount
-            * (1.0 / (2.0 * std::f64::consts::PI).sqrt())
+            * (1.0 / (2.0 * PI).sqrt())
             * (-0.5 * d1 * d1).exp()
             * tau.sqrt();
 
@@ -815,8 +819,6 @@ mod tests {
 
     #[test]
     fn equity_option_pricing_works_with_rayon_parallelism() -> crate::TestResult {
-        use rayon::prelude::*;
-
         let trade_date = Date::new(2025, 1, 2);
         let expiry_date = trade_date + Period::new(6, TimeUnit::Months);
         let market_index = MarketIndex::Equity("SPX".to_string());

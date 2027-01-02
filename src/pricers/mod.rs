@@ -13,7 +13,5 @@ pub mod equity;
 pub mod fixedincome;
 /// Provides the FX pricers.
 pub mod fx;
-/// Streams trade valuations into portfolio accumulators.
-pub mod portfoliopricer;
 /// Provides the rates pricers.
 pub mod rates;

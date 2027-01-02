@@ -2,7 +2,7 @@ use std::any::Any;
 
 use crate::{
     core::{
-        evaluationresults::EvaluationResults,
+        evaluation::evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
         request::Request,
     },

@@ -1,9 +1,8 @@
-use super::optionlet::{Model, OptionletInputs, OptionletMarket, Position};
 use crate::{
     ad::recorded::Recorded,
     core::{
         collateral::DiscountPolicy,
-        evaluationresults::EvaluationResults,
+        evaluation::evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
         pricerstate::PricerState,
@@ -11,6 +10,7 @@ use crate::{
     },
     instruments::rates::capletfloorlet::{CapletFloorletTrade, CapletFloorletType},
     math::probability::normcdf::norm_cdf,
+    pricers::rates::optionlet::{Model, OptionletInputs, OptionletMarket, Position},
     utils::errors::{QSError, Result},
 };
 

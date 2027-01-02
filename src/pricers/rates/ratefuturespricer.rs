@@ -4,7 +4,7 @@ use crate::{
         recording::{Recording, RecordingScope},
     },
     core::{
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -198,31 +198,39 @@ impl Pricer for RateFuturesPricer {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
     use super::RateFuturesPricer;
     use crate::{
         ad::recorded::Recorded,
         core::{
             elements::curveelement::DiscountCurveElement,
-            evaluationresults::EvaluationResults,
+            evaluation::evaluationresults::EvaluationResults,
             makeinstrument::MakeInstrument,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
             },
             pricer::Pricer,
+            pricingcontext::PricingContext,
             request::Request,
             trade::Side,
         },
+        currencies::currency::Currency,
         indices::marketindex::MarketIndex,
         instruments::rates::{makeratefutures::MakeRateFutures, ratefutures::RateFuturesTrade},
+        math::interpolation::interpolator::Interpolator,
+        quotes::{
+            quote::{Quote, QuoteLevels},
+            quotestore::QuoteStore,
+        },
         rates::{
-            interestrate::RateDefinition,
+            bootstrapping::curveconfiguration::CurveConfiguration, interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
-        time::date::Date,
+        time::{date::Date, daycounter::DayCounter},
         utils::errors::{QSError, Result},
     };
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     struct SimpleMarketDataProvider {
         evaluation_date: Date,
@@ -288,10 +296,6 @@ mod tests {
 
     #[test]
     fn futures_use_the_contract_day_count_when_the_curve_day_count_varies() -> crate::TestResult {
-        use crate::prelude::{
-            Currency, CurveConfiguration, DayCounter, Interpolator, PricingContext, Quote,
-            QuoteLevels, QuoteStore,
-        };
         const CONTRACT: &str = "Future_USD_SOFR_H6_Actual360";
         let date = Date::new(2026, 1, 15);
         let instrument = MakeRateFutures::default()

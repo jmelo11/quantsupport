@@ -251,33 +251,30 @@ fn fixture(kind: &str) -> Result<Valuation> {
                 pricer.evaluate(&trade, &requests, &context)
             }))
         }
-        "dcf" | "portfolio" => {
+        "dcf" => {
             let underlying = swap(date(1), date(4))?;
             let trade = SwapTrade::new(underlying, reference(), 1e6, Side::LongReceive);
             let mut pricer = DiscountedCashflowPricer::new();
             pricer.set_discount_policy(policy());
-            if kind == "portfolio" {
-                let portfolio = Portfolio::new(
-                    "PORTFOLIO".into(),
-                    vec![
-                        SwapTrade::new(
-                            swap(date(1), date(4))?,
-                            reference(),
-                            1e6,
-                            Side::LongReceive,
-                        ),
-                        trade,
-                    ],
-                )?;
-                let pricer = PortfolioPricer::new(pricer);
-                Ok(Box::new(move || {
-                    pricer.evaluate(&portfolio, &requests, &context)
-                }))
-            } else {
-                Ok(Box::new(move || {
-                    pricer.evaluate(&trade, &requests, &context)
-                }))
+            Ok(Box::new(move || {
+                pricer.evaluate(&trade, &requests, &context)
+            }))
+        }
+        "portfolio" => {
+            let mut portfolio = Portfolio::new("PORTFOLIO".into(), reference())?;
+            for _ in 0..2 {
+                portfolio.add(SwapTrade::new(
+                    swap(date(1), date(4))?,
+                    reference(),
+                    1e6,
+                    Side::LongReceive,
+                ))?;
             }
+            let mut pricer = DiscountedCashflowPricer::<Portfolio, Portfolio>::new();
+            pricer.set_discount_policy(policy());
+            Ok(Box::new(move || {
+                pricer.evaluate(&portfolio, &requests, &context)
+            }))
         }
         "loan" => {
             let instrument = MakeLoan::<BenchmarkScalar>::default()

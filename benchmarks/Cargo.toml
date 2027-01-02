@@ -26,6 +26,10 @@ path = "src/bin/ad_core.rs"
 harness = false
 
 [[bin]]
+name = "coupon_aggregation"
+path = "src/bin/coupon_aggregation.rs"
+
+[[bin]]
 name = "engine_benchmark"
 path = "src/bin/engine_benchmark.rs"
 

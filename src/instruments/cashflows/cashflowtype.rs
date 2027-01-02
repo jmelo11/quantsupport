@@ -197,7 +197,7 @@ fn validate_coupon<T: Scalar>(cashflow: &CashflowType<T>) -> Result<()> {
         CashflowType::FixedRateCoupon(coupon) => coupon.rate().rate().value(),
         CashflowType::FloatingRateCoupon(coupon) => coupon.spread().value(),
         CashflowType::OptionEmbeddedCoupon(coupon) => {
-            validate_coupon_payoff(coupon.payoff_ops())?;
+            coupon.payoff_ops().validate_coupon_bounds()?;
             coupon.spread().value()
         }
         _ => {
@@ -212,36 +212,6 @@ fn validate_coupon<T: Scalar>(cashflow: &CashflowType<T>) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Validates finite payoff constants and consistent nested coupon bounds.
-fn validate_coupon_payoff(payoff: &PayoffOps) -> Result<()> {
-    match payoff {
-        PayoffOps::Const(value) if !value.is_finite() => Err(QSError::InvalidValueErr(
-            "Coupon payoff bounds must be finite".into(),
-        )),
-        PayoffOps::Max(inner, lower) => {
-            if let (PayoffOps::Min(_, upper), PayoffOps::Const(floor)) = (&**inner, &**lower) {
-                if let PayoffOps::Const(cap) = &**upper {
-                    if floor > cap {
-                        return Err(QSError::InvalidValueErr(
-                            "Coupon floor cannot exceed cap".into(),
-                        ));
-                    }
-                }
-            }
-            validate_coupon_payoff(inner)?;
-            validate_coupon_payoff(lower)
-        }
-        PayoffOps::Min(left, right)
-        | PayoffOps::Times(left, right)
-        | PayoffOps::Plus(left, right)
-        | PayoffOps::Minus(left, right) => {
-            validate_coupon_payoff(left)?;
-            validate_coupon_payoff(right)
-        }
-        _ => Ok(()),
-    }
 }
 
 impl From<CashflowType<f64>> for CashflowType<Recorded> {

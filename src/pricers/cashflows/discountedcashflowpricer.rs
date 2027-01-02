@@ -1,3 +1,5 @@
+use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
+
 use crate::{
     ad::{
         recorded::Recorded,
@@ -5,7 +7,7 @@ use crate::{
     },
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -21,14 +23,16 @@ use crate::{
         trade::Trade,
     },
     indices::marketindex::MarketIndex,
-    instruments::cashflows::{
-        cashflow::Cashflow, cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon,
-        leg::Leg,
+    instruments::{
+        cashflows::{
+            cashflow::Cashflow, cashflowtype::CashflowType, floatingratecoupon::FloatingRateCoupon,
+            leg::Leg,
+        },
+        rates::oisconventions::OvernightCouponConventions,
     },
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::{borrow::Cow, collections::HashSet, marker::PhantomData};
 
 /// Copy legs with floating coupons so each valuation can set its own observed
 /// or projected rates without changing the trade shared by other valuations.
@@ -565,7 +569,7 @@ where
                 CashflowType::FloatingRateCoupon(coupon) => {
                     if coupon
                         .overnight_conventions()
-                        .is_some_and(crate::instruments::rates::oisconventions::OvernightCouponConventions::compound_spread_daily)
+                        .is_some_and(OvernightCouponConventions::compound_spread_daily)
                     {
                         return Err(QSError::InvalidValueErr("Fair spread does not support daily spread compounding on the selected leg".into()));
                     }
@@ -781,17 +785,22 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    use super::DiscountedCashflowPricer;
     use crate::{
+        ad::recorded::Recorded,
         core::{
             collateral::SingleCurveCSADiscountPolicy,
             elements::curveelement::DiscountCurveElement,
+            evaluation::cashflowstable::CashflowKind,
             makeinstrument::MakeInstrument,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
                 marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
             },
             pricer::Pricer,
+            pricingcontext::PricingContext,
             request::Request,
             trade::Side,
         },
@@ -807,19 +816,31 @@ mod tests {
                     FixFloatCrossCurrencySwap, FixFloatCrossCurrencySwapTrade,
                 },
                 makefixfloatcrosscurrencyswap::MakeFixFloatCrossCurrencySwap,
+                makeovernightindexswap::MakeOvernightIndexSwap,
                 makeswap::MakeSwap,
+                overnightindexswap::{OvernightIndexSwap, OvernightIndexSwapTrade},
                 swap::{Swap, SwapTrade},
             },
         },
-        prelude::CashflowKind,
-        quotes::fxstore::FXStore,
+        math::interpolation::interpolator::Interpolator,
+        quotes::{
+            fixingstore::FixingStore,
+            fxstore::FXStore,
+            quote::{Quote, QuoteLevels},
+            quotestore::QuoteStore,
+        },
         rates::{
-            interestrate::RateDefinition,
+            bootstrapping::curveconfiguration::CurveConfiguration, interestrate::RateDefinition,
             yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
         },
-        time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        time::{
+            date::Date,
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::{QSError, Result},
     };
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     struct FlatMarket {
         today: Date,
@@ -902,12 +923,6 @@ mod tests {
 
     #[test]
     fn ois_context_prices_historical_and_future_observations() -> crate::TestResult {
-        use crate::prelude::{
-            CurveConfiguration, FixingStore, Interpolator, MakeOvernightIndexSwap,
-            OvernightIndexSwap, OvernightIndexSwapTrade, Period, PricingContext, Quote,
-            QuoteLevels, QuoteStore, TimeUnit,
-        };
-
         let reference = Date::new(2026, 1, 5);
         let mut store = QuoteStore::new(reference);
         let maturity = reference + Period::new(1, TimeUnit::Years);
@@ -1205,15 +1220,52 @@ mod tests {
 
 #[cfg(test)]
 mod reporting_tests {
+    use std::{any::TypeId, cell::RefCell, collections::HashMap, rc::Rc};
+
+    use super::DiscountedCashflowPricer;
     use crate::{
+        ad::{recorded::Recorded, recording::Recording},
         core::{
-            evaluator::Evaluator, marketdatahandling::marketrequesttypes::fxrequest::FXRequest,
-            pricer::ErasedPricer,
+            collateral::{FixedIncomeDiscountPolicy, SingleCurveCSADiscountPolicy},
+            elements::curveelement::DiscountCurveElement,
+            evaluation::{cashflowstable::CashflowKind, evaluationresults::EvaluationResults},
+            evaluator::Evaluator,
+            instrument::AssetClass,
+            makeinstrument::MakeInstrument,
+            marketdatahandling::{
+                constructedelementstore::ConstructedElementStore,
+                marketdata::{MarketDataProvider, MarketDataRequest},
+                marketrequesttypes::fxrequest::FXRequest,
+            },
+            pillars::Pillars,
+            portfolio::portfolioaccumulator::PortfolioAccumulator,
+            pricer::{ErasedPricer, Pricer},
+            pricingcontext::PricingContext,
+            request::Request,
+            trade::Side,
         },
-        prelude::*,
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::{
+                cashflow::SimpleCashflow, cashflowtype::CashflowType, leg::Leg,
+                optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
+            },
+            fixedincome::{
+                fixedratedeposit::{FixedRateDeposit, FixedRateDepositTrade},
+                floatingratenote::{FloatingRateNote, FloatingRateNoteTrade},
+                makefixedratedeposit::MakeFixedRateDeposit,
+                makefloatingratenote::MakeFloatingRateNote,
+            },
+        },
+        quotes::{fxstore::FXStore, quotestore::QuoteStore},
+        rates::{
+            compounding::Compounding, interestrate::RateDefinition,
+            yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
+        },
+        time::{date::Date, daycounter::DayCounter, enums::Frequency},
         utils::errors::{QSError, Result},
     };
-    use std::{any::TypeId, cell::RefCell, collections::HashMap, rc::Rc};
 
     /// Builds an ESTR deposit market with the selected base currency and original FX observations.
     fn context(base: Currency, fx: FXStore) -> PricingContext {
@@ -1297,9 +1349,6 @@ mod reporting_tests {
     #[test]
     fn fee_and_unsupported_payoff_have_consistent_value_and_report_semantics() -> crate::TestResult
     {
-        use crate::instruments::cashflows::{
-            optionembeddedcashflow::OptionEmbeddedCashflow, payoffops::PayoffOps,
-        };
         let market = context(Currency::EUR, FXStore::new());
         let today = market.evaluation_date();
         let maturity = Date::new(2027, 2, 24);
@@ -1700,13 +1749,12 @@ mod reporting_tests {
         assert!(
             (local_fair.unwrap_or_default() - converted_fair.unwrap_or_default()).abs() < 1e-12
         );
-        // Portfolio accumulation consumes completed base-currency results.
-        let portfolio = Portfolio::new(
-            "TEST-PORTFOLIO".into(),
-            vec![self::trade()?, self::trade()?],
-        )?;
-        let total =
-            PortfolioPricer::new(self::pricer()).evaluate(&portfolio, &requests, &context)?;
+        // Both deposits are priced in USD before their values are added.
+        let mut totals = PortfolioAccumulator::new(&requests)?;
+        totals.accumulate_trade_result(&result)?;
+        let second = pricer.evaluate(&self::trade()?, totals.requests(), &context)?;
+        totals.accumulate_trade_result(&second)?;
+        let total = totals.into_evaluation_results("TEST-PORTFOLIO".into())?;
         assert!(
             2.2f64
                 .mul_add(
@@ -1826,9 +1874,35 @@ mod reporting_tests {
 
 #[cfg(test)]
 mod resolution_tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::DiscountedCashflowPricer;
     use crate::{
-        core::makeinstrument::test_support::{market, p, reference},
-        prelude::*,
+        ad::{recorded::Recorded, recording::Recording},
+        core::{
+            collateral::{DiscountPolicy, Discountable, SingleCurveCSADiscountPolicy},
+            evaluation::evaluationresults::EvaluationResults,
+            makeinstrument::{
+                test_support::{market, p, reference},
+                MakeInstrument,
+            },
+            marketdatahandling::{marketdata::MarketDataProvider, marketview::MarketView},
+            pricer::Pricer,
+            request::{LegsProvider, Request},
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::{cashflowtype::CashflowType, leg::Leg},
+            rates::{
+                makeswap::MakeSwap,
+                swap::{Swap, SwapTrade},
+            },
+        },
+        quotes::{fixingstore::FixingStore, quotestore::QuoteStore, scenario::Scenario},
+        time::{date::Date, enums::Frequency},
+        utils::errors::{QSError, Result},
     };
 
     fn swap_trade() -> Result<SwapTrade<Recorded>> {
@@ -1854,7 +1928,7 @@ mod resolution_tests {
 
     // The policy is queried during setup, then again between coupon resolution
     // and reading the first amount. Synchronize only the latter phase.
-    struct SynchronizedDiscount(std::sync::Arc<std::sync::Barrier>);
+    struct SynchronizedDiscount(Arc<Barrier>);
 
     impl DiscountPolicy for SynchronizedDiscount {
         fn accept(&self, _leg: &dyn Discountable) -> Result<MarketIndex> {
@@ -1872,7 +1946,7 @@ mod resolution_tests {
     fn price_swap(
         trade: &SwapTrade<Recorded>,
         projection_rate: f64,
-        barrier: std::sync::Arc<std::sync::Barrier>,
+        barrier: Arc<Barrier>,
     ) -> Result<EvaluationResults> {
         let start = reference();
         let context = market(start, projection_rate, FixingStore::default());
@@ -1892,7 +1966,6 @@ mod resolution_tests {
 
     #[test]
     fn concurrent_swap_valuations_keep_projections_and_risk_local() -> crate::TestResult {
-        use std::sync::{Arc, Barrier};
         let trade = swap_trade()?;
         let rates = [0.02, 0.06];
         let barrier = Arc::new(Barrier::new(2));

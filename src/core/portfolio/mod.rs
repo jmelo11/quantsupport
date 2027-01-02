@@ -1,8 +1,6 @@
-//! Portfolio valuation results and cashflow aggregation.
+//! Contractual cashflows and completed valuations of portfolios.
 
-/// Aggregates reported cashflows and calculates convention-based implied coupon rates.
-pub mod cashflowaggregation;
-/// Builds streaming accumulators for portfolio valuation results.
-pub mod makeportfolioaccumulator;
-/// Groups trades and aggregates their valuations, sensitivities and cashflows.
-pub mod tradeportfolio;
+/// Holds original positions and combines compatible contractual cashflows.
+pub mod cashflowportfolio;
+/// Combines valuation results from individually priced trades.
+pub mod portfolioaccumulator;

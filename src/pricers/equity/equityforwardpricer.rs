@@ -2,7 +2,7 @@ use crate::{
     ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,

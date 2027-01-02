@@ -10,11 +10,13 @@
 //! premium per unit notional. Spreads are annual decimals, so `0.01` represents
 //! 100 basis points. A recovery fraction of `0.4` means 40% of face value.
 
+use std::collections::HashSet;
+
 use crate::{
     ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -30,7 +32,6 @@ use crate::{
     time::{date::Date, schedule::MakeSchedule},
     utils::errors::{QSError, Result},
 };
-use std::collections::HashSet;
 
 /// Prices a credit default swap using survival probabilities from a
 /// bootstrapped credit curve.

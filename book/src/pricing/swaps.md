@@ -23,8 +23,9 @@ the generic pricer are below.
 
 `MakeSwap` builds the fixed leg as leg zero and the floating leg as leg one.
 `SwapTrade` adds the position details. A receive-fixed swap uses `LongReceive`
-on its fixed side. A simple fixed coupon is \\(C_i=NK\tau_i\\). Other
-compounding conventions use the coupon's compound factor instead.
+on its fixed side. A fixed coupon pays \\(C_i=NK\tau_i\\). Its rate
+definition supplies the day count for \\(\tau_i\\), and the coupon accrues
+simple interest even when the rate is quoted with periodic compounding.
 
 A regular floating coupon has one fixing.
 
@@ -44,10 +45,11 @@ collateral assumptions explicitly.
 
 ## Payment selection and reporting
 
-The generic `DiscountedCashflowPricer` values every cashflow the instrument
-provides. It does not drop payments dated on or before the evaluation date.
-If a leg contains past payments, remove them yourself. The bond and loan pricers
-have their own payment-selection rules.
+`DiscountedCashflowPricer` includes payments on or after the evaluation date
+in present value. Use `Request::Cashflows(false)` for the full schedule,
+including settled coupons, or `Request::Cashflows(true)` for payments strictly
+after the evaluation date. A full report requires the relevant historical
+fixings.
 
 The default `HandleCashflows` report shows signed amounts, including principal
 and initial disbursements. It applies the leg direction and flips the sign of
@@ -58,6 +60,91 @@ and any currency conversion.
 
 In the [first valuation](../getting-started/first-swap.md), the builder
 creates principal exchanges on both legs, so the cashflow table has 24 rows.
+
+## Pricing a portfolio of contractual cashflows
+
+Add each position to a `Portfolio` and price its legs with
+`DiscountedCashflowPricer`. For example, a fixed-rate loan and a deposit
+can pay interest on the same dates. If both positions receive interest
+on the same terms, `compress()` combines 100 at 4% and 300 at 6% into
+400 at 5.5%. The payment over 90 days on Actual/360 is 5.50 in either case.
+
+```rust
+# extern crate quantsupport;
+use quantsupport::prelude::*;
+
+fn price_lending(
+    loan: LoanTrade<Recorded>,
+    deposit: FixedRateDepositTrade<Recorded>,
+    trade_date: Date,
+    market: &PricingContext,
+) -> Result<(EvaluationResults, EvaluationResults)> {
+    let mut portfolio = Portfolio::new("USD lending".into(), trade_date)?;
+    portfolio.add(loan)?;
+    portfolio.add(deposit)?;
+
+    let policy = FixedIncomeDiscountPolicy::new(false)
+        .with_discount_curve_index(Currency::USD, MarketIndex::SOFR);
+    let mut pricer = DiscountedCashflowPricer::<Portfolio, Portfolio>::new();
+    pricer.set_discount_policy(Box::new(policy));
+    let requests = [Request::Value, Request::Sensitivities, Request::Cashflows(true)];
+
+    let separate = pricer.evaluate(&portfolio, &requests, market)?;
+    portfolio.compress()?;
+    let combined = pricer.evaluate(&portfolio, &requests, market)?;
+    Ok((separate, combined))
+}
+```
+
+The example discounts both USD positions on SOFR. Each position keeps its
+own execution date and payment directions. The portfolio has a separate
+execution date and takes the receiving side because its legs carry the
+position signs. Use `portfolio.legs()` to inspect the current schedule and
+`portfolio.trades()` to retrieve the original positions.
+
+### Choosing which payments to combine
+
+`compress()` keeps payments and receipts separate. Use `net()` to offset
+compatible positions using signed principal. Receiving 4% and paying 6% on
+equal amounts of 100 leaves a payment of 0.50 over 90/360. Both coupons
+remain in the net schedule because the principal cancels while interest
+remains payable. Both operations rebuild the schedule from the original
+positions, so you can switch between them.
+
+- Legs must agree on currency, asset class, discount and projection indices,
+  and payoff conventions. Principal advances, repayments and fees are summed
+  separately by payment date.
+- Coupons must have the same accrual dates, payment date and rate conventions.
+  Floating coupons also require matching indices, resets, observations and
+  supplied fixings. Additive spreads are weighted by notional, while spreads
+  compounded inside daily factors must match.
+- Coupons with embedded options require the same payoff and spread. A 3% cap
+  and a 5% cap retain their own strikes. The discounted cashflow pricer
+  supports linear payments only.
+
+For loan prepayments, credit adjustments or embedded options, use the
+appropriate product pricer on each original trade. With an `Evaluator`
+configured for those trade types, you can combine completed results in a
+common reporting currency. The following example retains each trade's
+signed payments in its original currency.
+
+```rust
+# extern crate quantsupport;
+use quantsupport::prelude::*;
+
+fn value_positions(
+    portfolio: &Portfolio,
+    evaluator: &Evaluator,
+    market: &PricingContext,
+) -> Result<EvaluationResults> {
+    let mut totals = PortfolioAccumulator::new(&[Request::Value, Request::Cashflows(true)])?;
+    for trade in portfolio.trades() {
+        let result = evaluator.evaluate(trade.as_ref(), totals.requests(), market)?;
+        totals.accumulate_trade_result(&result)?;
+    }
+    totals.into_evaluation_results(portfolio.identifier().to_owned())
+}
+```
 
 ## Fair fixed rate
 

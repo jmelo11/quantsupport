@@ -1,8 +1,9 @@
 //! Source observations and dependencies for component advancement.
 
-use super::configuration::ForwardMarketConfiguration;
 use crate::{
-    core::pricingcontext::PricingContext,
+    core::{
+        forwardmarket::configuration::ForwardMarketConfiguration, pricingcontext::PricingContext,
+    },
     utils::errors::{QSError, Result},
 };
 

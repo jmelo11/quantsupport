@@ -1,13 +1,14 @@
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+};
 
-use crate::utils::errors::QSError;
 use crate::{
     core::{
-        evaluationresults::EvaluationResults, marketdatahandling::marketdata::MarketDataProvider,
-        pricer::ErasedPricer, request::Request,
+        evaluation::evaluationresults::EvaluationResults,
+        marketdatahandling::marketdata::MarketDataProvider, pricer::ErasedPricer, request::Request,
     },
-    utils::errors::Result,
+    utils::errors::{QSError, Result},
 };
 
 /// Dispatches pricing requests to registered [`ErasedPricer`] implementations.
@@ -58,18 +59,18 @@ impl Evaluator {
 
 #[cfg(test)]
 mod tests {
-    use std::any::TypeId;
-    use std::collections::HashMap;
+    use std::{any::TypeId, collections::HashMap};
 
     use super::Evaluator;
     use crate::{
         core::{
-            evaluationresults::EvaluationResults,
+            evaluation::evaluationresults::EvaluationResults,
             marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
             pricer::{ErasedPricer, Pricer},
             pricingcontext::PricingContext,
             request::Request,
         },
+        time::date::Date,
         utils::errors::Result,
     };
 
@@ -104,7 +105,6 @@ mod tests {
 
     #[test]
     fn unsupported_request_parameters_are_left_to_the_registered_pricer() -> Result<()> {
-        use crate::time::date::Date;
         let mut pricers: HashMap<TypeId, Box<dyn ErasedPricer>> = HashMap::new();
         pricers.insert(TypeId::of::<DummyTrade>(), Box::new(DummyPricer));
         let result = Evaluator::new(pricers).evaluate(
@@ -165,15 +165,31 @@ mod tests {
 
 #[cfg(test)]
 mod resolution_tests {
+    use std::{any::TypeId, collections::HashMap};
+
+    use super::Evaluator;
     use crate::{
-        core::makeinstrument::test_support::{loan, market, reference},
-        prelude::*,
+        ad::recorded::Recorded,
+        core::{
+            collateral::FixedIncomeDiscountPolicy,
+            makeinstrument::{
+                test_support::{loan, market, reference},
+                MakeInstrument,
+            },
+            pricer::{ErasedPricer, Pricer},
+            request::Request,
+            trade::{Side, Trade},
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::fixedincome::loan::LoanTrade,
+        pricers::fixedincome::loanpricer::LoanPricer,
+        quotes::fixingstore::FixingStore,
+        utils::errors::Result,
     };
 
     #[test]
     fn explicitly_built_trade_is_valued_without_rebuilding_contract_terms() -> Result<()> {
-        use crate::core::{evaluator::Evaluator, pricer::ErasedPricer};
-        use std::{any::TypeId, collections::HashMap};
         let mut pricer = LoanPricer::default();
         pricer.set_discount_policy(Box::new(
             FixedIncomeDiscountPolicy::new(false)

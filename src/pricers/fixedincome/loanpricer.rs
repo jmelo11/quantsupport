@@ -1,12 +1,17 @@
 //! Loan valuation resolves existing contractual cashflows and projects optional
 //! prepayment into a separate pricing state.
 
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+
 use crate::{
     ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::DiscountPolicy,
         elements::curveelement::{CreditCurveElement, DiscountCurveElement},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -50,10 +55,6 @@ use crate::{
     rates::interestrate::InterestRate,
     time::{date::Date, enums::TimeUnit, period::Period},
     utils::errors::{QSError, Result},
-};
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
 };
 
 /// Prices contractual loan repayments and projects prepayments and recoveries.
@@ -1556,12 +1557,68 @@ impl HandleFairRate<LoanTrade<Recorded>, LoanValuationState> for LoanPricer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        core::elements::curveelement::{CreditCurveElement, DiscountCurveElement},
-        prelude::*,
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, HashMap, HashSet},
+        iter::repeat_n,
+        rc::Rc,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
     };
-    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    use super::{reset_installment, LoanPricer};
+    use crate::{
+        ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
+        core::{
+            collateral::{Discountable, FixedIncomeDiscountPolicy},
+            elements::curveelement::{CreditCurveElement, DiscountCurveElement},
+            evaluation::{
+                cashflowstable::{CashflowKind, CashflowsTable},
+                evaluationresults::EvaluationResults,
+            },
+            makeinstrument::MakeInstrument,
+            marketdatahandling::{
+                constructedelementstore::ConstructedElementStore,
+                marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            },
+            portfolio::portfolioaccumulator::PortfolioAccumulator,
+            pricer::Pricer,
+            pricerstate::PricerState,
+            request::{accrued_amount, HandleAccruedAmount, HandleValue, Request},
+            trade::{Side, Trade},
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::{
+                cashflow::Cashflow, cashflowtype::CashflowType, fixedratecoupon::FixedRateCoupon,
+            },
+            fixedincome::{
+                loan::{Loan, LoanTrade},
+                loanrepaymentstructure::LoanRepaymentStructure,
+                makeloan::MakeLoan,
+            },
+        },
+        models::{
+            prepaymentmodelconfiguration::PrepaymentModelConfiguration,
+            prepaymentmodelstate::PrepaymentModelState,
+        },
+        rates::{
+            compounding::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+            yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
+        },
+        time::{
+            calendar::Calendar,
+            calendars::target::TARGET,
+            date::Date,
+            daycounter::DayCounter,
+            enums::{DateGenerationRule, Frequency, TimeUnit},
+        },
+        utils::errors::{QSError, Result},
+    };
 
     struct Provider {
         data: MarketData,
@@ -1730,11 +1787,8 @@ mod tests {
         let euribor = pricer.evaluate(&trade, &requests, &provider)?;
         assert!(euribor.price() < estr.price());
         assert_eq!(
-            estr.cashflows()
-                .map(crate::core::evaluationresults::CashflowsTable::amounts),
-            euribor
-                .cashflows()
-                .map(crate::core::evaluationresults::CashflowsTable::amounts)
+            estr.cashflows().map(CashflowsTable::amounts),
+            euribor.cashflows().map(CashflowsTable::amounts)
         );
         assert!(trade
             .instrument()
@@ -1851,9 +1905,7 @@ mod tests {
                 None,
             )?])
             .with_initial_amortization_rate(0.05)
-            .with_calendar(Calendar::TARGET(
-                crate::time::calendars::target::TARGET::new(),
-            ))
+            .with_calendar(Calendar::TARGET(TARGET::new()))
             .with_fixing_lag_business_days(2)
             .build()?;
         let trade = LoanTrade::new(loan, Date::new(2026, 1, 1), Side::LongReceive);
@@ -1993,7 +2045,7 @@ mod tests {
                 } else {
                     CashflowType::floating(MarketIndex::EURIBOR12m, rate, None, None)?
                 };
-                schedule.extend(std::iter::repeat_n(coupon, 6));
+                schedule.extend(repeat_n(coupon, 6));
             }
             Ok(schedule)
         };
@@ -2059,12 +2111,8 @@ mod tests {
                     assert_prefixes_at_par(table, &provider, side, rebuild)?;
                     assert_eq!(original.price(), result.price());
                     assert_eq!(
-                        original
-                            .cashflows()
-                            .map(crate::core::evaluationresults::CashflowsTable::amounts),
-                        result
-                            .cashflows()
-                            .map(crate::core::evaluationresults::CashflowsTable::amounts)
+                        original.cashflows().map(CashflowsTable::amounts),
+                        result.cashflows().map(CashflowsTable::amounts)
                     );
                 }
             }
@@ -2605,12 +2653,12 @@ mod tests {
             );
         }
 
-        let portfolio = Portfolio::new("FIVE-FRENCH-LOANS".into(), loans)?;
-        let result = PortfolioPricer::new(pricer).evaluate(
-            &portfolio,
-            &[Request::Sensitivities],
-            &provider,
-        )?;
+        let mut totals = PortfolioAccumulator::new(&[Request::Sensitivities])?;
+        for loan in &loans {
+            let member = pricer.evaluate(loan, totals.requests(), &provider)?;
+            totals.accumulate_trade_result(&member)?;
+        }
+        let result = totals.into_evaluation_results("FIVE-FRENCH-LOANS".into())?;
         let actual = loan_sensitivities_by_label(&result)?;
         assert!(actual.keys().eq(expected.keys()));
         for (label, exposure) in expected {
@@ -2634,13 +2682,17 @@ mod tests {
         let long = LoanTrade::new(loan.clone(), provider.date, Side::LongReceive);
         let short = LoanTrade::new(loan, provider.date, Side::ShortPay);
         let requests = [Request::Value, Request::Sensitivities];
-        let single = estr_loan_pricer().evaluate(&long, &requests, &provider)?;
+        let pricer = estr_loan_pricer();
+        let single = pricer.evaluate(&long, &requests, &provider)?;
         let single_risk = loan_sensitivities_by_label(&single)?;
         assert!(single_risk["DISCOUNT"].abs() > 1.0);
-        for trades in [vec![long.clone(), short.clone()], vec![short, long]] {
-            let portfolio = Portfolio::new("LONG-SHORT-FRENCH-LOAN".into(), trades)?;
-            let result = PortfolioPricer::new(estr_loan_pricer())
-                .evaluate(&portfolio, &requests, &provider)?;
+        for trades in [[&long, &short], [&short, &long]] {
+            let mut totals = PortfolioAccumulator::new(&requests)?;
+            for trade in trades {
+                let member = pricer.evaluate(trade, totals.requests(), &provider)?;
+                totals.accumulate_trade_result(&member)?;
+            }
+            let result = totals.into_evaluation_results("LONG-SHORT-FRENCH-LOAN".into())?;
             let risk = loan_sensitivities_by_label(&result)?;
             assert!(risk.keys().eq(single_risk.keys()));
             for (label, exposure) in risk {
@@ -2677,7 +2729,7 @@ mod tests {
         };
         for repetitions in [2, 3] {
             let mut requests = vec![Request::Value];
-            requests.extend(std::iter::repeat_n(Request::Sensitivities, repetitions));
+            requests.extend(repeat_n(Request::Sensitivities, repetitions));
             let repeated = pricer.evaluate(&trade, &requests, &provider)?;
             assert_eq!(exposures(&single)?, exposures(&repeated)?);
         }
@@ -2736,11 +2788,6 @@ mod tests {
 
     #[test]
     fn accrual_reuses_the_projection_in_any_request_order() -> Result<()> {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
         let provider = build_test_market(0.03, 0.04, 0.0);
         let calls = Arc::new(AtomicUsize::new(0));
         let model_calls = Arc::clone(&calls);
@@ -2790,9 +2837,7 @@ mod tests {
             provider.date,
             Side::LongReceive,
         );
-        let numeric: LoanTrade<f64> = trade
-            .clone()
-            .into_scalar(std::sync::Arc::new(configuration));
+        let numeric: LoanTrade<f64> = trade.clone().into_scalar(Arc::new(configuration));
         let pricer = estr_loan_pricer();
         let mut state = pricer.load_loan_valuation_state(&trade, &provider)?;
         let start = Date::new(2026, 2, 1);
@@ -3085,9 +3130,34 @@ mod tests {
 
 #[cfg(test)]
 mod resolution_tests {
+    use std::collections::BTreeMap;
+
+    use super::LoanPricer;
     use crate::{
-        core::makeinstrument::test_support::{assert_legs, cashflows, loan, market, p, reference},
-        prelude::*,
+        ad::recorded::Recorded,
+        core::{
+            collateral::FixedIncomeDiscountPolicy,
+            makeinstrument::{
+                test_support::{assert_legs, cashflows, loan, market, p, reference},
+                MakeInstrument,
+            },
+            marketdatahandling::{
+                marketdata::{MarketDataProvider, MarketDataRequest},
+                marketrequesttypes::fixingrequest::FixingRequest,
+            },
+            pricer::Pricer,
+            request::Request,
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::{
+            cashflows::cashflowtype::CashflowType,
+            fixedincome::loan::{Loan, LoanTrade},
+        },
+        quotes::{fixingstore::FixingStore, quotestore::QuoteStore},
+        time::date::Date,
+        utils::errors::{QSError, Result},
     };
 
     #[test]
@@ -3153,12 +3223,12 @@ mod resolution_tests {
             .instrument_keys()
             .iter()
             .zip(auto_risk.exposure())
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>();
         let manual_risk = manual_risk
             .instrument_keys()
             .iter()
             .zip(manual_risk.exposure())
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>();
         assert_eq!(
             auto_risk.keys().collect::<Vec<_>>(),
             manual_risk.keys().collect::<Vec<_>>()

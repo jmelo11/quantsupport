@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use crate::{
     ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::{AssetClass, Instrument},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -21,7 +23,6 @@ use crate::{
     time::date::Date,
     utils::errors::{QSError, Result},
 };
-use std::collections::HashSet;
 
 /// Pricer for FX forward trades.
 ///
@@ -424,13 +425,15 @@ impl Pricer for FXForwardPricer {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
     use super::FXForwardPricer;
     use crate::{
         ad::recorded::Recorded,
         core::{
             collateral::DiscountPolicy,
             elements::curveelement::DiscountCurveElement,
-            evaluationresults::EvaluationResults,
+            evaluation::evaluationresults::EvaluationResults,
             makeinstrument::MakeInstrument,
             marketdatahandling::{
                 constructedelementstore::ConstructedElementStore,
@@ -454,7 +457,6 @@ mod tests {
         time::{date::Date, enums::TimeUnit, period::Period},
         utils::errors::{QSError, Result},
     };
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     const BASE_CCY: Currency = Currency::EUR;
     const QUOTE_CCY: Currency = Currency::USD;

@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+//! Signed, undiscounted payments and their contractual coupon terms.
+
+use std::{fmt, str::FromStr};
 
 use crate::{
-    core::portfolio::cashflowaggregation::CouponDetails,
+    core::evaluation::coupondetails::CouponDetails,
     currencies::currency::Currency,
     rates::interestrate::{InterestRate, RateDefinition},
     time::date::Date,
@@ -13,12 +15,12 @@ use crate::{
 /// A fixed fee uses `ConstantAmount`. A repayment of principal uses `Redemption`.
 ///
 /// ```
-/// use quantsupport::prelude::CashflowKind;
+/// use quantsupport::prelude::*;
 ///
 /// let fee = "ConstantAmount".parse::<CashflowKind>()?;
 /// assert_eq!(fee, CashflowKind::ConstantAmount);
 /// assert_eq!(fee.as_str(), "ConstantAmount");
-/// # Ok::<(), quantsupport::prelude::QSError>(())
+/// # Ok::<(), QSError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CashflowKind {
@@ -59,7 +61,7 @@ impl TryFrom<&str> for CashflowKind {
     }
 }
 
-impl std::str::FromStr for CashflowKind {
+impl FromStr for CashflowKind {
     type Err = QSError;
 
     fn from_str(label: &str) -> Result<Self> {
@@ -77,8 +79,8 @@ impl std::str::FromStr for CashflowKind {
     }
 }
 
-impl std::fmt::Display for CashflowKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for CashflowKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
@@ -234,6 +236,42 @@ impl CashflowsTable {
         })
     }
 
+    /// Appends a completed trade report in its original row order.
+    ///
+    /// Signed amounts, per-trade leg indices, fixings and coupon terms are copied
+    /// unchanged. Both reports stay intact on error.
+    ///
+    /// # Errors
+    /// Rejects nonfinite payment amounts or coupon notionals.
+    pub fn append_report(&mut self, report: &Self) -> Result<()> {
+        if report.amount.iter().any(|amount| !amount.is_finite())
+            || report
+                .coupon_details
+                .iter()
+                .flatten()
+                .any(|terms| !terms.notional().is_finite())
+        {
+            return Err(QSError::InvalidValueErr(
+                "Nonfinite payment or coupon notional in cashflow report".into(),
+            ));
+        }
+        self.coupon_details
+            .extend_from_slice(&report.coupon_details);
+        self.payment_dates.extend_from_slice(&report.payment_dates);
+        self.cashflow_types
+            .extend_from_slice(&report.cashflow_types);
+        self.amount.extend_from_slice(&report.amount);
+        self.fixing.extend_from_slice(&report.fixing);
+        self.accrual_periods
+            .extend_from_slice(&report.accrual_periods);
+        self.currencies.extend_from_slice(&report.currencies);
+        self.floorlet_strike
+            .extend_from_slice(&report.floorlet_strike);
+        self.caplet_strike.extend_from_slice(&report.caplet_strike);
+        self.leg_indices.extend_from_slice(&report.leg_indices);
+        Ok(())
+    }
+
     /// Selects payments strictly after a cutoff, or retains the entire schedule.
     /// Filtering compacts columns in place and preserves their order.
     #[must_use]
@@ -275,8 +313,7 @@ impl CashflowsTable {
 
     /// Computes coupon rates from actual reported interest under the given convention.
     ///
-    /// Rows without contractual coupon terms have no implied rate. This includes
-    /// net interest with zero principal and non-interest payments.
+    /// Rows without contractual coupon terms have no implied rate.
     ///
     /// # Errors
     /// Rejects invalid principal, accrual dates, interest or rate conventions.
@@ -394,339 +431,19 @@ impl Default for CashflowsTable {
     }
 }
 
-/// Labelled first-order derivatives of the reported value with respect to pillars.
-///
-/// A label identifies the risk variable exposed by the corresponding market
-/// object, not necessarily a rate or a quoted calibration instrument. Exposures
-/// are raw derivatives per unit of that variable, in value units per pillar
-/// unit; they are not automatically DV01 or one-percent vega.
-/// For a decimal-rate pillar, `exposure * 1e-4` estimates the value change for
-/// a positive one-basis-point move. Other quote types require their own scaling.
-///
-/// Supply one derivative per label in the same order. Equal and opposite
-/// contributions cancel, leaving the label in the report with zero exposure.
-///
-/// ```
-/// use quantsupport::prelude::SensitivityMap;
-///
-/// let portfolio = SensitivityMap::default()
-///     .with_instrument_keys(&["SOFR_5Y".into(), "SOFR_5Y".into()])
-///     .with_exposure(&[12_500.0, -12_500.0])
-///     .aggregate()?;
-/// assert_eq!(portfolio.instrument_keys(), &["SOFR_5Y"]);
-/// assert_eq!(portfolio.exposure(), &[0.0]);
-/// # Ok::<(), quantsupport::prelude::QSError>(())
-/// ```
-#[derive(Default, Debug)]
-pub struct SensitivityMap {
-    instrument_key: Vec<String>,
-    exposure: Vec<f64>,
-}
-
-impl SensitivityMap {
-    /// Returns instrument keys.
-    #[must_use]
-    pub fn instrument_keys(&self) -> &[String] {
-        &self.instrument_key
-    }
-
-    /// Returns raw derivatives aligned with [`Self::instrument_keys`].
-    #[must_use]
-    pub fn exposure(&self) -> &[f64] {
-        &self.exposure
-    }
-
-    /// Sets the instrument keys for this sensitivity map.
-    #[must_use]
-    pub fn with_instrument_keys(mut self, instrument_keys: &[String]) -> Self {
-        instrument_keys.clone_into(&mut self.instrument_key);
-        self
-    }
-
-    /// Sets the exposure values for this sensitivity map.
-    #[must_use]
-    pub fn with_exposure(mut self, exposure: &[f64]) -> Self {
-        exposure.clone_into(&mut self.exposure);
-        self
-    }
-
-    /// Aggregates duplicate keys by summing their exposures.
-    ///
-    /// A quote can affect value directly through the discount curve and
-    /// indirectly through a forward curve calibrated using that discount
-    /// curve. The result combines both contributions and keeps labels in
-    /// the order in which they first appeared.
-    ///
-    /// # Errors
-    /// Returns an error if the number of risk labels differs from the number of sensitivities.
-    pub fn aggregate(self) -> Result<Self> {
-        if self.instrument_key.len() != self.exposure.len() {
-            return Err(QSError::InvalidValueErr(format!(
-                "{} risk labels for {} exposures",
-                self.instrument_key.len(),
-                self.exposure.len()
-            )));
-        }
-        let mut order: Vec<String> = Vec::new();
-        let mut sums: HashMap<String, f64> = HashMap::new();
-
-        for (key, exp) in self.instrument_key.iter().zip(self.exposure.iter()) {
-            if !sums.contains_key(key) {
-                order.push(key.clone());
-            }
-            *sums.entry(key.clone()).or_insert(0.0) += exp;
-        }
-
-        let exposure: Vec<f64> = order.iter().map(|k| sums[k]).collect();
-        Ok(Self {
-            instrument_key: order,
-            exposure,
-        })
-    }
-}
-
-/// Optional measures returned by a pricer for one position and evaluation date.
-///
-/// A field is populated only when the selected pricer supplies that measure.
-/// `None` is not a zero result: the measure may not have been requested or may
-/// not be supported. Pricers leave unsupported result fields absent, so callers
-/// should check the relevant accessor.
-///
-/// Value currency, quotation units, and supported measures are pricer-specific.
-/// The result does not itself carry a reporting currency. Built-in position
-/// values are monetary present values, not necessarily clean bond prices or
-/// prices normalized per 100 nominal.
-pub struct EvaluationResults {
-    /// Reference or as-of date of the results.
-    evaluation_date: Date,
-    /// Instrument name or identifier.
-    identifier: String,
-    /// Price or present value.
-    price: Option<f64>,
-    /// Yield to maturity.
-    ytm: Option<f64>,
-    /// Modified duration with respect to the bond's yield convention.
-    modified_duration: Option<f64>,
-    /// Continuously compounded zero-volatility spread over the discount curve.
-    z_spread: Option<f64>,
-    /// Option-adjusted spread.
-    oas: Option<f64>,
-    /// Sensitivities to market inputs.    
-    sensitivities: Option<SensitivityMap>,
-    /// Cashflows of the instrument.
-    cashflows: Option<CashflowsTable>,
-    /// Fair (par / breakeven) rate.
-    fair_rate: Option<f64>,
-    /// Signed, undiscounted coupon interest for the requested date window.
-    accrued_amount: Option<f64>,
-}
-
-impl EvaluationResults {
-    /// Creates a new instance of [`EvaluationResults`].
-    #[must_use]
-    pub const fn new(evaluation_date: Date, identifier: String) -> Self {
-        Self {
-            evaluation_date,
-            identifier,
-            price: None,
-            ytm: None,
-            modified_duration: None,
-            z_spread: None,
-            oas: None,
-            sensitivities: None,
-            cashflows: None,
-            fair_rate: None,
-            accrued_amount: None,
-        }
-    }
-
-    /// Returns the reference or as-of date of the evaluation.
-    #[must_use]
-    pub const fn evaluation_date(&self) -> Date {
-        self.evaluation_date
-    }
-
-    /// Returns the evaluated instrument identifier.
-    #[must_use]
-    pub fn identifier(&self) -> &str {
-        &self.identifier
-    }
-
-    /// Sets the price or present value.
-    #[must_use]
-    pub const fn with_price(mut self, price: f64) -> Self {
-        self.price = Some(price);
-        self
-    }
-
-    /// Returns the requested value in the selected pricer's value units.
-    ///
-    /// Do not assume that the context's base currency automatically converts
-    /// every pricer's output; the instrument and discount policy determine it.
-    #[must_use]
-    pub const fn price(&self) -> Option<f64> {
-        self.price
-    }
-
-    /// Returns yield to maturity as a decimal annual rate, if available.
-    ///
-    /// Built-in bond pricers use the trade's yield compounding, frequency, and
-    /// day-count definition. `0.05` denotes 5%, not five basis points.
-    #[must_use]
-    pub const fn ytm(&self) -> Option<f64> {
-        self.ytm
-    }
-
-    /// Returns modified duration `-(dP/dy)/P`, if available.
-    ///
-    /// The derivative is with respect to the bond's decimal yield under its
-    /// yield convention, not a parallel market-curve shift.
-    #[must_use]
-    pub const fn modified_duration(&self) -> Option<f64> {
-        self.modified_duration
-    }
-
-    /// Returns the continuously compounded Z-spread as an annual decimal rate.
-    ///
-    /// Built-in bond pricers apply the trade's spread day counter.
-    #[must_use]
-    pub const fn z_spread(&self) -> Option<f64> {
-        self.z_spread
-    }
-
-    /// Returns the issuer-call bond's option-adjusted spread, if available.
-    ///
-    /// Built-in bond engines use a continuously compounded annual decimal
-    /// spread under the trade's spread day counter, not a basis-point number.
-    #[must_use]
-    pub const fn oas(&self) -> Option<f64> {
-        self.oas
-    }
-
-    /// Returns sensitivities if available.
-    #[must_use]
-    pub const fn sensitivities(&self) -> Option<&SensitivityMap> {
-        self.sensitivities.as_ref()
-    }
-
-    /// Sets the sensitivities to market inputs.
-    #[must_use]
-    pub fn with_sensitivities(mut self, sensitivities: SensitivityMap) -> Self {
-        self.sensitivities = Some(sensitivities);
-        self
-    }
-
-    /// Sets the cashflows of the instrument.
-    #[must_use]
-    pub fn with_cashflows(mut self, cashflows: CashflowsTable) -> Self {
-        self.cashflows = Some(cashflows);
-        self
-    }
-
-    /// Returns cashflows if available.
-    #[must_use]
-    pub const fn cashflows(&self) -> Option<&CashflowsTable> {
-        self.cashflows.as_ref()
-    }
-
-    /// Sets the reference or as-of date.
-    #[must_use]
-    pub const fn with_evaluation_date(mut self, evaluation_date: Date) -> Self {
-        self.evaluation_date = evaluation_date;
-        self
-    }
-
-    /// Sets the instrument name or identifier.
-    #[must_use]
-    pub fn with_identifier(mut self, identifier: String) -> Self {
-        self.identifier = identifier;
-        self
-    }
-
-    /// Sets the yield to maturity.
-    #[must_use]
-    pub const fn with_ytm(mut self, ytm: f64) -> Self {
-        self.ytm = Some(ytm);
-        self
-    }
-
-    /// Sets the modified duration.
-    #[must_use]
-    pub const fn with_modified_duration(mut self, modified_duration: f64) -> Self {
-        self.modified_duration = Some(modified_duration);
-        self
-    }
-
-    /// Sets the Z-spread.
-    #[must_use]
-    pub const fn with_z_spread(mut self, z_spread: f64) -> Self {
-        self.z_spread = Some(z_spread);
-        self
-    }
-
-    /// Sets the option-adjusted spread.
-    #[must_use]
-    pub const fn with_oas(mut self, oas: f64) -> Self {
-        self.oas = Some(oas);
-        self
-    }
-
-    /// Sets the fair (par / breakeven) rate.
-    #[must_use]
-    pub const fn with_fair_rate(mut self, fair_rate: f64) -> Self {
-        self.fair_rate = Some(fair_rate);
-        self
-    }
-
-    /// Sets earned coupon interest for `Request::AccruedAmount`.
-    #[must_use]
-    pub const fn with_accrued_amount(mut self, amount: f64) -> Self {
-        self.accrued_amount = Some(amount);
-        self
-    }
-
-    /// Returns signed, undiscounted interest for the requested accrual window.
-    #[must_use]
-    pub const fn accrued_amount(&self) -> Option<f64> {
-        self.accrued_amount
-    }
-
-    /// Returns the par or breakeven quote, if available.
-    ///
-    /// Its meaning depends on the product: a swap coupon is an annual decimal
-    /// rate, whereas an equity or FX forward returns a delivery price or
-    /// exchange rate in the contract's quotation units.
-    /// The target is selected by [`Request::FairRate`](crate::core::request::Request::FairRate).
-    #[must_use]
-    pub const fn fair_rate(&self) -> Option<f64> {
-        self.fair_rate
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::prelude::{DayCounter, MarketIndex, QSError};
+    use std::ptr;
 
-    #[test]
-    fn aggregation_rejects_mismatched_lengths_and_retains_zero_net_sensitivities() -> Result<()> {
-        let map = |values: &[f64]| {
-            SensitivityMap::default()
-                .with_instrument_keys(&["B".into(), "A".into(), "B".into()])
-                .with_exposure(values)
-                .aggregate()
-        };
-        assert!(map(&[1.0, 2.0]).is_err());
-        assert!(map(&[1.0, 2.0, 3.0, 4.0]).is_err());
-        assert_eq!(
-            SensitivityMap::default().aggregate()?.exposure(),
-            [] as [f64; 0]
-        );
-        let risk = map(&[1.0, 2.0, -1.0])?;
-        assert_eq!(risk.instrument_keys(), ["B", "A"]);
-        assert_eq!(risk.exposure(), [0.0, 2.0]);
-        Ok(())
-    }
+    use super::{CashflowKind, CashflowsTable};
+    use crate::{
+        core::evaluation::coupondetails::CouponDetails,
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        rates::interestrate::RateDefinition,
+        time::{date::Date, daycounter::DayCounter},
+        utils::errors::{QSError, Result},
+    };
 
     fn report() -> CashflowsTable {
         let mut flows = CashflowsTable::new();
@@ -785,6 +502,54 @@ mod tests {
     }
 
     #[test]
+    fn implied_rates_use_reported_interest_and_exclude_capital() -> Result<()> {
+        let mut payments = report();
+        payments.amount[0] = -19.0;
+        let rates = payments.implied_rates(RateDefinition::default())?;
+        let [Some(fixed), Some(floating), None] = rates.as_slice() else {
+            return Err(QSError::InvalidValueErr("Expected two coupon rates".into()));
+        };
+        // The requested ACT/360 basis measures 120 days on the first coupon.
+        assert!((fixed.rate() - 0.057).abs() < 1e-14);
+        assert!((floating.rate() - 0.04).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn appending_reports_preserves_rows_and_rejects_nonfinite_amounts() -> Result<()> {
+        let mut combined = report();
+        let mut member = report();
+        // A projection can adjust interest while retaining the contractual rate.
+        member.amount[0] = -19.0;
+        combined.append_report(&member)?;
+        assert_eq!(combined.rows().len(), 6);
+        assert_eq!(&combined.amounts()[3..], member.amounts());
+        assert_eq!(&combined.payment_dates()[3..], member.payment_dates());
+        assert_eq!(&combined.currencies()[3..], member.currencies());
+        assert_eq!(&combined.fixing()[3..], member.fixing());
+        assert_eq!(&combined.accrual_periods()[3..], member.accrual_periods());
+        assert_eq!(
+            combined.coupon_details()[3]
+                .as_ref()
+                .and_then(CouponDetails::rate),
+            Some(0.06)
+        );
+        assert_eq!(
+            combined.coupon_details()[4]
+                .as_ref()
+                .and_then(CouponDetails::spread),
+            Some(0.01)
+        );
+        member.amount[2] = f64::NAN;
+        assert!(matches!(
+            combined.append_report(&member),
+            Err(QSError::InvalidValueErr(_))
+        ));
+        assert_eq!(combined.rows().len(), 6);
+        Ok(())
+    }
+
+    #[test]
     fn cashflow_labels_round_trip_without_combining_fees_and_principal() -> Result<()> {
         for kind in [
             CashflowKind::FixedRateCoupon,
@@ -830,7 +595,7 @@ mod tests {
             .ok_or_else(|| QSError::ValueNotSetErr("Coupon terms".into()))?;
         assert!(flows.coupon_details[0]
             .as_ref()
-            .is_some_and(|stored| std::ptr::eq(terms, stored)));
+            .is_some_and(|stored| ptr::eq(terms, stored)));
         assert_eq!(last.payment_date, Date::new(2026, 4, 1));
         assert_eq!(*last.kind, CashflowKind::Redemption);
         assert_eq!(last.currency, Currency::USD);

@@ -41,7 +41,7 @@ pub enum FixingRoll {
     Preserve,
 }
 
-/// Assumptions used by [`super::advanceintime::AdvanceInTime`].
+/// Assumptions used by [`AdvanceInTime`](crate::core::forwardmarket::advanceintime::AdvanceInTime).
 ///
 /// A forward market is a deterministic scenario. Relative quote tenors are
 /// anchored at `target_date`; dated contracts retain their absolute dates.

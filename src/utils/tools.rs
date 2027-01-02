@@ -1,5 +1,5 @@
 use crate::{
-    core::evaluationresults::SensitivityMap,
+    core::evaluation::sensitivitymap::SensitivityMap,
     quotes::quote::QuoteDetails,
     time::{date::Date, period::Period},
 };
@@ -65,7 +65,8 @@ fn sensitivity_pillar_date(label: &str, reference: Date) -> Option<Date> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::sort_sensitivities_by_tenor;
+    use crate::{core::evaluation::sensitivitymap::SensitivityMap, time::date::Date};
 
     #[test]
     fn sensitivity_report_sorts_tenors_and_keeps_exposures_aligned() {

@@ -238,6 +238,10 @@ where
     fn legs(&self) -> &[Leg<T>] {
         std::slice::from_ref(&self.instrument.leg)
     }
+
+    fn leg_side(&self, _leg: &Leg<T>) -> Side {
+        self.side
+    }
 }
 
 impl<T: Scalar> BondTerms<T> for FixedRateBondTrade<T> {

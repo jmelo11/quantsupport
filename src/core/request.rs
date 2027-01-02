@@ -2,9 +2,13 @@ use crate::{
     ad::{recorded::Recorded, scalar::Scalar},
     core::{
         collateral::Discountable,
-        evaluationresults::{CashflowKind, CashflowsTable, SensitivityMap},
+        evaluation::{
+            cashflowstable::{CashflowKind, CashflowsTable},
+            coupondetails::CouponDetails,
+            sensitivitymap::SensitivityMap,
+        },
         marketdatahandling::marketdata::MarketData,
-        portfolio::cashflowaggregation::CouponDetails,
+        trade::Side,
     },
     instruments::cashflows::{
         cashflow::Cashflow,
@@ -21,7 +25,7 @@ use crate::{
 ///
 /// The pricer calculates each distinct request once. If the pricer does
 /// not support a measure, its field in
-/// [`EvaluationResults`](crate::core::evaluationresults::EvaluationResults)
+/// [`EvaluationResults`](crate::core::evaluation::evaluationresults::EvaluationResults)
 /// remains absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(clippy::upper_case_acronyms)]
@@ -76,7 +80,7 @@ impl Request {
     /// in separate evaluations.
     ///
     /// ```
-    /// use quantsupport::prelude::Request;
+    /// use quantsupport::prelude::*;
     ///
     /// let first_leg = Request::FairRate(0);
     /// let second_leg = Request::FairRate(1);
@@ -251,13 +255,21 @@ pub trait HandleFairRate<T, S> {
     fn handle_fair_rate(&self, trade: &T, state: &mut S, target: usize) -> Result<f64>;
 }
 
-/// The [`LegsProvider`] trait defines a method for providing the cashflows of an instrument.
+/// Contractual cashflow legs and their direction for a given position.
 pub trait LegsProvider<T>
 where
     T: Scalar,
 {
     /// Provides the cashflows of the instrument.
     fn legs(&self) -> &[Leg<T>];
+
+    /// Returns the payment direction of a leg supplied by [`Self::legs`].
+    ///
+    /// Swaps carry a direction on each leg. Positions whose contracts always
+    /// store a receiving leg supply the trade direction here instead.
+    fn leg_side(&self, leg: &Leg<T>) -> Side {
+        leg.side()
+    }
 }
 
 /// Default cashflow reporting from resolved legs supplied by pricing state.
@@ -465,19 +477,28 @@ fn report_option_coupon(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{accrued_amount, HandleCashflows, LegsProvider, Request};
     use crate::{
         ad::recorded::Recorded,
-        core::{instrument::AssetClass, trade::Side},
+        core::{
+            evaluation::cashflowstable::{CashflowKind, CashflowsTable},
+            instrument::AssetClass,
+            trade::Side,
+        },
         currencies::currency::Currency,
         indices::marketindex::MarketIndex,
         instruments::cashflows::{
-            cashflow::SimpleCashflow, fixedratecoupon::FixedRateCoupon,
+            cashflow::SimpleCashflow, cashflowtype::CashflowType, fixedratecoupon::FixedRateCoupon,
             floatingratecoupon::FloatingRateCoupon, leg::Leg,
+            optionembeddedcashflow::OptionEmbeddedCashflow,
             optionembeddedcoupon::OptionEmbeddedCoupon, payoffops::PayoffOps,
         },
-        rates::interestrate::InterestRate,
+        rates::{
+            compounding::Compounding,
+            interestrate::{InterestRate, RateDefinition},
+        },
         time::{date::Date, daycounter::DayCounter, enums::Frequency},
+        utils::errors::{QSError, Result},
     };
 
     /// Mock trade type for testing
@@ -502,9 +523,9 @@ mod tests {
     fn fixed_five_percent_actual_360() -> InterestRate<Recorded> {
         InterestRate::from_rate_definition(
             Recorded::new(0.05),
-            crate::rates::interestrate::RateDefinition::new(
+            RateDefinition::new(
                 DayCounter::Actual360,
-                crate::rates::compounding::Compounding::Simple,
+                Compounding::Simple,
                 Frequency::Annual,
             ),
         )
@@ -726,7 +747,6 @@ mod tests {
 
     #[test]
     fn unsupported_payment_returns_a_reporting_error() {
-        use crate::instruments::cashflows::optionembeddedcashflow::OptionEmbeddedCashflow;
         let payment =
             OptionEmbeddedCashflow::new(PayoffOps::Index, MarketIndex::SOFR, Recorded::one());
         let leg = Leg::new(

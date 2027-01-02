@@ -1,13 +1,13 @@
-use super::optionlet::{Model, Position};
 use crate::{
     core::{
         collateral::DiscountPolicy,
-        evaluationresults::EvaluationResults,
+        evaluation::evaluationresults::EvaluationResults,
         marketdatahandling::marketdata::{MarketDataProvider, MarketDataRequest},
         pricer::Pricer,
         request::Request,
     },
     instruments::rates::capfloor::CapFloorTrade,
+    pricers::rates::optionlet::{Model, Position},
     utils::errors::Result,
 };
 

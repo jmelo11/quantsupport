@@ -9,7 +9,7 @@ pub mod collateral;
 /// Wraps constructed curves, volatility data and simulations for market-data consumers.
 pub mod elements;
 /// Stores the values, cashflows and sensitivities returned by a pricing request.
-pub mod evaluationresults;
+pub mod evaluation;
 /// Dispatches a trade and its requests to the registered pricing method.
 pub mod evaluator;
 /// Constructs deterministic future markets as ordinary pricing-context inputs.
@@ -22,7 +22,7 @@ pub mod makeinstrument;
 pub mod marketdatahandling;
 /// Registers labelled market inputs so derivatives can be reported in their quote coordinates.
 pub mod pillars;
-/// Values collections of trades and aggregates their numerical results.
+/// Combines contractual legs and totals completed trade valuations.
 pub mod portfolio;
 /// Defines the pricing interface implemented by the supported valuation methods.
 pub mod pricer;

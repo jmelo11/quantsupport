@@ -8,6 +8,11 @@ use crate::{
         elements::curveelement::{
             ADCurveElement, CreditCurveElement, DiscountCurveElement, DividendCurveElement,
         },
+        forwardmarket::{
+            advanceintime::AdvanceInTime,
+            configuration::{CurveRoll, ForwardMarketConfiguration},
+            source::ForwardMarketSource,
+        },
         marketdatahandling::constructedelementstore::ConstructedElementStore,
         pillars::Pillars,
         pricingcontext::PricingContext,
@@ -24,12 +29,6 @@ use crate::{
     },
     time::{date::Date, daycounter::DayCounter, enums::Frequency},
     utils::errors::{QSError, Result},
-};
-
-use super::{
-    advanceintime::AdvanceInTime,
-    configuration::{CurveRoll, ForwardMarketConfiguration},
-    source::ForwardMarketSource,
 };
 
 struct AdvancedCurve {

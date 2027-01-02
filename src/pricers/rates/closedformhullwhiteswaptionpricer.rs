@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 
-use super::optionlet::OptionletMarket;
 use crate::{
     ad::{recorded::Recorded, recording::Recording},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -13,10 +12,12 @@ use crate::{
             marketrequesttypes::fxrequest::FXRequest,
         },
         pricer::Pricer,
+        pricerconfiguration::{InstrumentType, PricerConfiguration, PricerImplementation},
         pricerstate::PricerState,
         request::{HandleSensitivities, HandleValue, Request},
         trade::Trade,
     },
+    indices::marketindex::MarketIndex,
     instruments::{
         cashflows::cashflowtype::CashflowType,
         rates::europeanswaption::{EuropeanSwaptionTrade, SwaptionType},
@@ -29,6 +30,7 @@ use crate::{
             ParameterSource,
         },
     },
+    pricers::rates::optionlet::OptionletMarket,
     rates::yieldtermstructure::interestratestermstructure::InterestRatesTermStructure,
     time::date::Date,
     utils::errors::{QSError, Result},
@@ -87,10 +89,9 @@ impl ClosedFormHullWhiteSwaptionPricer {
     /// # Errors
     /// Rejects missing models, incompatible engines and invalid fixed parameters.
     pub fn from_configuration(
-        configuration: &crate::core::pricerconfiguration::PricerConfiguration,
-        index: &crate::indices::marketindex::MarketIndex,
+        configuration: &PricerConfiguration,
+        index: &MarketIndex,
     ) -> Result<Self> {
-        use crate::core::pricerconfiguration::{InstrumentType, PricerImplementation};
         if configuration.instrument_type() != InstrumentType::EuropeanSwaption
             || !matches!(
                 configuration.pricer(),

@@ -3,6 +3,13 @@
 use crate::{
     ad::recording::RecordingScope,
     core::{
+        forwardmarket::{
+            advanceintime::AdvanceInTime,
+            configuration::{ForwardMarketConfiguration, MarketAdvancementDetails},
+            curve::CompositeAdvancer,
+            quotation::ForwardQuotation,
+            source::ForwardMarketSource,
+        },
         marketdatahandling::{
             constructedelementstore::ConstructedElementStore, marketview::MarketView,
         },
@@ -10,14 +17,6 @@ use crate::{
     },
     quotes::{quote::Quote, quoteselector::QuoteSelector, quotestore::QuoteStore},
     utils::errors::{QSError, Result},
-};
-
-use super::{
-    advanceintime::AdvanceInTime,
-    configuration::{ForwardMarketConfiguration, MarketAdvancementDetails},
-    curve::CompositeAdvancer,
-    quotation::ForwardQuotation,
-    source::ForwardMarketSource,
 };
 
 // Preserve any enclosing valuation's differentiation recording, including errors.
@@ -125,6 +124,10 @@ impl MarketView<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use serde_json::{from_str, from_value, json, to_string};
+
     use crate::{
         ad::{
             recorded::Recorded,
@@ -210,8 +213,8 @@ mod tests {
             surfaces::volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
             volatilityindexing::{SmileType, Strike, VolatilityType},
         },
+        TestResult,
     };
-    use std::{cell::RefCell, rc::Rc};
 
     struct Fixture;
 
@@ -375,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_tenor_volatility_and_credit_rebuild() -> crate::TestResult {
+    fn constant_tenor_volatility_and_credit_rebuild() -> TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let vol = "CapletFloorlet_USD_TermSOFR3m_3M_1Y_Absolute_0.040_Straddle_Black";
@@ -453,17 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn configuration_and_generated_snapshot_round_trip() -> crate::TestResult {
+    fn configuration_and_generated_snapshot_round_trip() -> TestResult {
         let source = Fixture::context()?;
         let config = ForwardMarketConfiguration::new(source.evaluation_date() + 30)
             .with_curve_override(MarketIndex::Equity("AAPL".into()), CurveRoll::ConstantTenor);
-        let encoded = serde_json::to_string(&config)?;
-        let decoded = serde_json::from_str(&encoded)?;
+        let encoded = to_string(&config)?;
+        let decoded = from_str(&encoded)?;
         let future = source.advance_to(&decoded)?;
         let timestamp = "2026-01-05T12:00:00Z".parse::<DateTime>()?;
         let snapshot = MarketSnapshot::from_context(timestamp, &future)?;
-        let json = serde_json::to_string(&snapshot)?;
-        let restored: MarketSnapshot = serde_json::from_str(&json)?;
+        let json = to_string(&snapshot)?;
+        let restored: MarketSnapshot = from_str(&json)?;
         let rebuilt = restored.pricing_context(future.fixing_store().clone(), Level::Mid);
         assert_eq!(rebuilt.evaluation_date(), future.evaluation_date());
         assert_eq!(
@@ -600,9 +603,9 @@ mod tests {
         assert!((spot - expected_fx).abs() < 1e-12);
         assert!((future.fixing_store().fixing(&pair, horizon)? - spot).abs() < 1e-12);
 
-        let serialized = serde_json::to_string(future.fixing_store())
+        let serialized = to_string(future.fixing_store())
             .map_err(|error| QSError::SerializationErr(error.to_string()))?;
-        let restored: FixingStore = serde_json::from_str(&serialized)
+        let restored: FixingStore = from_str(&serialized)
             .map_err(|error| QSError::DeserializationErr(error.to_string()))?;
         let inverse = MarketIndex::FXPair(FXPair::new(Currency::USD, Currency::EUR)?);
         assert!((restored.fixing(index, horizon)? - equity).abs() < 1e-12);
@@ -759,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_but_unpaid_caplets_use_generated_observations_in_both_models() -> crate::TestResult {
+    fn fixed_but_unpaid_caplets_use_generated_observations_in_both_models() -> TestResult {
         let base = Fixture::context()?;
         let today = base.evaluation_date();
         let mut quotes = QuoteStore::new(today);
@@ -844,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_variance_is_an_explicit_validated_convention() -> crate::TestResult {
+    fn forward_variance_is_an_explicit_validated_convention() -> TestResult {
         let base = Fixture::context()?;
         let mut quotes = base.quote_store().clone();
         let ids = [
@@ -896,8 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn dated_futures_require_explicit_replacement_and_retarget_configurations() -> crate::TestResult
-    {
+    fn dated_futures_require_explicit_replacement_and_retarget_configurations() -> TestResult {
         let today = Date::new(2026, 1, 5);
         let mut quotes = QuoteStore::new(today);
         for (id, value) in [("OIS_USD_SOFR_1M", 0.025), ("Future_USD_SOFR_M6", 97.0)] {
@@ -960,12 +962,12 @@ mod tests {
     }
 
     #[test]
-    fn cubes_and_simulations_rebuild_on_the_horizon_date_grid() -> crate::TestResult {
+    fn cubes_and_simulations_rebuild_on_the_horizon_date_grid() -> TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let id = "Swaption_USD_SOFR_1Y_5Y_ATM_Black";
         quotes.add_quote(Quote::new(id.parse()?, QuoteLevels::with_mid(0.20)));
-        let simulation: SimulationConfiguration = serde_json::from_value(serde_json::json!({
+        let simulation: SimulationConfiguration = from_value(json!({
             "market_index": "SOFR",
             "model": {
                 "HullWhite": {
@@ -1031,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn component_curve_advancement_retains_native_pillar_derivatives() -> crate::TestResult {
+    fn component_curve_advancement_retains_native_pillar_derivatives() -> TestResult {
         let base = Fixture::context()?;
         let mut source = base.clone();
         source.initialize()?;
@@ -1060,7 +1062,7 @@ mod tests {
             .value();
         Recording::stop();
         Recording::clear();
-        let evaluate = |bump| -> crate::TestResult<f64> {
+        let evaluate = |bump| -> TestResult<f64> {
             let mut quotes = base.quote_store().clone();
             let original = quotes
                 .quote("ZeroRate_USD_SOFR_1Y")
@@ -1085,8 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn composites_follow_advanced_components_or_an_explicit_independent_override(
-    ) -> crate::TestResult {
+    fn composites_follow_advanced_components_or_an_explicit_independent_override() -> TestResult {
         let mut source = Fixture::context()?;
         let mut quotes = source.quote_store().clone();
         let spread = MarketIndex::Other("SPREAD".into());
@@ -1146,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn bond_forward_quote_matches_source_discounted_future_cashflows() -> crate::TestResult {
+    fn bond_forward_quote_matches_source_discounted_future_cashflows() -> TestResult {
         let base = Fixture::context()?;
         let mut quotes = base.quote_store().clone();
         let id = "FixedRateBond_USD_SOFR_2Y_Annual_0.04_AnchorPrice";

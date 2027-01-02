@@ -422,4 +422,8 @@ impl<T: Scalar> LegsProvider<T> for LoanTrade<T> {
     fn legs(&self) -> &[Leg<T>] {
         self.instrument.legs()
     }
+
+    fn leg_side(&self, _leg: &Leg<T>) -> Side {
+        self.side
+    }
 }

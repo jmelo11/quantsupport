@@ -9,7 +9,7 @@ use crate::{
     },
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         instrument::Instrument,
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
@@ -409,11 +409,52 @@ impl OptionletInputs<'_> {
 /// Market and contracts shared by the Black and Hull–White examples.
 #[cfg(test)]
 pub(super) mod test_support {
-    use crate::{prelude::*, volatility::volatilityindexing::F64Key};
     use std::{
         cell::RefCell,
         collections::{BTreeMap, HashMap},
+        f64::consts::PI,
         rc::Rc,
+    };
+
+    use crate::{
+        ad::recorded::Recorded,
+        core::{
+            elements::{
+                curveelement::DiscountCurveElement,
+                volatilitysurfaceelement::VolatilitySurfaceElement,
+            },
+            evaluation::evaluationresults::EvaluationResults,
+            marketdatahandling::{
+                constructedelementstore::ConstructedElementStore,
+                marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
+            },
+            pricer::Pricer,
+            request::Request,
+            trade::Side,
+        },
+        currencies::currency::Currency,
+        indices::marketindex::MarketIndex,
+        instruments::rates::{
+            capfloor::{CapFloor, CapFloorTrade, CapFloorType},
+            capletfloorlet::{CapletFloorlet, CapletFloorletType},
+        },
+        math::probability::normcdf::NormCDF,
+        quotes::fxstore::FXStore,
+        rates::{
+            compounding::Compounding, interestrate::RateDefinition,
+            yieldtermstructure::flatforwardtermstructure::FlatForwardTermStructure,
+        },
+        time::{
+            date::Date,
+            daycounter::DayCounter,
+            enums::{Frequency, TimeUnit},
+            period::Period,
+        },
+        utils::errors::{QSError, Result},
+        volatility::{
+            surfaces::interpolatedvolatilitysurface::InterpolatedVolatilitySurface,
+            volatilityindexing::{F64Key, SmileType, Strike, VolatilityType},
+        },
     };
 
     pub const NOTIONAL_USD: f64 = 1_000_000.0;
@@ -591,7 +632,7 @@ pub(super) mod test_support {
                 rate.mul_add(-(-d1).norm_cdf(), strike * (-d2).norm_cdf())
             }
         };
-        let density = (-0.5 * d1 * d1).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let density = (-0.5 * d1 * d1).exp() / (2.0 * PI).sqrt();
         let scale = NOTIONAL_USD * accrual * discount(coupon.payment_date());
         (
             scale * premium,

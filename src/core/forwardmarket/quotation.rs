@@ -7,6 +7,11 @@ use crate::{
     calibration::impliedquote::ImpliedQuotePricer,
     core::{
         elements::curveelement::{ADCurveElement, DiscountCurveElement},
+        forwardmarket::{
+            advanceintime::AdvanceInTime,
+            configuration::{ForwardMarketConfiguration, MarketAdvancementDetails, VolatilityRoll},
+            source::ForwardMarketSource,
+        },
         makeinstrument::MakeInstrument,
         pricer::Pricer,
         pricingcontext::PricingContext,
@@ -40,12 +45,6 @@ use crate::{
         cubes::volatilitycubeconfiguration::VolatilityCubeConfiguration,
         surfaces::volatilitysurfaceconfiguration::VolatilitySurfaceConfiguration,
     },
-};
-
-use super::{
-    advanceintime::AdvanceInTime,
-    configuration::{ForwardMarketConfiguration, MarketAdvancementDetails, VolatilityRoll},
-    source::ForwardMarketSource,
 };
 
 /// Bound source and horizon dependencies for forward quotation and input export.

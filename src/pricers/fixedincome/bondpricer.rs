@@ -2,12 +2,11 @@
 
 use std::collections::HashSet;
 
-use super::bondanalytics::BondRoot;
 use crate::{
     ad::{recorded::Recorded, recording::Recording, scalar::Scalar},
     core::{
         collateral::{DiscountPolicy, Discountable},
-        evaluationresults::{EvaluationResults, SensitivityMap},
+        evaluation::{evaluationresults::EvaluationResults, sensitivitymap::SensitivityMap},
         marketdatahandling::{
             constructedelementrequest::ConstructedElementRequest,
             marketdata::{MarketData, MarketDataProvider, MarketDataRequest},
@@ -29,6 +28,7 @@ use crate::{
             callschedule::CallScheduleEntry, fixedratebond::FixedRateBondTrade,
         },
     },
+    pricers::fixedincome::bondanalytics::BondRoot,
     rates::yieldtermstructure::{
         interestratestermstructure::InterestRatesTermStructure, primalcurve::PrimalCurve,
     },

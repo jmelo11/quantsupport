@@ -1,8 +1,11 @@
-use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
-use crate::ad::scalar::Scalar;
-use crate::utils::errors::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ad::scalar::Scalar,
+    utils::errors::{QSError, Result},
+};
 
 /// [`PayoffOps`] describes the set of possible mathematical operations that can be used to compute the payoff of a [`NonLinearCoupon`](crate::instruments::cashflows::coupons::NonLinearCoupon).
 ///
@@ -62,6 +65,39 @@ impl Hash for PayoffOps {
 }
 
 impl PayoffOps {
+    /// Validates finite payoff constants and consistent nested coupon bounds.
+    ///
+    /// # Errors
+    /// Rejects nonfinite constants and a floor above the corresponding cap.
+    pub fn validate_coupon_bounds(&self) -> Result<()> {
+        match self {
+            Self::Const(value) if !value.is_finite() => Err(QSError::InvalidValueErr(
+                "Coupon payoff bounds must be finite".into(),
+            )),
+            Self::Max(inner, lower) => {
+                if let (Self::Min(_, upper), Self::Const(floor)) = (&**inner, &**lower) {
+                    if let Self::Const(cap) = &**upper {
+                        if floor > cap {
+                            return Err(QSError::InvalidValueErr(
+                                "Coupon floor cannot exceed cap".into(),
+                            ));
+                        }
+                    }
+                }
+                inner.validate_coupon_bounds()?;
+                lower.validate_coupon_bounds()
+            }
+            Self::Min(left, right)
+            | Self::Times(left, right)
+            | Self::Plus(left, right)
+            | Self::Minus(left, right) => {
+                left.validate_coupon_bounds()?;
+                right.validate_coupon_bounds()
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluates the payoff operation given an index fixing.
     ///
     /// ## Errors
@@ -91,8 +127,9 @@ impl PayoffOps {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashSet;
+
+    use super::PayoffOps;
 
     #[test]
     fn payoff_keys_distinguish_operators_and_operand_order() {

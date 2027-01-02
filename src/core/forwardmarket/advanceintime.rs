@@ -1,7 +1,9 @@
 //! Component advancement contract.
 
-use super::{configuration::ForwardMarketConfiguration, source::ForwardMarketSource};
-use crate::utils::errors::Result;
+use crate::{
+    core::forwardmarket::{configuration::ForwardMarketConfiguration, source::ForwardMarketSource},
+    utils::errors::Result,
+};
 
 /// A component that can produce independent market inputs at a future date.
 pub trait AdvanceInTime {
