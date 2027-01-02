@@ -121,6 +121,13 @@ impl<T: Scalar + Into<Recorded>> Portfolio<T> {
         Ok(())
     }
 
+    /// Rebuilds the portfolio legs from the original trades so repeated calls
+    /// always start from the contractual cashflows.
+    ///
+    /// [`Self::compress`] keeps receipts and payments on separate legs.
+    /// [`Self::net`] sets `net` to apply each leg's direction to its amounts
+    /// before combining compatible receipts and payments on a receiving leg.
+    /// Both callers replace the current legs only after every group succeeds.
     fn combined_legs(&self, net: bool) -> Result<Vec<Leg<T>>> {
         let mut indices = HashMap::new();
         let mut groups = Vec::new();
@@ -236,6 +243,14 @@ struct Payments<'a, T: Scalar> {
 }
 
 impl<'a, T: Scalar + Into<Recorded>> Payments<'a, T> {
+    /// Assigns a cashflow to its group within a leg. Coupons must share
+    /// contractual terms. Principal exchanges and fees must match by kind
+    /// and payment date.
+    ///
+    /// [`Portfolio::combined_legs`] calls this for each cashflow in a compatible
+    /// leg. It passes a `sign` of +1 for compression and the leg's direction
+    /// for netting. When netting, separate totals for each direction preserve
+    /// interest if the coupon notionals cancel.
     fn add(&mut self, flow: &'a CashflowType<T>, sign: f64, net: bool) -> Result<()> {
         let (payment, amount, rate) = match flow {
             CashflowType::FixedRateCoupon(coupon) => (
@@ -287,6 +302,13 @@ impl<'a, T: Scalar + Into<Recorded>> Payments<'a, T> {
         Ok(())
     }
 
+    /// Converts the payment groups into cashflows in order of first occurrence.
+    /// [`Portfolio::combined_legs`] calls this once per output leg after
+    /// processing all member trades.
+    ///
+    /// When net notional is zero, a single weighted rate cannot represent
+    /// residual interest. In that case the two directional totals produce
+    /// separate coupons.
     fn into_cashflows(self) -> Result<Vec<CashflowType<T>>> {
         let mut flows = Vec::with_capacity(self.groups.len());
         for group in self.groups {
@@ -322,6 +344,12 @@ struct Amount<T: Scalar> {
 }
 
 impl<T: Scalar + Into<Recorded>> Amount<T> {
+    /// Accumulates a payment amount or coupon notional and, when supplied,
+    /// the notional times the annual fixed rate or additive spread.
+    ///
+    /// [`Payments::add`] uses this for the group total and for each direction
+    /// when netting coupons. Recorded quotes retain their derivatives, while
+    /// constant contributions use compensated summation to limit rounding loss.
     fn add(&mut self, principal: f64, rate: Option<T>) -> Result<()> {
         self.principal.add(principal)?;
         if let Some(rate) = rate {
@@ -339,6 +367,13 @@ impl<T: Scalar + Into<Recorded>> Amount<T> {
         Ok(())
     }
 
+    /// Returns the fixed rate or additive spread that preserves the group's
+    /// interest over the common accrual period.
+    ///
+    /// [`Self::payment`] uses this weighted average when rebuilding fixed
+    /// and floating coupons. The weights are each signed notional divided by
+    /// the total notional. A zero total or a spread compounded daily leaves
+    /// `original` unchanged.
     fn rate(&self, original: T) -> Result<T> {
         let principal = self.principal.total();
         let Some(weighted) = &self.weighted else {
@@ -360,8 +395,12 @@ impl<T: Scalar + Into<Recorded>> Amount<T> {
         Ok(rate)
     }
 
-    /// Issue the same kind of payment and preserve any known observation.
-    /// Schedule templates would clear fixings and reject signed principal.
+    /// Builds a cashflow from the accumulated amount and the first payment's
+    /// contractual dates, conventions, payoff and known fixing.
+    ///
+    /// [`Payments::into_cashflows`] calls this once per group or once per
+    /// direction when notionals cancel. Constructing the coupon directly
+    /// preserves known fixings and permits signed principal after netting.
     fn payment(&self, original: &CashflowType<T>) -> Result<CashflowType<T>> {
         let principal = self.principal.total();
         Ok(match original {
@@ -485,6 +524,8 @@ mod tests {
 
     type TestResult = std::result::Result<(), Box<dyn Error>>;
 
+    /// Supplies a flat SOFR curve for comparing portfolio values and curve
+    /// sensitivities before and after compression or netting.
     fn usd_market(date: Date, rate: f64) -> PricingContext {
         let curve =
             FlatForwardTermStructure::new(date, Recorded::new(rate), RateDefinition::default())
@@ -500,6 +541,8 @@ mod tests {
             .with_base_currency(Currency::USD)
     }
 
+    /// Builds a USD deposit for the mixed loan and deposit compression test
+    /// and the test of net interest on offsetting deposits.
     fn deposit(
         start: Date,
         maturity: Date,
@@ -522,6 +565,8 @@ mod tests {
         ))
     }
 
+    /// Discounts the USD loan and deposit test portfolios on the SOFR curve
+    /// supplied by `usd_market`.
     fn fixed_income_pricer() -> DiscountedCashflowPricer<Portfolio, Portfolio> {
         let policy = FixedIncomeDiscountPolicy::new(false)
             .with_discount_curve_index(Currency::USD, MarketIndex::SOFR);
@@ -539,6 +584,8 @@ mod tests {
         }
     }
 
+    /// Creates a single fixed coupon for the rate sensitivity, cancellation
+    /// and overflow tests so each position contributes one known exposure.
     fn fixed<T: Scalar>(principal: f64, rate: T, side: Side) -> Position<T> {
         let start = Date::new(2026, 1, 1);
         let end = Date::new(2026, 4, 1);
